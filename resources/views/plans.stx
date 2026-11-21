@@ -1,0 +1,30 @@
+@extends('default')
+@section('content')
+<script server>
+const pageTitle = 'Hosting options'
+const pageDescription = 'Compare running Mail yourself with the planned free and paid hosted options.'
+const canonicalPath = '/plans'
+</script>
+
+<section class="inner-page mail-width">
+  <h1>Hosting options</h1>
+  <p class="page-intro">Self-hosting is available today. We’re still building the hosted service.</p>
+  <dl class="plan-list">
+    <div>
+      <dt>Self-hosted</dt>
+      <dd>
+        <p>Run Mail on your server and use your own domain. You handle DNS, delivery, backups, and updates.</p>
+        <a class="mail-text-link" href="/self-host">Read the self-hosting guide <span aria-hidden="true">→</span></a>
+      </dd>
+    </div>
+    <div>
+      <dt>Free hosted <span>In development</span></dt>
+      <dd>One personal mailbox on a Mail domain, with personal email and calendar and published usage limits.</dd>
+    </div>
+    <div>
+      <dt>Paid hosted <span>In development</span></dt>
+      <dd>Use your own domain and add teammates. Mail runs the service. You pay for each personal mailbox, monthly or annually.</dd>
+    </div>
+  </dl>
+</section>
+@endsection

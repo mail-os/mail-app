@@ -7,6 +7,7 @@
       "dependencies": {
         "@stacksjs/actions": "^0.75.643",
         "@stacksjs/env": "^0.75.643",
+        "@stacksjs/mail": "0.3.26",
         "@stacksjs/path": "^0.75.643",
         "@stacksjs/stx": "0.2.908",
         "stacks": "^0.75.643",

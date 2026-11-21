@@ -1,23 +1,40 @@
-{{-- The document shell every page extends.
-
-  A page names this layout on its first line and puts its markup in a section
-  called content, the way views/index.stx does. Scripts a page pushes onto the
-  scripts stack land before the closing body tag. Add the navigation and footer
-  every page shares here, as components from resources/components.
-
-  Directive names are spelled without their at sign in this comment on
-  purpose: stx reads directives inside comments too, and a layout whose
-  comment names its own extends line extends itself forever. --}}
 <!DOCTYPE html>
 <html lang="en">
   <head>
     @include('head')
+    <link rel="stylesheet" href="/assets/mail/site.css">
   </head>
-  <body class="min-h-screen antialiased text-neutral-900 dark:text-neutral-100 bg-neutral-50 dark:bg-neutral-950">
-    <a href="#main" class="focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:px-4 focus:py-2 focus:text-neutral-900 focus:bg-white focus:rounded sr-only focus:not-sr-only">Skip to content</a>
+  <body class="min-h-screen antialiased">
+    <script server>
+    const inboxOrigin = process.env.MAIL_WEBMAIL_ORIGIN?.replace(/\/+$/, '')
+    const inboxSignIn = inboxOrigin && /^https?:\/\/[^/?#@]+$/.test(inboxOrigin) ? inboxOrigin + '/login' : ''
+    </script>
+    <a href="#main" class="mail-skip">Skip to content</a>
+    <header class="mail-header">
+      <div class="flex flex-wrap gap-4 items-center justify-between mail-width">
+        <a class="mail-logo" href="/">Mail<span aria-hidden="true">.</span></a>
+        <nav class="flex flex-wrap gap-5 items-center" aria-label="Main navigation">
+          <a href="/plans">Hosting</a>
+          <a href="/self-host">Self-host</a>
+          @if(inboxSignIn)
+            <a href="{{ inboxSignIn }}">Sign in</a>
+          @endif
+        </nav>
+      </div>
+    </header>
     <main id="main" tabindex="-1">
       @yield('content')
     </main>
+    <footer class="mail-footer">
+      <div class="flex flex-wrap gap-4 items-center justify-between mail-width">
+        <a class="mail-logo" href="/">Mail<span aria-hidden="true">.</span></a>
+        <nav class="flex flex-wrap gap-5" aria-label="Footer navigation">
+          <a href="https://github.com/mail-os/mail">Source code</a>
+          <a href="https://github.com/mail-os/mail/issues/26">Roadmap</a>
+          <a href="/self-host">Setup guide</a>
+        </nav>
+      </div>
+    </footer>
     @stack('scripts')
   </body>
 </html>

@@ -1,0 +1,43 @@
+@extends('default')
+@section('content')
+<script server>
+const pageTitle = 'Self-hosting guide'
+const pageDescription = 'Try Mail locally, then set up your own domain and production mail server.'
+const canonicalPath = '/self-host'
+</script>
+
+<section class="inner-page mail-width">
+  <h1>Self-host Mail</h1>
+  <p class="page-intro">First try an isolated Mail server on your machine. For a public deployment, use a domain you control and a host that can receive SMTP.</p>
+
+  <section class="guide-section" aria-labelledby="try-locally">
+    <h2 id="try-locally">Try Mail locally</h2>
+    <p>With Bun installed, fetch the pinned Mail package in a new directory. Use the bundled binary for your operating system and CPU architecture. The example below uses Apple Silicon.</p>
+    <pre><code>mkdir mail-local
+cd mail-local
+bun init -y
+bun add --exact @stacksjs/mail@0.3.26
+export MAIL_BIN="$PWD/node_modules/@stacksjs/mail/bin/mail-aarch64-macos"
+mkdir data
+cd data
+printf 'Choose a password for this local mailbox: '
+read -r -s MAIL_PASSWORD
+printf '\n'
+"$MAIL_BIN" user:local create you@example.test "$MAIL_PASSWORD" you@example.test
+unset MAIL_PASSWORD
+SMTP_HOSTNAME=mail.example.test SMTP_LOCAL_DOMAINS=example.test \
+SMTP_ENABLE_WEBMAIL=true SMTP_WEBMAIL_PORT=8080 \
+SMTP_WEBMAIL_TLS=false SMTP_WEBMAIL_SECURE_COOKIES=false \
+IMAP_ENABLED=false CALDAV_ENABLED=false SUBMISSION_PORT=25870 \
+"$MAIL_BIN" serve --host 127.0.0.1 --port 2525 --disable-tls --enable-auth</code></pre>
+    <p>Open <a class="mail-text-link" href="http://localhost:8080/login">localhost:8080/login</a> and sign in as <code>you@example.test</code>. Send a message to that same address. It should appear in Inbox and Sent.</p>
+  </section>
+
+  <section class="guide-section" aria-labelledby="set-up-domain">
+    <h2 id="set-up-domain">Set up your domain</h2>
+    <p>Choose a delivery method, configure TLS and your mailboxes, then publish and verify MX, SPF, DKIM, and DMARC. Follow the deployment runbook to configure backups and check delivery before changing your live MX records.</p>
+    <p><a class="mail-text-link" href="https://github.com/mail-os/mail/blob/main/docs/DEPLOYMENT.md">Read the deployment guide <span aria-hidden="true">→</span></a></p>
+    <p><a class="mail-text-link" href="https://github.com/mail-os/mail/blob/main/docs/DEPLOYMENT_RUNBOOK.md">Read the operator runbook <span aria-hidden="true">→</span></a></p>
+  </section>
+</section>
+@endsection

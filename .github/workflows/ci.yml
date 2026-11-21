@@ -127,6 +127,9 @@ jobs:
       - name: Test Suite
         run: bun run test
 
+      - name: Verify the pinned Mail engine
+        run: bun run test:mail
+
       # This upload is reached only after lint, types and the actual tests pass.
       - name: Retain Tested Library Candidate
         if: steps.library.outputs.prepared == 'true' && steps.library.outputs.source_eligible == 'true' && github.event_name != 'pull_request'

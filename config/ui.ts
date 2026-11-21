@@ -50,7 +50,7 @@ export default {
   // all of them whatever is mounted; `false` serves only `resources/views`; an
   // array names the subtrees to keep, e.g. `['errors', 'emails']`. Applies to
   // `buddy dev` and `buddy serve` alike, and to the sitemap.
-  // defaultViews: true,
+  defaultViews: false,
 
   // What stx falls back to for a page that writes no title or description of
   // its own. Without these it is stx's own placeholders: "stx App" as the

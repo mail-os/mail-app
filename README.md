@@ -1,36 +1,29 @@
-# Mail App
+# Mail
 
-A [Stacks](https://stacksjs.com) application.
+The standalone Stacks product app for [Mail](https://github.com/mail-os/mail). The current preview explains self-hosting and the planned hosted offers. The Mail engine provides webmail and the standard mail protocols.
 
-## Getting started
+## Run the preview
 
 ```bash
-./buddy dev
+bun install --frozen-lockfile
+cp .env.example .env
+./buddy key:generate
+./buddy dev --frontend --with-localhost
 ```
 
-`./buddy doctor` checks your setup if anything does not start.
+Open [localhost:3270](http://localhost:3270). The public pages are written in stx and styled with ts-css. The preview compares deployment options without taking hosted signups or payments.
 
-## Everyday commands
+Set `MAIL_WEBMAIL_ORIGIN` to an existing Mail inbox origin to expose its sign-in link in the header.
 
-| Command | What it does |
-|---|---|
-| `./buddy dev` | Start the development servers |
-| `./buddy migrate` | Apply pending database migrations |
-| `./buddy test` | Run the test suite |
-| `./buddy typecheck` | Type check `app/`, `config/`, `resources/` and `routes/` |
-| `./buddy lint` | Lint, and `./buddy lint:fix` to fix what can be fixed |
-| `./buddy upgrade` | Move to the latest Stacks release |
-| `./buddy list` | Every other command |
+## Verify the Mail package
 
-## Where things live
+```bash
+bun run typecheck
+bun run typecheck:views
+./buddy lint
+bun run test:mail
+```
 
-- `app/`, `resources/`, `routes/`, `database/`: your application.
-- `config/`: every setting, one typed file per subsystem. System dependencies
-  are declared in `config/deps.ts`, and `deps.yaml` is generated from it.
-- `storage/framework/defaults`: the framework's default models, actions, views
-  and routes. It is a gitignored link to `node_modules/@stacksjs/defaults`, so
-  it upgrades with the `stacks` dependency. Override any default by creating the
-  same path under `app/` or `resources/`, or run `./buddy publish:defaults` to
-  commit a copy of the whole tree instead.
+The Mail compatibility check runs the binary from the pinned `@stacksjs/mail` dependency with a temporary database and loopback-only listeners. It verifies a webmail sign-in, self-delivery, and retrieval from Inbox and Sent.
 
-Read more at [stacksjs.com/docs](https://stacksjs.com/docs).
+Follow implementation and launch gates in the [Mail roadmap](https://github.com/mail-os/mail/issues/26).

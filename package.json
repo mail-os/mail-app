@@ -50,6 +50,7 @@
     "types:check": "bun run typecheck",
     "types:fix": "./buddy types:fix",
     "test": "./buddy test",
+    "test:mail": "bun scripts/check-mail-engine.ts",
     "test:ui": "./buddy test:ui",
     "test:coverage": "./buddy test:coverage",
     "test:types": "./buddy test:types",
@@ -57,11 +58,12 @@
     "probe:integrations": "./buddy integrations:probe"
   },
   "dependencies": {
-    "@stacksjs/stx": "0.2.908",
-    "stacks": "^0.75.643",
+    "@stacksjs/actions": "^0.75.643",
     "@stacksjs/env": "^0.75.643",
+    "@stacksjs/mail": "0.3.26",
     "@stacksjs/path": "^0.75.643",
-    "@stacksjs/actions": "^0.75.643"
+    "@stacksjs/stx": "0.2.908",
+    "stacks": "^0.75.643"
   },
   "workspaces": [
     "storage/framework",

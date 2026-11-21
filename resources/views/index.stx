@@ -1,41 +1,61 @@
 @extends('default')
 @section('content')
 <script server>
-/**
- * The starter page `buddy new` gives every app, at `/`.
- *
- * The document around it is `layouts/default.stx`, its <head> is
- * `resources/partials/head.stx`, and each row of the list is the `NextStep`
- * component from `resources/components`. Replace this file with your own
- * homepage and keep the three beside it.
- */
-import { config } from '@stacksjs/config'
-
-const appName = config.app.name || 'My App'
-
-const nextSteps = [
-  { icon: 'i-hugeicons-file-edit', title: 'Edit this page', path: 'resources/views/index.stx' },
-  { icon: 'i-hugeicons-layout-01', title: 'Shape the document', path: 'resources/views/layouts/default.stx' },
-  { icon: 'i-hugeicons-database-01', title: 'Define a model', path: 'app/Models' },
-  { icon: 'i-hugeicons-route-01', title: 'Add an API route', path: 'routes/api.ts' },
-  { icon: 'i-hugeicons-settings-02', title: 'Configure the app', path: 'config/app.ts' },
-]
+const pageTitle = 'Self-host email on your own domain'
+const pageDescription = 'Run Mail on your own server. Read your inbox in a browser, connect your existing mail clients, and keep your address on your own domain.'
+const canonicalPath = '/'
 </script>
-<div class="flex flex-col justify-center mx-auto px-6 py-16 max-w-2xl min-h-screen">
-  <p class="font-medium text-neutral-500 text-sm dark:text-neutral-400">Your app is running</p>
-  <h1 class="mt-2 font-semibold text-4xl tracking-tight">{{ appName }}</h1>
-  <p class="mt-4 text-neutral-600 dark:text-neutral-300">
-    Start with <code class="px-1.5 py-0.5 text-sm bg-neutral-200 dark:bg-neutral-800 rounded">./buddy dev</code>, then make it yours.
-  </p>
 
-  <ul class="mt-10 border-neutral-200 border-t dark:border-neutral-800">
-    @foreach(nextSteps as step)
-      <NextStep :icon="step.icon" :title="step.title" :path="step.path" />
-    @endforeach
-  </ul>
+<section class="hero-grid mail-width">
+  <div class="hero-copy">
+    <h1>Self-host email on your own domain.</h1>
+    <p>Run Mail on your server. Open your inbox in a browser or connect the mail client you already use.</p>
+    <div class="flex flex-wrap gap-4 items-center">
+      <a class="mail-button" href="/self-host">Read the self-hosting guide <span aria-hidden="true">→</span></a>
+      <a class="mail-text-link" href="/plans">See hosting options</a>
+    </div>
+  </div>
+  <figure class="product-frame">
+    <picture>
+      <source media="(max-width: 560px)" srcset="/assets/mail/inbox-mobile.webp">
+      <img src="/assets/mail/inbox.webp" width="1440" height="850" alt="Mail webmail with folders, a conversation list, and a selected message" fetchpriority="high">
+    </picture>
+    <figcaption>Mail webmail, shown with sample messages.</figcaption>
+  </figure>
+</section>
 
-  <p class="mt-10 text-neutral-500 text-sm dark:text-neutral-400">
-    <a class="underline underline-offset-4 hover:text-neutral-900 dark:hover:text-neutral-100" href="https://stacksjs.com/docs">Read the Stacks docs</a>
-  </p>
-</div>
+<section class="mail-width product-section" aria-labelledby="daily-mail">
+  <div>
+    <h2 id="daily-mail">What you can do with Mail today</h2>
+    <p>Use the same mailbox from webmail and an IMAP client.</p>
+  </div>
+  <dl class="feature-list">
+    <div>
+      <dt>Pick up a draft where you left it</dt>
+      <dd>Drafts save on the server, including recipients and attachments.</dd>
+    </div>
+    <div>
+      <dt>Find a conversation across folders</dt>
+      <dd>Narrow the search by sender, date, flags, or attachments.</dd>
+    </div>
+    <div>
+      <dt>Catch a mistake before a message goes out</dt>
+      <dd>Cancel a queued message during the Undo Send window.</dd>
+    </div>
+    <div>
+      <dt>Read email with remote images blocked</dt>
+      <dd>Read formatted mail in a sandbox or switch to plain text.</dd>
+    </div>
+  </dl>
+</section>
+
+<section class="mail-width product-section" aria-labelledby="hosted-mail">
+  <div>
+    <h2 id="hosted-mail">Hosted Mail is in development</h2>
+    <p>We’re building personal mailboxes on a Mail domain and paid hosting for people and teams that bring their own domain.</p>
+  </div>
+  <div>
+    <a class="mail-text-link" href="/plans">Compare self-hosted and planned hosted options <span aria-hidden="true">→</span></a>
+  </div>
+</section>
 @endsection

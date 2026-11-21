@@ -1,0 +1,263 @@
+:root {
+  color-scheme: light;
+  --paper: #f6f5ed;
+  --ink: #1b2921;
+  --muted: #4a584e;
+  --line: #cbd0c4;
+  --accent: #254d39;
+  --surface: #fffef8;
+}
+
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font-family: system-ui, sans-serif;
+}
+
+a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+
+.mail-width {
+  width: min(100% - 3rem, 78rem);
+  margin-inline: auto;
+}
+
+.mail-header,
+.mail-footer {
+  padding-block: 1.2rem;
+  font-size: .925rem;
+}
+
+.mail-header {
+  border-bottom: 1px solid var(--line);
+}
+
+.mail-footer {
+  border-top: 1px solid var(--line);
+  margin-top: 4rem;
+}
+
+.mail-header a:hover,
+.mail-footer a:hover {
+  text-decoration: underline;
+  text-underline-offset: .25em;
+}
+
+.mail-logo {
+  font-family: Georgia, serif;
+  font-size: 1.95rem;
+  line-height: 1;
+  font-weight: 700;
+  letter-spacing: -.075em;
+}
+
+.mail-logo span {
+  color: #52775a;
+}
+
+.mail-skip {
+  position: fixed;
+  top: 1rem;
+  left: 1rem;
+  z-index: 2;
+  translate: 0 calc(-100% - 1rem);
+  background: var(--surface);
+  padding: .75rem 1rem;
+}
+
+.mail-skip:focus {
+  translate: 0;
+}
+
+.hero-grid {
+  display: grid;
+  grid-template-columns: minmax(17rem, .95fr) minmax(0, 1.45fr);
+  align-items: center;
+  gap: clamp(2rem, 5vw, 4.5rem);
+  padding-block: clamp(3.75rem, 8vw, 7rem);
+}
+
+.hero-copy h1,
+.inner-page h1,
+.product-section h2,
+.guide-section h2 {
+  font-family: Georgia, serif;
+  font-weight: 500;
+  line-height: .99;
+  letter-spacing: -.06em;
+  text-wrap: balance;
+}
+
+.hero-copy h1,
+.inner-page h1 {
+  font-size: clamp(3rem, 5.75vw, 5.75rem);
+}
+
+.hero-copy p,
+.page-intro {
+  color: var(--muted);
+  font-size: clamp(1rem, 1.35vw, 1.25rem);
+  max-width: 38ch;
+  line-height: 1.55;
+  margin-block: 1.5rem 1.75rem;
+}
+
+.mail-button,
+.mail-text-link {
+  font-weight: 650;
+  font-size: .92rem;
+}
+
+.mail-button {
+  display: inline-flex;
+  align-items: center;
+  gap: .65rem;
+  min-height: 2.85rem;
+  padding: .65rem 1rem;
+  background: var(--accent);
+  color: white;
+  border-radius: .4rem;
+}
+
+.mail-button:hover {
+  background: #183d2a;
+}
+
+.mail-text-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: .25em;
+}
+
+.product-frame {
+  margin: 0;
+  padding: clamp(.6rem, 1.5vw, 1rem);
+  background: #e3e7db;
+  border: 1px solid #cad3c4;
+  border-radius: .8rem;
+}
+
+.product-frame img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: .35rem;
+  border: 1px solid #c6cec2;
+}
+
+.product-frame figcaption {
+  margin-top: .65rem;
+  color: var(--muted);
+  font-size: .8rem;
+}
+
+.product-section {
+  border-top: 1px solid var(--line);
+  display: grid;
+  grid-template-columns: minmax(12rem, .9fr) minmax(0, 1.25fr);
+  gap: 2rem;
+  padding-block: 2.5rem;
+}
+
+.product-section h2,
+.guide-section h2 {
+  font-size: clamp(1.85rem, 3vw, 2.8rem);
+  margin-bottom: .8rem;
+}
+
+.product-section p,
+.feature-list dd,
+.plan-list dd,
+.guide-section p {
+  color: var(--muted);
+  line-height: 1.6;
+  max-width: 68ch;
+}
+
+.feature-list div + div,
+.plan-list div + div {
+  border-top: 1px solid var(--line);
+}
+
+.feature-list div {
+  padding-block: .9rem;
+}
+
+.feature-list div:first-child {
+  padding-top: 0;
+}
+
+.feature-list dt,
+.plan-list dt {
+  margin-bottom: .3rem;
+  font-weight: 650;
+}
+
+.inner-page {
+  max-width: 56rem;
+  padding-top: clamp(3.5rem, 7vw, 6rem);
+}
+
+.plan-list,
+.guide-section {
+  border-top: 1px solid var(--line);
+  margin-top: 2.75rem;
+}
+
+.plan-list > div {
+  display: grid;
+  grid-template-columns: minmax(9rem, 1fr) minmax(0, 2fr);
+  gap: 1rem;
+  padding-block: 1.4rem;
+}
+
+.plan-list dt span {
+  display: block;
+  font-size: .82rem;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.guide-section {
+  padding-top: 1.75rem;
+}
+
+.guide-section p {
+  margin-block: .85rem;
+}
+
+.guide-section pre {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: .35rem;
+  overflow-x: auto;
+  padding: 1.15rem;
+  margin-block: 1.4rem;
+  font-size: .86rem;
+  line-height: 1.55;
+}
+
+@media (max-width: 780px) {
+  .hero-grid,
+  .product-section {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 560px) {
+  .mail-width {
+    width: calc(100% - 2rem);
+  }
+
+  .product-frame img {
+    aspect-ratio: 390 / 768;
+    object-fit: contain;
+  }
+
+  .plan-list > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: .35rem;
+  }
+}
