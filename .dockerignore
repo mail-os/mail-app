@@ -1,0 +1,15 @@
+.git
+.github
+.claude
+.idea
+.vscode
+.qb
+**/.qb
+node_modules
+pantry
+storage/logs
+storage/framework/**/node_modules
+storage/framework/**/storage/logs
+coverage
+*.log
+.DS_Store

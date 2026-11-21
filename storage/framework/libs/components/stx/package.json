@@ -1,0 +1,31 @@
+{
+  "name": "@stacksjs/hello-world-stx",
+  "type": "module",
+  "version": "0.75.643",
+  "description": "Your STX component library description",
+  "license": "MIT",
+  "keywords": [
+    "component",
+    "library",
+    "typescript",
+    "javascript"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "main": "dist/index.js",
+  "module": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "README.md",
+    "dist"
+  ],
+  "scripts": {
+    "dev": "../../../../../buddy dev:components",
+    "build": "bun build.ts",
+    "prepublishOnly": "bun run build"
+  }
+}
