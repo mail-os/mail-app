@@ -33,6 +33,7 @@ const previewImage = siteUrl && (headPath === '/' || headPath === '/product') ? 
 </script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/png" href="/assets/mail/mail-icon-192.png">
 <title>{{ headTitle }}</title>
 <meta name="description" content="{{ headDescription }}">
 @if(hideFromSearch)

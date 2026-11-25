@@ -234,6 +234,10 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None)
         assert status == 200 and f"Sitemap: {origin}/sitemap.xml".encode() in robots
         status, _, landing = call(origin + "/")
         assert status == 200 and f'<link rel="canonical" href="{origin}{home}">'.encode() in landing
+        icon = "/assets/mail/mail-icon-192.png"
+        assert f'<link rel="icon" type="image/png" href="{icon}">'.encode() in landing
+        status, headers, image = call(origin + icon)
+        assert status == 200 and headers.get_content_type() == "image/png" and image.startswith(b"\x89PNG\r\n\x1a\n")
 
     def measure_free_activity(expected):
         subprocess.run(
