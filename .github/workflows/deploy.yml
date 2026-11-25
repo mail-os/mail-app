@@ -127,10 +127,6 @@ jobs:
           # The exact commit CI approved, not whatever main points at now.
           ref: ${{ github.event.workflow_run.head_sha || github.ref }}
 
-      - name: Setup Bun
-        if: steps.check.outputs.configured == 'true'
-        uses: oven-sh/setup-bun@v2
-
       - name: Setup Pantry
         if: steps.check.outputs.configured == 'true'
         uses: pantry-pm/pantry/packages/action@cdb82193cb344c2b881a88ea79f88243f5522e0f # v0.11.75
@@ -139,6 +135,12 @@ jobs:
         # a deploy needs none of them: Bun comes from the step above.
         with:
           install: 'false'
+
+      - name: Setup the pinned Bun runtime
+        if: steps.check.outputs.configured == 'true'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
 
       - name: Install dependencies
         if: steps.check.outputs.configured == 'true'

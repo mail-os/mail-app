@@ -156,6 +156,11 @@ jobs:
         with:
           install: 'false'
 
+      - name: Setup the pinned Bun runtime
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+
       - name: Package the selected app revision
         run: |
           mkdir "$RUNNER_TEMP/mail-app-staging-source"
