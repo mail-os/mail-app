@@ -27,6 +27,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -190,6 +191,7 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None)
                    DB_CONNECTION="sqlite", DB_DATABASE_PATH=str(sandbox / "stacks.sqlite"),
                    DB_QUERY_LOGGING_ENABLED="false",
                    STACKS_DEFAULT_ROUTES="none", MAIL_FREE_SIGNUP_ENABLED="true",
+                   MAIL_PRODUCT_PATH="/",
                    MAIL_FREE_SIGNUP_DOMAIN=domain, MAIL_FREE_SIGNUP_ORIGIN=origin,
                    MAIL_FREE_SIGNUP_DB=str(sandbox / "signups.db"), MAIL_FREE_SIGNUP_QUOTA_BYTES="10485760",
                    MAIL_FREE_SIGNUP_SEND_RECIPIENTS_PER_DAY="1",
@@ -221,6 +223,17 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None)
 
     def call(url, payload=None, headers=None):
         return request(url, payload, headers, context=ca)
+
+    def check_crawl_metadata(home):
+        status, _, body = call(origin + "/sitemap.xml")
+        assert status == 200
+        locations = [entry.text for entry in ElementTree.fromstring(body).findall(".//{*}loc")]
+        expected = {origin + path for path in (home, "/help", "/plans", "/self-host")}
+        assert len(locations) == len(expected) and set(locations) == expected, locations
+        status, _, robots = call(origin + "/robots.txt")
+        assert status == 200 and f"Sitemap: {origin}/sitemap.xml".encode() in robots
+        status, _, landing = call(origin + "/")
+        assert status == 200 and f'<link rel="canonical" href="{origin}{home}">'.encode() in landing
 
     def measure_free_activity(expected):
         subprocess.run(
@@ -291,6 +304,7 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None)
         with process(serve + ["--disable-tls", "--port", catch_smtp, "--disable-auth"], catch_work, catch_env, sandbox / "catcher.log"):
             with process(app_command, ROOT, app_env, sandbox / "app.log") as app:
                 ready(app, front + "/api/hello")
+                check_crawl_metadata("/")
                 status, _, home = call(origin + "/")
                 assert status == 200 and b'href="/self-host"' in home
                 assert b'href="/signup">Create a free mailbox' in home
@@ -353,9 +367,11 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None)
         # A fresh Stacks process must observe the committed account from the
         # private API and complete activation without starting a second operation.
         activate = origin + "/api/signup/activate"
+        app_env["MAIL_PRODUCT_PATH"] = "/product"
         with (process(serve + ["--disable-tls", "--port", catch_smtp, "--disable-auth"], catch_work, catch_env, sandbox / "catcher-restarted.log"),
               process(app_command, ROOT, app_env, sandbox / "app-restarted.log") as app):
             ready(app, front + "/api/hello")
+            check_crawl_metadata("/product")
             for view in ["/plans", "/signup"]:
                 status, _, page = call(origin + view)
                 assert status == 200 and b"10 MiB" in page and b"1 recipient per day" in page, (view, status)

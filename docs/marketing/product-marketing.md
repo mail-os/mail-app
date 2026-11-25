@@ -1,8 +1,8 @@
 # Mail product positioning and public claims
 
-**Version** v1
+**Version** v2
 
-**Updated** 2026-11-22
+**Updated** 2026-11-25
 
 ## Positioning
 
@@ -31,18 +31,22 @@ These audiences and objections are working assumptions drawn from the issue brie
 
 The local installation guide pins `@stacksjs/mail@0.3.26`. The preview feature checks below refer to `09679b7`. The screenshots refreshed for the launch handoff use `7ac3098`. Recheck the relevant evidence when either version changes. [Release handoff](release-handoff.md)
 
+Production serves the product homepage at `/product`. Shared staging serves it at `/`. Both deployments keep free signup closed. Staging also exposes the sandbox billing preview to eligible accounts. [Production product page](https://mail.stacksjs.com/product) · [Shared staging](https://app.mail-qa.stacksjs.com/)
+
 | Public wording or offer | Status and proof |
 | --- | --- |
 | Run Mail on your server with your own domain. Read mail in a browser or an IMAP client. | Published. The pinned binary smoke test creates a mailbox and verifies sign-in, local send, Inbox, and Sent. The native webmail guide describes the same Maildir used by SMTP and IMAP. [Published webmail guide](https://github.com/mail-os/mail/blob/v0.3.26/WEBMAIL.md#native-webmail) |
 | Resume saved drafts with recipients and attachments, search across folders, and use Undo Send while a message waits in Outbox. | Published. These are documented in the published mailbox experience. Undo is available before dispatch begins. [Published mailbox experience](https://github.com/mail-os/mail/blob/v0.3.26/WEBMAIL.md#mailbox-experience) |
 | Read a formatted message as plain text. | Published. The webmail reader offers the HTML/plain-text control. [Published reader template](https://github.com/mail-os/mail/blob/v0.3.26/packages/webmail/pages/index.stx) |
 | Calendar day, week, month, and agenda views, ICS import preview, and download of owned calendars. | Release preview. The native DAV fixture checks import and owned exports, and browser journeys cover Calendar. The launch handoff records the Inbox and Calendar screenshots and their candidate revision. [Candidate webmail guide](https://github.com/mail-os/mail/blob/09679b7c57e3c479b0ada10044037c6f20d97e31/WEBMAIL.md) · [Native DAV test](https://github.com/mail-os/mail/blob/09679b7c57e3c479b0ada10044037c6f20d97e31/scripts/test-dav-https.py) · [Screenshot evidence](release-handoff.md#screenshots-and-setup) |
-| One personal address on the configured Mail domain and the displayed storage and daily sending limits. | Gated hosted rollout. Stacks displays values from `app/Signup/config.ts`. The native daemon verifies the same byte and recipient allowances. Checkout and bringing a custom domain belong to the paid plan. [Signup verification](https://github.com/mail-os/mail/issues/57#issuecomment-7071200901) · [Hosted limits](https://github.com/mail-os/mail/issues/61) |
+| One personal address on the configured Mail domain and the displayed storage and daily sending limits. | Gated hosted rollout. The plans page and signup read the same hosted catalog as provisioning. The native daemon enforces the resulting byte and recipient limits. [Shared staging signup verification](https://github.com/mail-os/mail/issues/57#issuecomment-7146146494) · [Hosted limits](https://github.com/mail-os/mail/issues/61) |
+| Configured paid preview limits are shared by the plans page, checkout and mailbox provisioning. | Sandbox preview. Shared staging shows up to five mailboxes per subscription, with 10 MiB and three daily recipients per mailbox. These values come from the staging configuration. The live sandbox run verified Checkout, the billing portal and webhook reconciliation. [Staging catalog](https://github.com/mail-os/mail/issues/61#issuecomment-7172259437) · [Sandbox verification](https://github.com/mail-os/mail/issues/60#issuecomment-7147013504) |
 | Preview and resume an IMAP transfer. Export Maildir messages, ICS calendars, and vCards as an operator. | Release preview. Native fixtures verify transfer and restart. The export includes owned calendars and address books and follows the limits documented for the candidate. [Candidate import and export guide](https://github.com/mail-os/mail/blob/09679b7c57e3c479b0ada10044037c6f20d97e31/WEBMAIL.md#portable-mailbox-export) · [Import issue](https://github.com/mail-os/mail/issues/53) · [Export issue](https://github.com/mail-os/mail/issues/54) |
 | Publish DNS records, test delivery, and set up backups before moving your live address. | Self-host operator steps. [Published deployment guide](https://github.com/mail-os/mail/blob/v0.3.26/docs/DEPLOYMENT.md) · [Published operator runbook](https://github.com/mail-os/mail/blob/v0.3.26/docs/DEPLOYMENT_RUNBOOK.md) |
 
-Paid hosting, a general hosted launch date, and hosted service guarantees stay out of public offer copy until there is deployment and operational evidence. [Paid hosting](https://github.com/mail-os/mail/issues/62) · [Launch issue](https://github.com/mail-os/mail/issues/85)
+The public paid offer still needs launch pricing and terms. A general hosted launch date and service guarantees require operational approval. [Paid hosting](https://github.com/mail-os/mail/issues/62) · [Launch issue](https://github.com/mail-os/mail/issues/85)
 
 ## Changelog
 
+- v2 (2026-11-25) records the deployed product path, signup gate, and verified sandbox catalog.
 - v1 (2026-11-22) records the audience, offer boundaries, and proof for the homepage, hosting comparison, and self-hosting guide.

@@ -1,6 +1,8 @@
 import type { AppConfig } from '@stacksjs/types'
 import { env } from '@stacksjs/env'
 
+const productAtSubpath = process.env.MAIL_PRODUCT_PATH === '/product'
+
 /**
  * **Application Configuration**
  *
@@ -38,8 +40,8 @@ export default {
   seo: {
     sitemap: {
       // Concrete URLs for dynamic routes, e.g. '/products/blue-mug'.
-      include: [],
-      exclude: [],
+      include: productAtSubpath ? [{ loc: '/product', priority: 1, changefreq: 'weekly' }] : [],
+      exclude: productAtSubpath ? ['/'] : [],
     },
     robots: {
       // Added to the default '/api/'.
