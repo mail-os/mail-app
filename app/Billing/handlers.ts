@@ -1,7 +1,7 @@
 import type { Request as RouteRequest } from '@stacksjs/router'
 import type { Stripe } from '@stacksjs/payments'
 import { authenticatedUser } from '@stacksjs/auth/middleware'
-import { assertSameOriginUrl, stripe } from '@stacksjs/payments'
+import { assertSameOriginUrl, manageCheckout, stripe } from '@stacksjs/payments'
 import { readJsonBody, RequestBodyError } from '@stacksjs/router'
 import { hostedMailboxName, hostedMailboxPassword, hostedWebmailExchange } from '../Provisioning/address'
 import type { MailboxAccessWindow } from '../Provisioning/client'
@@ -36,7 +36,8 @@ function redirectUrl(value: string | null, host: string): string {
   return url.href
 }
 
-type BillingAction = (request: RouteRequest, config: HostedBillingConfig, db: BillingStore, account: string, email: string) => Promise<Response>
+type BillingUser = Parameters<typeof manageCheckout.create>[0]
+type BillingAction = (request: RouteRequest, config: HostedBillingConfig, db: BillingStore, account: string, email: string, user: BillingUser) => Promise<Response>
 
 export function billingRoute(action: BillingAction) {
   return async (request: RouteRequest): Promise<Response> => {
@@ -56,7 +57,7 @@ export function billingRoute(action: BillingAction) {
       return problem(403, 'Sign in with your account to manage billing.')
 
     try {
-      return await action(request, config, billingStore(config.database), user.uuid, user.email)
+      return await action(request, config, billingStore(config.database), user.uuid, user.email, user)
     }
     catch (error) {
       if (error instanceof RequestBodyError)
@@ -273,7 +274,7 @@ export async function completePaidMailbox(billing: HostedBillingConfig, db: Bill
   }
 }
 
-export const startCheckout = billingRoute(async (request, config, db, account, email) => {
+export const startCheckout = billingRoute(async (request, config, db, account, email, user) => {
   if (request.headers.get('Content-Type')?.split(';')[0]?.trim() !== 'application/json')
     return problem(415, 'Send the checkout form as JSON.')
   const data = await readJsonBody(request.clone(), 4096)
@@ -354,9 +355,7 @@ export const startCheckout = billingRoute(async (request, config, db, account, e
   if (params.customer !== customer || params.line_items?.[0]?.price !== price || params.line_items[0].quantity !== seats)
     return problem(409, 'A checkout is already open. Retry with the same billing interval and mailbox count.')
 
-  // Stacks Payments supplies the Stripe client. Use its request options here
-  // to retain the attempt key on currently published Stacks versions.
-  const session = existingSession ?? await stripe.checkout.sessions.create(params, { idempotencyKey: `mail-checkout:${attempt.id}` })
+  const session = existingSession ?? await manageCheckout.create(user, params, { idempotencyKey: `mail-checkout:${attempt.id}` })
   if (session.livemode !== false || session.customer !== customer || session.client_reference_id !== attempt.id)
     throw new Error('Stripe returned an unrelated checkout.')
   db.bindSession(account, attempt.id, session.id)
