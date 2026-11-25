@@ -9,6 +9,21 @@ uses the stack's fixed-port Session Manager document to reach native Mail
 through `http://127.0.0.1:18099`. The two runtime environment files under
 `/etc/mail-app-staging` stay on the staging host.
 
+On the shared host, install the project's scheduler unit when hosted billing
+or free signup is enabled. It uses the same protected environment as the API.
+
+```bash
+sudo install -m 0644 cloud/recipes/mail-app-staging-scheduler.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now mail-app-staging-scheduler.service
+```
+
+The worker follows the active release. Verify its journal after a scheduled
+run and check the authenticated operations endpoint for a fresh billing
+reconciliation heartbeat. With both hosted features disabled, disable the
+shared staging scheduler unit with
+`sudo systemctl disable --now mail-app-staging-scheduler.service`.
+
 Package an exact app commit that contains the hosted source. Use its pinned
 Bun version and a Git version that supports `git archive --mtime`.
 
@@ -36,8 +51,8 @@ bun --no-env-file /path/to/shared-staging-release.ts preflight /path/to/mail-app
 Preflight verifies the received bytes, installs the candidate in a disposable
 directory with the frozen lockfile, and uses the installed client to check
 the real provisioning listener. It runs as the Mail app service account with
-the staging systemd environment and checks that the active release and all
-three service processes stayed the same.
+the staging systemd environment and checks that the active release and
+service processes stayed the same.
 
 Activate the approved bundle on the same instance:
 
@@ -46,8 +61,8 @@ bun --no-env-file /path/to/shared-staging-release.ts activate /path/to/mail-app-
 ```
 
 Activation repeats preflight, publishes the release under its digest, and
-atomically replaces `current`. The tool restarts the API and web services
-and verifies both routes through local Nginx with the staging TLS hostname.
+atomically replaces `current`. The tool restarts the API, web, and enabled
+scheduler services and verifies the HTTPS routes through local Nginx.
 It restores and rechecks the previous release if either route fails. The
 provisioning tunnel keeps running through the switch. Activation and rollback
 share a lock.

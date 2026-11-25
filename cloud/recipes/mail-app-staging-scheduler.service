@@ -1,0 +1,22 @@
+[Unit]
+Description=Hosted Mail reconciliation on shared staging
+Wants=network-online.target mail-app-staging-provisioning.service
+After=network-online.target mail-app-staging-api.service mail-app-staging-provisioning.service
+PartOf=mail-app-staging-api.service
+
+[Service]
+Type=simple
+User=mail-app-staging
+Group=mail-app-staging
+WorkingDirectory=/opt/mail-app-staging/current
+EnvironmentFile=/etc/mail-app-staging/environment
+EnvironmentFile=/etc/mail-app-staging/60-stripe-sandbox.env
+ExecStart=/usr/local/bin/bun --no-env-file node_modules/@stacksjs/buddy/dist/cli.js schedule:run
+KillSignal=SIGINT
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

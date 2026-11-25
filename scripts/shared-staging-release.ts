@@ -10,7 +10,9 @@ const stagingProvisioning = 'http://127.0.0.1:18099'
 const releaseFile = 'mail-app-staging-release.json'
 const revisionPattern = /^[a-f0-9]{40}$/
 const digestPattern = /^[a-f0-9]{64}$/
-const stageServices = ['mail-app-staging-api.service', 'mail-app-staging-web.service', 'mail-app-staging-provisioning.service']
+const stageAppServices = ['mail-app-staging-api.service', 'mail-app-staging-web.service']
+const stageScheduler = 'mail-app-staging-scheduler.service'
+const stageTunnel = 'mail-app-staging-provisioning.service'
 const stageEnvFiles = ['/etc/mail-app-staging/environment', '/etc/mail-app-staging/60-stripe-sandbox.env']
 const stageUser = 'mail-app-staging'
 const stageRoot = '/opt/mail-app-staging'
@@ -153,11 +155,17 @@ function mainPid(service: string): string {
   return run(['systemctl', 'show', service, '--property=MainPID', '--value'], '/', stageEnv).trim()
 }
 
+function releaseServices(): string[] {
+  const scheduler = Bun.spawnSync(['systemctl', 'is-enabled', '--quiet', stageScheduler], { env: stageEnv })
+  return scheduler.exitCode === 0 ? [...stageAppServices, stageScheduler] : stageAppServices
+}
+
 async function withCandidate(archive: string, revision: string, checksum: string, activate?: (candidate: string, current: string) => Promise<void>): Promise<void> {
   if (!revisionPattern.test(revision) || !digestPattern.test(checksum))
     throw new Error('Supply the full app commit SHA and archive SHA-256.')
   const current = currentRelease()
-  const before = stageServices.map(mainPid)
+  const services = [...releaseServices(), stageTunnel]
+  const before = services.map(mainPid)
 
   const scratch = mkdtempSync(join(stageReleases, '.preflight.'))
   try {
@@ -183,7 +191,7 @@ async function withCandidate(archive: string, revision: string, checksum: string
       `--property=User=${stageUser}`, `--property=Group=${stageUser}`, `--property=WorkingDirectory=${candidate}`,
       ...stageEnvFiles.map(file => `--property=EnvironmentFile=${file}`),
       '/usr/local/bin/bun', '--no-env-file', 'run', 'scripts/shared-staging-release.ts', 'check-runtime', revision], '/', stageEnv)
-    if (readlinkSync(stageCurrent) !== current || stageServices.map(mainPid).some((pid, index) => pid !== before[index]))
+    if (readlinkSync(stageCurrent) !== current || services.map(mainPid).some((pid, index) => pid !== before[index]))
       throw new Error('The staging release or a service changed during preflight.')
     console.log(report.trim())
     await activate?.(candidate, current)
@@ -223,12 +231,12 @@ export async function switchRelease(current: string, target: string, refresh: (r
   }
 }
 
-async function verifyWebAndApi(release: string): Promise<void> {
+async function verifyRelease(release: string, services: string[]): Promise<void> {
   const request = ['curl', '--fail', '--silent', '--show-error', '--max-time', '3',
     '--resolve', 'app.mail-qa.stacksjs.com:443:127.0.0.1']
   for (let attempt = 0; attempt < 15; attempt++) {
     try {
-      const selected = stageServices.slice(0, 2).map(mainPid).every(pid => readlinkSync(`/proc/${pid}/cwd`) === release)
+      const selected = services.map(mainPid).every(pid => readlinkSync(`/proc/${pid}/cwd`) === release)
       if (selected && run([...request, `${stagingOrigin}/api/hello`], '/', stageEnv).trim() === 'hello world') {
         run([...request, '--head', stagingOrigin], '/', stageEnv)
         return
@@ -239,7 +247,7 @@ async function verifyWebAndApi(release: string): Promise<void> {
     }
     await Bun.sleep(1_000)
   }
-  throw new Error('The staging Web and API routes did not pass their HTTPS checks.')
+  throw new Error('The staging processes or HTTPS routes did not pass their release checks.')
 }
 
 async function transition(current: string, target: string): Promise<void> {
@@ -247,18 +255,19 @@ async function transition(current: string, target: string): Promise<void> {
     throw new Error('The active release changed before the switch.')
   if (!lstatSync(target).isDirectory())
     throw new Error('The target release must be an installed staging directory.')
+  const services = releaseServices()
   if (current === target) {
-    await verifyWebAndApi(current)
+    await verifyRelease(current, services)
     console.log(JSON.stringify({ active: basename(current), changed: false }))
     return
   }
-  const tunnel = mainPid(stageServices[2])
+  const tunnel = mainPid(stageTunnel)
   // Report both digests before the switch so the operator can recover an interrupted command.
   console.log(JSON.stringify({ previous: basename(current), target: basename(target) }))
   await switchRelease(stageCurrent, target, async (selected) => {
-    run(['systemctl', 'restart', ...stageServices.slice(0, 2)], '/', stageEnv)
-    await verifyWebAndApi(selected)
-    if (mainPid(stageServices[2]) !== tunnel)
+    run(['systemctl', 'restart', ...services], '/', stageEnv)
+    await verifyRelease(selected, services)
+    if (mainPid(stageTunnel) !== tunnel)
       throw new Error('The staging provisioning tunnel changed during the switch.')
   })
   console.log(JSON.stringify({ active: basename(target), previous: basename(current), changed: true }))
