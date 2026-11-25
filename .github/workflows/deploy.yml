@@ -78,27 +78,46 @@ jobs:
     runs-on: ubuntu-latest
     # Attach a GitHub Environment to get required reviewers and to scope these
     # secrets to it.
-    environment: ${{ github.event.inputs.environment || 'production' }}
+    environment:
+      name: ${{ github.event.inputs.environment || 'production' }}
+      url: ${{ steps.deploy.outputs.url }}
+    env:
+      DEPLOY_ENVIRONMENT: ${{ github.event.inputs.environment || 'production' }}
+      APP_ENV: ${{ github.event.inputs.environment || 'production' }}
+      EXPECTED_DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
     steps:
-      # A fresh app has nowhere to deploy to, and a red X on day one is worse
-      # than no deploy, so every step below is gated on the two secrets that
-      # cannot be defaulted. Without them this finishes green with a notice
-      # saying exactly what to add.
-      #
-      # Checked here rather than in `if:` on the job, because a job-level
-      # condition cannot read `secrets`.
+      - name: Select deployment credentials
+        id: target
+        run: |
+          case "$DEPLOY_ENVIRONMENT" in
+            production) suffix='' ;;
+            staging) suffix='_STAGING' ;;
+            development) suffix='_DEVELOPMENT' ;;
+            *) exit 1 ;;
+          esac
+          printf 'suffix=%s\ndotenv=DOTENV_PRIVATE_KEY_%s\n' "$suffix" "${DEPLOY_ENVIRONMENT^^}" >> "$GITHUB_OUTPUT"
+
+      # Automated production runs can skip deployment until it is configured.
+      # An explicit staging or development deploy reports missing credentials.
       - name: Is deployment configured?
         id: check
         env:
-          DOTENV_PRIVATE_KEY_PRODUCTION: ${{ secrets.DOTENV_PRIVATE_KEY_PRODUCTION }}
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_DOTENV_KEY: ${{ secrets[steps.target.outputs.dotenv] }}
+          DEPLOY_SSH_KEY: ${{ secrets[format('DEPLOY_SSH_KEY{0}', steps.target.outputs.suffix)] }}
+          HCLOUD_TOKEN: ${{ secrets[format('HCLOUD_TOKEN{0}', steps.target.outputs.suffix)] }}
+          DOTENV_KEY_NAME: ${{ steps.target.outputs.dotenv }}
+          SECRET_SUFFIX: ${{ steps.target.outputs.suffix }}
         run: |
-          if [ -n "$DOTENV_PRIVATE_KEY_PRODUCTION" ] && [ -n "$DEPLOY_SSH_KEY" ]; then
+          if [ -n "$DEPLOY_DOTENV_KEY" ] && [ -n "$DEPLOY_SSH_KEY" ] && { [ "$DEPLOY_ENVIRONMENT" = production ] || [ -n "$HCLOUD_TOKEN" ]; }; then
             echo 'configured=true' >> "$GITHUB_OUTPUT"
           else
             echo 'configured=false' >> "$GITHUB_OUTPUT"
-            echo '::notice::Deployment is not configured, so this run did nothing. Add DEPLOY_SSH_KEY (a private key the target server trusts) and DOTENV_PRIVATE_KEY_PRODUCTION (from .env.keys) to deploy on every green push to main.'
+            if [ "$DEPLOY_ENVIRONMENT" != production ]; then
+              echo "::error::Configure $DOTENV_KEY_NAME, DEPLOY_SSH_KEY$SECRET_SUFFIX, and HCLOUD_TOKEN$SECRET_SUFFIX in the $DEPLOY_ENVIRONMENT GitHub environment."
+              exit 1
+            fi
+            echo '::notice::Production deployment requires DEPLOY_SSH_KEY and DOTENV_PRIVATE_KEY_PRODUCTION.'
           fi
 
       - name: Checkout
@@ -125,6 +144,12 @@ jobs:
         if: steps.check.outputs.configured == 'true'
         run: bun install --frozen-lockfile
 
+      - name: Check runtime environment
+        if: steps.check.outputs.configured == 'true'
+        run: bun scripts/deploy-target.ts check
+        env:
+          DEPLOY_DOTENV_KEY: ${{ secrets[steps.target.outputs.dotenv] }}
+
       # The deploy talks to the server as root over SSH with BatchMode on, so
       # the key has to be in an agent before it runs — there is no prompt to
       # fall back to.
@@ -132,7 +157,7 @@ jobs:
         if: steps.check.outputs.configured == 'true'
         uses: webfactory/ssh-agent@v0.9.0
         with:
-          ssh-private-key: ${{ secrets.DEPLOY_SSH_KEY }}
+          ssh-private-key: ${{ secrets[format('DEPLOY_SSH_KEY{0}', steps.target.outputs.suffix)] }}
 
       # An agent is not enough on its own. ts-cloud reads the PUBLIC key off
       # disk to register it on the server, and an agent holds keys in memory
@@ -143,7 +168,7 @@ jobs:
       - name: Write the deploy key to disk
         if: steps.check.outputs.configured == 'true'
         env:
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_SSH_KEY: ${{ secrets[format('DEPLOY_SSH_KEY{0}', steps.target.outputs.suffix)] }}
         run: |
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
@@ -155,19 +180,13 @@ jobs:
       - name: Deploy
         id: deploy
         if: steps.check.outputs.configured == 'true'
-        run: ./buddy deploy --${{ github.event.inputs.environment == 'staging' && 'staging' || github.event.inputs.environment == 'development' && 'dev' || 'prod' }} --yes
+        run: bun scripts/deploy-target.ts deploy
         env:
-          # Decrypts .env.production. Without it the encrypted values silently
-          # fall back to defaults, which is how an app deploys with the wrong
-          # APP_KEY and invalidates every session it had.
-          DOTENV_PRIVATE_KEY_PRODUCTION: ${{ secrets.DOTENV_PRIVATE_KEY_PRODUCTION }}
-          # DNS records are written through the registrar that administers the
-          # zone, declared in config/cloud.ts. Keep these in the environment
-          # even when they are also in .env.production — a missing one now
-          # fails loudly instead of reaching for another provider's keys.
-          PORKBUN_API_KEY: ${{ secrets.PORKBUN_API_KEY }}
-          PORKBUN_SECRET_KEY: ${{ secrets.PORKBUN_SECRET_KEY }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          DEPLOY_DOTENV_KEY: ${{ secrets[steps.target.outputs.dotenv] }}
+          HCLOUD_TOKEN: ${{ secrets[format('HCLOUD_TOKEN{0}', steps.target.outputs.suffix)] }}
+          PORKBUN_API_KEY: ${{ secrets[format('PORKBUN_API_KEY{0}', steps.target.outputs.suffix)] }}
+          PORKBUN_SECRET_KEY: ${{ secrets[format('PORKBUN_SECRET_KEY{0}', steps.target.outputs.suffix)] }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets[format('CLOUDFLARE_API_TOKEN{0}', steps.target.outputs.suffix)] }}
           # macOS resource forks in a tarball built on a developer machine make
           # the extraction on the server noisy and occasionally fatal.
           COPYFILE_DISABLE: '1'
@@ -186,8 +205,12 @@ jobs:
       - name: Roll back what this deploy made live
         if: failure() && steps.deploy.outcome == 'failure'
         run: |
-          ./buddy deploy:rollback --env ${{ github.event.inputs.environment || 'production' }} --all --only-if-live "$GITHUB_SHA" || echo "::error::The rollback did not complete; check which release each site serves."
-          echo "::error::Deploy of ${GITHUB_SHA::7} failed; sites it had switched were rolled back."
+          if bun scripts/deploy-target.ts rollback; then
+            echo "::error::Deploy of ${EXPECTED_DEPLOY_SHA::7} failed. Rollback completed."
+          else
+            echo '::error::Rollback failed. Check which release each site serves.'
+          fi
           exit 1
         env:
-          DOTENV_PRIVATE_KEY_PRODUCTION: ${{ secrets.DOTENV_PRIVATE_KEY_PRODUCTION }}
+          DEPLOY_DOTENV_KEY: ${{ secrets[steps.target.outputs.dotenv] }}
+          HCLOUD_TOKEN: ${{ secrets[format('HCLOUD_TOKEN{0}', steps.target.outputs.suffix)] }}

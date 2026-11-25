@@ -1,0 +1,122 @@
+@extends('default')
+@section('content')
+<script server>
+import { freeMailboxLimits, freeSignupConfig } from '../../app/Signup/config'
+const pageTitle = 'Create a free mailbox'
+const pageDescription = 'Create one personal mailbox on the Mail service domain.'
+const canonicalPath = '/signup'
+const noindex = true
+const signup = freeSignupConfig()
+const serviceDomain = signup?.domain ?? ''
+const addressSuffix = serviceDomain ? '@' + serviceDomain : ''
+const hostedLimits = signup ? freeMailboxLimits(signup) : ''
+</script>
+
+<section class="inner-page mail-width">
+  <h1>Create a free mailbox</h1>
+  @if(!serviceDomain)
+    <p class="page-intro">Free hosted signup is currently unavailable.</p>
+    <a class="mail-text-link" href="/self-host">Read the self-hosting guide</a>
+  @else
+    <p class="page-intro">Choose an address on {{ serviceDomain }} and confirm a recovery email you can already open.</p>
+    <p>{{ hostedLimits }}</p>
+    <script client>
+    import { readCsrfToken, withCsrfHeader } from '@stacksjs/browser/composables/csrf'
+
+    const name = state('')
+    const recovery = state('')
+    const code = state('')
+    const password = state('')
+    const message = state('')
+    const error = state('')
+    const busy = state(false)
+    const stage = state('reserve')
+    const mailbox = state('')
+    const signIn = state('')
+    const handoff = state<{ proof: string, expires_at: number, exchange: string } | null>(null)
+
+    function openWebmail(event: SubmitEvent) {
+      const proof = handoff()
+      if (proof && proof.expires_at > Math.floor(Date.now() / 1000)) return
+      event.preventDefault()
+      handoff.set(null)
+      message.set('This sign-in has expired. Open webmail and use your mailbox password.')
+    }
+
+    async function submit(path: string, data: Record<string, string>) {
+      if (busy()) return
+      busy.set(true)
+      error.set('')
+      message.set('')
+      try {
+        if (!readCsrfToken())
+          await fetch('/api/signup', { cache: 'no-store', credentials: 'same-origin' })
+        const response = await fetch(path, {
+          method: 'POST',
+          headers: withCsrfHeader({ 'Content-Type': 'application/json' }),
+          credentials: 'same-origin',
+          body: JSON.stringify(data),
+        })
+        const result = await response.json()
+        if (!response.ok) { error.set(result.message || 'Try again shortly.'); return }
+        if (path === '/api/signup/activate') {
+          mailbox.set(result.mailbox)
+          signIn.set(result.signIn)
+          handoff.set(result.handoff ?? null)
+          password.set('')
+          code.set('')
+          stage.set('active')
+        }
+        else {
+          message.set(result.message)
+          stage.set('verify')
+        }
+      }
+      catch {
+        error.set('Could not reach Mail. Try again shortly.')
+      }
+      finally {
+        busy.set(false)
+      }
+    }
+    </script>
+    <p :if="error" class="signup-error" role="alert" :text="error"></p>
+    <p :if="message" class="signup-notice" role="status" :text="message"></p>
+    <form :if="stage === 'reserve'" class="signup-form" @submit.prevent="submit('/api/signup', { name: name(), recovery: recovery() })">
+      <div>
+        <label for="name">Mailbox name</label>
+        <div class="signup-address"><input id="name" x-model="name" required minlength="2" maxlength="32" autocomplete="off" spellcheck="false" aria-describedby="mailbox-domain"><span id="mailbox-domain">{{ addressSuffix }}</span></div>
+      </div>
+      <div>
+        <label for="recovery">Recovery email</label>
+        <input id="recovery" type="email" x-model="recovery" required maxlength="254" autocomplete="email">
+      </div>
+      <button type="submit" class="mail-button" :disabled="busy">Email me a verification code</button>
+      <button type="button" class="mail-text-link" @click="stage.set('verify')">I already have a code</button>
+    </form>
+    <form :if="stage === 'verify'" class="signup-form" @submit.prevent="submit('/api/signup/activate', { code: code(), password: password() })">
+      <div>
+        <label for="code">Verification code</label>
+        <input id="code" x-model="code" required maxlength="43" autocomplete="one-time-code" spellcheck="false">
+      </div>
+      <div>
+        <label for="password">Mail password</label>
+        <input id="password" type="password" x-model="password" required minlength="12" maxlength="1024" autocomplete="new-password">
+      </div>
+      <button type="submit" class="mail-button" :disabled="busy">Create my mailbox</button>
+      <button type="button" class="mail-text-link" @click="stage.set('reserve')">Change address or request a new code</button>
+    </form>
+    <section :if="stage === 'active'" class="signup-form" aria-live="polite">
+      <h2>Your mailbox is ready</h2>
+      <p class="w-full [overflow-wrap:anywhere]" :text="mailbox"></p>
+      <form :if="handoff" method="post" :action="handoff?.exchange" @submit="openWebmail($event)">
+        <input type="hidden" name="proof" :value="handoff?.proof">
+        <button class="mail-button" type="submit">Open webmail</button>
+      </form>
+      <a :if="handoff" class="mail-text-link" :href="signIn">Sign in with a mailbox password</a>
+      <a :if="!handoff" class="mail-button" :href="signIn">Open webmail</a>
+      <p>Send yourself a message, then look for it in Inbox and Sent.</p>
+    </section>
+  @endif
+</section>
+@endsection

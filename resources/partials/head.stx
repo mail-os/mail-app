@@ -14,6 +14,7 @@ interface InheritedContext {
   pageTitle?: string
   pageDescription?: string
   canonicalPath?: string
+  noindex?: boolean
 }
 
 const appName = config.app.name || 'My App'
@@ -27,11 +28,21 @@ const headTitle = typeof pageTitle !== 'undefined' && pageTitle ? `${pageTitle} 
 const headDescription = typeof pageDescription !== 'undefined' && pageDescription ? pageDescription : `${appName} is up and running.`
 const headPath = typeof canonicalPath !== 'undefined' && canonicalPath ? canonicalPath : '/'
 const canonicalUrl = siteUrl ? `${siteUrl}${headPath}` : ''
+const hideFromSearch = typeof noindex !== 'undefined' && noindex
+const previewImage = siteUrl && headPath === '/' ? `${siteUrl}/assets/mail/inbox.webp` : ''
 </script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ headTitle }}</title>
 <meta name="description" content="{{ headDescription }}">
+@if(hideFromSearch)
+  <meta name="robots" content="noindex">
+@endif
 @if(canonicalUrl)
   <link rel="canonical" href="{{ canonicalUrl }}">
+@endif
+@if(previewImage)
+  <meta property="og:image" content="{{ previewImage }}">
+  <meta property="og:image:alt" content="Mail inbox with sample conversations">
+  <meta name="twitter:image" content="{{ previewImage }}">
 @endif

@@ -6,21 +6,24 @@
  * initialises the test environment.
  */
 
-// Env vars that config reads at module-evaluation time
-if (!Bun.env.STRIPE_SECRET_KEY)
-  Bun.env.STRIPE_SECRET_KEY = 'sk_test_fake_key_for_testing'
+import { afterAll } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
-import { applyRuntimeDirectoryEnv } from '@stacksjs/path'
-import { bootTestEnvironment } from '@stacksjs/testing'
+// The pinned Stacks test bootstrap uses the configured SQLite path. Select
+// a disposable database before importing the framework or app configuration.
+const databaseDirectory = mkdtempSync(join(tmpdir(), 'mail-app-test-db-'))
+Bun.env.DB_CONNECTION = 'sqlite'
+Bun.env.DB_DATABASE_PATH = join(databaseDirectory, 'stacks.sqlite')
+afterAll(() => rmSync(databaseDirectory, { recursive: true, force: true }))
 
-// The suite does not go through the preloader, so point stx and ts-cloud at
-// `storage/` here too. Without it a test that renders a template or touches a
-// cloud helper would write to `.stx` / `.ts-cloud` in the project root.
+Bun.env.STRIPE_SECRET_KEY = 'sk_test_fake_key_for_testing'
+
+const { applyRuntimeDirectoryEnv } = await import('@stacksjs/path')
 applyRuntimeDirectoryEnv()
 
-// Test env plus the server's auto-imports, so app code written without
-// imports (`new Action(...)`, `route.get(...)`, `User.find(...)`) loads here
-// exactly as it does in the running app.
+const { bootTestEnvironment } = await import('@stacksjs/testing')
 await bootTestEnvironment()
 
 // `@stacksjs/stx`'s reactivity flushes effects through requestAnimationFrame,

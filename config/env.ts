@@ -25,6 +25,9 @@ const envSchema = defineEnv({
     default: 'local',
   },
 
+  STAGING_APP_DOMAIN: { validation: schema.string(), default: '' },
+  DEVELOPMENT_APP_DOMAIN: { validation: schema.string(), default: '' },
+
   APP_KEY: {
     validation: schema.string(),
     default: 'base64:1234567890',

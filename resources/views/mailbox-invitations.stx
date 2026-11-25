@@ -1,0 +1,122 @@
+@extends('default')
+@section('content')
+<script server>
+const pageTitle = 'Mailbox invitations'
+const pageDescription = 'Accept an invitation to a hosted Mail team.'
+const canonicalPath = '/mailbox-invitations'
+const noindex = true
+</script>
+
+<section class="inner-page mail-width">
+  <h1>Mailbox invitations</h1>
+  <script client>
+  import { withCsrfHeader } from '@stacksjs/browser/composables/csrf'
+
+  type Invitation = { id: string, mailbox: string, teamName: string, accepted: boolean }
+  const invitations = state<Invitation[]>([])
+  const selected = state('')
+  const invite = derived(() => invitations().find(entry => entry.id === selected()))
+  const password = state('')
+  const loading = state(true)
+  const busy = state(false)
+  const ready = state(false)
+  const needsLogin = state(false)
+  const error = state('')
+  const notice = state('')
+  const signIn = state('')
+
+  function choose(id: string) {
+    selected.set(id)
+    password.set('')
+    error.set('')
+    notice.set('')
+  }
+
+  async function loadInvitations() {
+    try {
+      const response = await fetch('/api/billing/team-invitations', { credentials: 'same-origin', cache: 'no-store' })
+      if (response.status === 401) {
+        needsLogin.set(true)
+        return
+      }
+      if (response.status === 403) {
+        error.set('Verify the invited email address on your account, then reopen this page.')
+        return
+      }
+      const data = await response.json()
+      if (!response.ok) {
+        error.set(data.message || 'Mailbox invitations are unavailable.')
+        return
+      }
+      signIn.set(data.signIn || '')
+      invitations.set(data.invitations)
+      ready.set(true)
+    }
+    catch { error.set('Could not reach Mail. Try again shortly.') }
+    finally { loading.set(false) }
+  }
+
+  async function accept() {
+    const id = selected()
+    if (!id || busy()) return
+    busy.set(true)
+    error.set('')
+    try {
+      const response = await fetch('/api/billing/team-invitations', {
+        method: 'POST', credentials: 'same-origin',
+        headers: withCsrfHeader({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ id, password: password() }),
+      })
+      if (response.status === 401) {
+        ready.set(false)
+        needsLogin.set(true)
+        return
+      }
+      const data = await response.json()
+      if (!response.ok) {
+        error.set(data.message || 'Mail could not finish setting up the mailbox.')
+        return
+      }
+      invitations.update(list => list.map(entry => entry.id === id ? { ...entry, accepted: true } : entry))
+      selected.set('')
+      notice.set(data.mailbox + (data.reused
+        ? ' is ready. Use the password you originally set for this mailbox.'
+        : ' is ready. Sign in with the mailbox password you chose.'))
+    }
+    catch { error.set('Could not reach Mail. Try again shortly.') }
+    finally {
+      password.set('')
+      busy.set(false)
+    }
+  }
+
+  onMount(loadInvitations)
+  </script>
+
+  <p :if="loading" class="page-intro" role="status">Loading invitations…</p>
+  <div :if="needsLogin" class="signup-form">
+    <p>Use the email address your teammate invited.</p>
+    <a class="mail-button" href="/login?redirect=%2Fmailbox-invitations">Sign in</a>
+    <a class="mail-text-link" href="/register?redirect=%2Fmailbox-invitations">Create a Mail account</a>
+  </div>
+  <p :if="error" class="signup-error" role="alert" :text="error"></p>
+  <p :if="notice" class="signup-notice" role="status" :text="notice"></p>
+  <p :if="ready && !invitations.length" class="page-intro">You have no mailbox invitations for this email address.</p>
+  <ul :if="ready && invitations.length" class="mailbox-invitation-list" aria-label="Your mailbox invitations">
+    <li :for="entry in invitations" :key="entry.id">
+      <div><strong :text="entry.teamName"></strong><span :text="entry.mailbox"></span></div>
+      <a :if="entry.accepted && signIn" class="mail-text-link" :href="signIn">Sign in to webmail</a>
+      <span :if="entry.accepted && !signIn">Accepted</span>
+      <button :if="!entry.accepted" class="mail-button" type="button" @click="choose(entry.id)" :disabled="busy">Set up mailbox</button>
+    </li>
+  </ul>
+  <form :if="ready && invite && !invite.accepted" class="signup-form" aria-label="Set up invited mailbox" @submit.prevent="accept()">
+    <p :text="invite.mailbox"></p>
+    <div>
+      <label for="invited-mailbox-password">Mailbox password</label>
+      <input id="invited-mailbox-password" class="w-full" type="password" x-model="password" autocomplete="new-password" minlength="12" maxlength="1024" required :disabled="busy">
+    </div>
+    <button class="mail-button" type="submit" :disabled="busy">Accept and create mailbox</button>
+  </form>
+</section>
+@endsection

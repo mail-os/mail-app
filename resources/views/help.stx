@@ -1,0 +1,84 @@
+@extends('default')
+@section('content')
+<script server>
+import { hostedOrigin } from '../../app/Provisioning/address'
+import { freeSignupConfig } from '../../app/Signup/config'
+
+const pageTitle = 'Mail setup and help'
+const pageDescription = 'Try Mail locally, set up a free hosted mailbox when signup is open, or find help signing in.'
+const canonicalPath = '/help'
+const signup = freeSignupConfig()
+const inbox = hostedOrigin(process.env.MAIL_WEBMAIL_ORIGIN ?? '')
+const recoveryUrl = inbox ? inbox + '/forgot' : ''
+const deliveryUrl = inbox ? inbox + '/status' : ''
+</script>
+
+<section class="inner-page mail-width">
+  <h1>Mail setup and help</h1>
+
+  <dl class="plan-list">
+    <div>
+      <dt>Run Mail yourself</dt>
+      <dd>
+        <p>Try a mailbox on your machine. Sign in, send yourself a message, and check Inbox and Sent before you change your domain’s mail records.</p>
+        <a class="mail-text-link" href="/self-host#try-locally">Try Mail locally <span aria-hidden="true">→</span></a>
+      </dd>
+    </div>
+    <div>
+      <dt>Use free hosted Mail</dt>
+      <dd>
+        @if(signup)
+          <p>Choose an address on <strong class="[overflow-wrap:anywhere]">{{ signup.domain }}</strong>. Enter the code sent to your recovery email, set a mailbox password, and open webmail.</p>
+          <a class="mail-text-link" href="/signup">Create a free mailbox <span aria-hidden="true">→</span></a>
+        @else
+          <p>Free hosted signup is closed. Check Hosting for availability.</p>
+          <a class="mail-text-link" href="/plans">See hosting options <span aria-hidden="true">→</span></a>
+        @endif
+      </dd>
+    </div>
+    @if(recoveryUrl)
+      <div>
+        <dt>Reset a mailbox password</dt>
+        <dd>
+          <p>Enter your full Mail address on the reset page. If you set a recovery address, look there for the reset link.</p>
+          <a class="mail-text-link" href="{{ recoveryUrl }}">Reset my mailbox password <span aria-hidden="true">→</span></a>
+        </dd>
+      </div>
+    @endif
+  </dl>
+
+  <section class="guide-section" aria-labelledby="questions">
+    <h2 id="questions">Common questions</h2>
+    <dl class="feature-list">
+      <div>
+        <dt>Can I use my own domain?</dt>
+        <dd>Use your own domain when you run Mail. Free hosting uses a Mail service domain. Managed hosting for a team’s domain is planned.</dd>
+      </div>
+      @if(signup)
+        <div>
+          <dt>Where is my signup code?</dt>
+          <dd>Check the inbox and spam folder of your recovery address. On the verification step, choose “Change address or request a new code” to try again.</dd>
+        </div>
+        <div>
+          <dt>Where can I check the free mailbox limits?</dt>
+          <dd><a class="mail-text-link" href="/plans">Hosting options</a> shows the configured domain, mailbox storage, and daily recipient allowance.</dd>
+        </div>
+      @endif
+      <div>
+        <dt>Can I move existing mail?</dt>
+        <dd>Start with a test mailbox and keep the original account available. The release preview includes an IMAP importer and an operator export for mail, calendars, and contacts. <a class="mail-text-link" href="/self-host#moving-mail">Read about moving a mailbox</a>.</dd>
+      </div>
+      @if(deliveryUrl)
+        <div>
+          <dt>Where can I check Mail delivery?</dt>
+          <dd><a class="mail-text-link" href="{{ inbox }}/login">Sign in to webmail</a>, then open <a class="mail-text-link" href="{{ deliveryUrl }}">Mail delivery status</a> to see available service checks and recorded incidents.</dd>
+        </div>
+      @endif
+      <div>
+        <dt>Where do I report a self-hosting problem?</dt>
+        <dd><a class="mail-text-link" href="https://github.com/mail-os/mail/issues">Search the Mail issue tracker</a>. If you file an issue, include your Mail version, operating system, and steps using a test mailbox.</dd>
+      </div>
+    </dl>
+  </section>
+</section>
+@endsection

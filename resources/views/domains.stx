@@ -1,0 +1,407 @@
+@extends('default')
+@section('content')
+<script server>
+import { hostedBillingConfig, hostedDomainSetupConfig, hostedPaidMailboxConfig } from '../../app/Billing/config'
+
+const pageTitle = 'Custom domain setup'
+const pageDescription = 'Verify ownership and check your mail records before moving a domain.'
+const canonicalPath = '/domains'
+const noindex = true
+const billing = hostedBillingConfig()
+const enabled = Boolean(billing && hostedDomainSetupConfig(billing))
+const mailboxSetupEnabled = Boolean(hostedPaidMailboxConfig())
+</script>
+
+<section class="inner-page mail-width">
+  <a class="mail-text-link" href="/billing">Mailbox billing</a>
+  <h1>Custom domain setup</h1>
+  @if(!enabled)
+    <p class="page-intro">Custom domain setup is currently unavailable.</p>
+  @else
+    <p class="page-intro">Verify your domain and check its mail records before moving delivery.</p>
+
+    <script client>
+    import { withCsrfHeader } from '@stacksjs/browser/composables/csrf'
+
+    type Claim = { name: string, proof: { name: string, value: string }, verifiedAt: number | null }
+    type Result = 'found' | 'missing' | 'different' | 'unavailable'
+    type Checks = Record<'ownership' | 'mx' | 'spf' | 'dkim' | 'dmarc', Result>
+    type TeamSetup = { team: { name: string } | null, owners: string[], sharedInboxes: string | null }
+    type SentInvitation = { id: string, mailbox: string, recipient: string, status: 'pending' | 'setting_up' | 'accepted' }
+    type Transfer = { id: string, name: string, expiresAt: number, retainsMailboxes?: boolean, awaitingOperator?: boolean, mailboxCount?: number }
+    type IncomingTransfer = Transfer & { proof: Claim['proof'] }
+    type OutgoingTransfer = Transfer & { recipient: string }
+
+    const claims = state<Claim[]>([])
+    const selection = state('')
+    const selected = derived(() => claims().find(claim => claim.name === selection()))
+    const name = state('')
+    const canStart = state(false)
+    const labels: Record<Result, string> = { found: 'Found', missing: 'Missing', different: 'Does not match', unavailable: 'Try again' }
+    const settings = state({ mx: '', spfInclude: '', dkimSelector: '' })
+    const checks = state<Checks | null>(null)
+    const pending = state('loading')
+    const error = state('')
+    const notice = state('')
+    const needsLogin = state(false)
+    const ready = state(false)
+    const confirmRemoval = state(false)
+    const teamSetup = state<TeamSetup | null>(null)
+    const teamName = state('')
+    const teamOwner = state('')
+    const sentInvitations = state<SentInvitation[] | null>(null)
+    const inviteName = state('')
+    const inviteRecipient = state('')
+    const incomingTransfers = state<IncomingTransfer[]>([])
+    const outgoingTransfers = state<OutgoingTransfer[]>([])
+    const outgoing = derived(() => outgoingTransfers().find(offer => offer.name === selection()))
+    const transferOpen = state(false)
+    const transferRecipient = state('')
+    const retainsMailboxes = state(false)
+    const retirementOpen = state(false)
+    const retirementConfirmation = state('')
+    const retirement = state<{ id: string, locked: boolean } | null>(null)
+
+    function selectDomain(domain: string) {
+      selection.set(domain)
+      checks.set(null)
+      error.set('')
+      notice.set('')
+      confirmRemoval.set(false)
+      teamSetup.set(null)
+      teamName.set('')
+      teamOwner.set('')
+      sentInvitations.set(null)
+      inviteName.set('')
+      inviteRecipient.set('')
+      transferOpen.set(false)
+      transferRecipient.set('')
+      retainsMailboxes.set(false)
+      retirementOpen.set(false)
+      retirementConfirmation.set('')
+      retirement.set(null)
+    }
+
+    async function domainRequest(path: string, body?: object) {
+      const response = await fetch('/api/billing/domains' + path, {
+        credentials: 'same-origin', cache: 'no-store',
+        ...(body ? { method: 'POST', headers: withCsrfHeader({ 'Content-Type': 'application/json' }), body: JSON.stringify(body) } : {}),
+      })
+      if (response.status === 401) {
+        ready.set(false)
+        needsLogin.set(true)
+        return
+      }
+      const data = await response.json()
+      if (!response.ok) {
+        error.set(data.message || 'Mail could not finish the request. Try again shortly.')
+        return
+      }
+      return data
+    }
+
+    async function loadDomains() {
+      try {
+        const data = await domainRequest('')
+        if (!data) return
+        settings.set({ mx: data.mx, spfInclude: data.spfInclude, dkimSelector: data.dkimSelector })
+        canStart.set(data.canStart)
+        claims.set(data.domains)
+        selection.set(data.domains[0]?.name || '')
+        ready.set(true)
+        await loadTransfers()
+      }
+      catch { error.set('Could not reach Mail. Try again shortly.') }
+      finally { pending.set('') }
+    }
+
+    onMount(loadDomains)
+
+    function saveDomain(domain: Claim) {
+      claims.update(previous => [...previous.filter(claim => claim.name !== domain.name), domain].sort((a, b) => a.name.localeCompare(b.name)))
+      selectDomain(domain.name)
+    }
+
+    function transferDeadline(expiresAt: number) {
+      return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(expiresAt * 1000)
+    }
+
+    async function loadTransfers() {
+      const data = await domainRequest('/transfer')
+      if (!data) return
+      incomingTransfers.set(data.incoming)
+      outgoingTransfers.set(data.outgoing)
+    }
+
+    async function updateTransfer(action: 'offer' | 'revoke' | 'accept' | 'decline', id = '') {
+      if (pending()) return
+      pending.set('transfer')
+      sentInvitations.set(null)
+      error.set('')
+      notice.set('')
+      try {
+        const retain = action === 'offer' ? retainsMailboxes() : incomingTransfers().find(offer => offer.id === id)?.retainsMailboxes === true
+        const data = await domainRequest('/transfer', action === 'offer'
+          ? { action, name: selection(), recipient: transferRecipient(), retainsMailboxes: retain }
+          : { action, id, retainsMailboxes: retain })
+        if (!data) return
+        if (data.awaitingOperator) {
+          incomingTransfers.update(offers => offers.map(offer => offer.id === id ? { ...offer, awaitingOperator: true } : offer))
+          notice.set('Consent recorded. Mail support can now review the transfer.')
+          return
+        }
+        if (action === 'accept') saveDomain(data.domain)
+        if (action === 'accept' || action === 'decline') {
+          incomingTransfers.update(offers => offers.filter(offer => offer.id !== id))
+        }
+        if (action === 'revoke') outgoingTransfers.update(offers => offers.filter(offer => offer.id !== id))
+        if (action === 'offer') outgoingTransfers.update(offers => [...offers.filter(offer => offer.name !== data.offer.name), data.offer])
+        transferOpen.set(false)
+        transferRecipient.set('')
+        retainsMailboxes.set(false)
+        const messages = { accept: 'Domain ownership transferred to your account.', revoke: 'Transfer canceled.', decline: 'Transfer declined.', offer: 'Transfer offered.' }
+        notice.set(messages[action])
+      }
+      catch { error.set('Could not reach Mail. Try again shortly.') }
+      finally { pending.set('') }
+    }
+
+    async function updateRetirement(action: 'open' | 'request' | 'cancel') {
+      if (pending() || !selected()?.verifiedAt) return
+      pending.set('retirement')
+      sentInvitations.set(null)
+      error.set('')
+      notice.set('')
+      const name = selection()
+      try {
+        const data = action === 'open'
+          ? await domainRequest('/retirement?' + new URLSearchParams({ name }))
+          : await domainRequest('/retirement', action === 'request' ? { name, confirm: retirementConfirmation() } : { name, cancel: retirement()?.id })
+        if (!data) return
+        retirementOpen.set(true)
+        retirement.set(data.retirement)
+        retirementConfirmation.set('')
+        if (action === 'request') notice.set('Mail support can now review the retirement.')
+        if (action === 'cancel') notice.set('Retirement canceled.')
+      }
+      catch { error.set('Could not reach Mail. Try again shortly.') }
+      finally { pending.set('') }
+    }
+
+    async function updateTeam(create = false) {
+      const domain = selected()
+      if (pending() || !domain?.verifiedAt) return
+      pending.set('team')
+      error.set('')
+      notice.set('')
+      try {
+        const data = create
+          ? await domainRequest('/team', { domain: domain.name, name: teamName(), mailbox: teamOwner() })
+          : await domainRequest('/team?' + new URLSearchParams({ domain: domain.name }))
+        if (!data) return
+        teamSetup.set(data)
+        if (!data.owners.includes(teamOwner())) teamOwner.set(data.owners[0] || '')
+        if (create && data.team) notice.set('Your team is ready.')
+      }
+      catch { error.set('Could not reach Mail. Try again shortly.') }
+      finally { pending.set('') }
+    }
+
+    async function updateInvitations(action: 'load' | 'create' | 'revoke', id = '') {
+      const domain = selection()
+      if (!domain || pending()) return
+      pending.set('invite')
+      error.set('')
+      notice.set('')
+      const path = '/team/invitations'
+      try {
+        const data = action === 'load'
+          ? await domainRequest(path + '?' + new URLSearchParams({ domain }))
+          : await domainRequest(path, action === 'create'
+            ? { domain, owner: teamOwner(), name: inviteName(), recipient: inviteRecipient() }
+            : { domain, revoke: id })
+        if (!data) return
+        if (action === 'revoke') {
+          sentInvitations.update(list => (list ?? []).filter(invite => invite.id !== id))
+          notice.set('Invitation revoked.')
+        }
+        else {
+          sentInvitations.set(data.invitations)
+          if (action === 'create') {
+            inviteName.set('')
+            inviteRecipient.set('')
+            notice.set('Invitation created.')
+          }
+        }
+      }
+      catch { error.set('Could not reach Mail. Try again shortly.') }
+      finally { pending.set('') }
+    }
+
+    async function updateDomain(action: 'add' | 'check' | 'release') {
+      if (pending()) return
+      const current = selected()
+      if (action !== 'add' && !current) return
+      pending.set(action)
+      error.set('')
+      notice.set('')
+      if (action === 'check') checks.set(null)
+      try {
+        const data = await domainRequest(action === 'add' ? '' : '/' + action,
+          action === 'add' ? { name: name() } : { name: current?.name, proof: current?.proof.value })
+        if (!data) return
+        if (action === 'release') {
+          const remaining = claims().filter(claim => claim.name !== current?.name)
+          claims.set(remaining)
+          outgoingTransfers.update(offers => offers.filter(offer => offer.name !== current?.name))
+          selectDomain(remaining[0]?.name || '')
+          notice.set('Domain removed from setup.')
+          return
+        }
+        saveDomain(data.domain)
+        if (action === 'add') name.set('')
+        else {
+          checks.set(data.dns)
+          notice.set(data.dns.ownership === 'found' ? 'Ownership record verified.' : 'Mail could not verify the ownership record yet.')
+        }
+      }
+      catch { error.set('Could not reach Mail. Try again shortly.') }
+      finally { pending.set('') }
+    }
+    </script>
+
+    <p :if="pending === 'loading'" role="status">Loading domains…</p>
+    <p :if="needsLogin"><a class="mail-text-link" href="/login?redirect=%2Fdomains">Sign in to manage domains</a></p>
+    <p :if="ready && !canStart">A verified paid subscription is required to add a domain.</p>
+    <form :if="ready && canStart" class="domain-entry signup-form" @submit.prevent="updateDomain('add')">
+      <div>
+        <label for="domain-name">Domain name</label>
+        <input id="domain-name" type="text" x-model="name" placeholder="example.com" autocomplete="off" spellcheck="false" maxlength="253" required :disabled="pending !== ''">
+      </div>
+      <button class="mail-button" type="submit" :disabled="pending !== ''" :text="pending === 'add' ? 'Adding…' : 'Add domain'"></button>
+    </form>
+    <p :if="error && sentInvitations === null" class="signup-error" role="alert" :text="error"></p>
+    <p :if="notice && sentInvitations === null" class="signup-notice" role="status" :text="notice"></p>
+
+    <section :if="ready && incomingTransfers.length" class="domain-setup signup-form" aria-labelledby="domain-transfer-incoming-heading">
+      <h2 id="domain-transfer-incoming-heading">Incoming domain transfers</h2>
+      <div :for="offer in incomingTransfers" :key="offer.id" class="w-full domain-team-panel domain-transfer-panel">
+        <h3 :text="offer.name"></h3>
+        <p>Publish this TXT record alongside any existing ownership record. Accept by <time :datetime="new Date(offer.expiresAt * 1000).toISOString()" :text="transferDeadline(offer.expiresAt)"></time>.</p>
+        <dl class="domain-records">
+          <div><dt>New ownership TXT</dt><dd><code :text="offer.proof.name"></code><code :text="offer.proof.value"></code></dd></div>
+        </dl>
+        <p :if="offer.retainsMailboxes">You’ll pay for <strong :text="offer.mailboxCount === 1 ? '1 mailbox' : offer.mailboxCount + ' mailboxes'"></strong>. Current users will keep their passwords, recovery addresses, and shared access.</p>
+        <p :if="offer.awaitingOperator">Waiting for Mail support. Transfer reference <code :text="offer.id"></code></p>
+        <button :if="canStart && !offer.awaitingOperator" type="button" class="mail-button" @click="updateTransfer('accept', offer.id)" :disabled="pending !== ''" :text="offer.retainsMailboxes ? 'Confirm billing and retain access' : 'Check DNS and accept'"></button>
+        <button type="button" class="mail-text-link" @click="updateTransfer('decline', offer.id)" :disabled="pending !== ''" :text="offer.awaitingOperator ? 'Withdraw consent' : 'Decline transfer'"></button>
+      </div>
+    </section>
+
+    <section :if="ready && selected" class="domain-setup signup-form" aria-labelledby="domain-dns-heading">
+      <div>
+        <label for="domain-selection">Your domains</label>
+        <select id="domain-selection" :value="selection" @change="selectDomain($event.target.value)" :disabled="pending !== ''">
+          <option :for="claim in claims" :key="claim.name" :value="claim.name" :text="claim.name"></option>
+        </select>
+      </div>
+      <h2 id="domain-dns-heading">DNS records</h2>
+      <p><span :if="!selected?.verifiedAt">Add the ownership TXT record. </span>Keep your current MX records until you’re ready to switch delivery.</p>
+      <dl class="domain-records">
+        <div><dt>Ownership TXT</dt><dd><code :text="selected?.proof.name"></code><code :text="selected?.proof.value"></code></dd><dd :if="checks" :text="labels[checks.ownership]"></dd></div>
+        <div><dt>Mail routing MX</dt><dd><code :text="settings.mx"></code></dd><dd :if="checks" :text="labels[checks.mx]"></dd></div>
+        <div><dt>SPF include</dt><dd><code :text="'include:' + settings.spfInclude"></code></dd><dd :if="checks" :text="labels[checks.spf]"></dd></div>
+        <div><dt>DKIM selector</dt><dd><code :text="settings.dkimSelector + '._domainkey.' + selection"></code></dd><dd :if="checks" :text="checks.dkim === 'found' ? 'Public key found' : labels[checks.dkim]"></dd></div>
+        <div><dt>DMARC policy</dt><dd><code :text="'_dmarc.' + selection"></code></dd><dd :if="checks" :text="labels[checks.dmarc]"></dd></div>
+      </dl>
+      <p :if="selected?.verifiedAt">Ownership has been verified. Delivery setup is pending.</p>
+      @if(mailboxSetupEnabled)
+        <a :if="selected?.verifiedAt && canStart" class="mail-text-link" href="/billing">Set up a paid mailbox</a>
+        <button :if="selected?.verifiedAt && canStart && !teamSetup" type="button" class="mail-button" @click="updateTeam()" :disabled="pending !== ''">Team setup</button>
+        <section :if="teamSetup" class="w-full domain-team-panel" aria-labelledby="domain-team-heading">
+          <h2 id="domain-team-heading">Team</h2>
+          <div :if="teamSetup?.team" class="domain-team-status">
+            <p :text="teamSetup?.team?.name"></p>
+            <a :if="teamSetup?.sharedInboxes" class="mail-text-link" :href="teamSetup?.sharedInboxes">Open shared inboxes</a>
+          </div>
+          <button :if="teamSetup?.team && sentInvitations === null && canStart" class="mail-button" type="button" @click="updateInvitations('load')" :disabled="pending !== ''">Mailbox invitations</button>
+          <section :if="sentInvitations !== null" class="domain-mailbox-invite-panel" aria-labelledby="domain-mailbox-invite-heading">
+            <h2 id="domain-mailbox-invite-heading">Invite someone who needs a mailbox</h2>
+            <p>Share the <a class="mail-text-link" href="/mailbox-invitations">mailbox invitations page</a> with your teammate. They’ll sign in with their verified email and choose a password. A seat is used when they accept.</p>
+            <form class="domain-mailbox-invite-form" @submit.prevent="updateInvitations('create')">
+              <div><label for="mailbox-invite-owner">Team owner mailbox</label>
+                <select id="mailbox-invite-owner" :value="teamOwner" @change="teamOwner.set($event.target.value)" :disabled="pending !== ''">
+                  <option :for="owner in teamSetup.owners" :key="owner" :value="owner" :text="owner.split('@')[0]"></option>
+                </select></div>
+              <div><label for="mailbox-invite-name">Mailbox name</label>
+                <input id="mailbox-invite-name" x-model="inviteName" minlength="2" maxlength="32" autocomplete="off" required :disabled="pending !== ''"></div>
+              <div><label for="mailbox-invite-recipient">Teammate’s email</label>
+                <input id="mailbox-invite-recipient" x-model="inviteRecipient" type="email" maxlength="254" autocomplete="off" required :disabled="pending !== ''"></div>
+              <button type="submit" class="mail-button" :disabled="pending !== ''">Create invitation</button>
+            </form>
+            <ul :if="sentInvitations?.length" class="domain-mailbox-invite-list" aria-label="Invitations you created">
+              <li :for="invite in (sentInvitations || [])" :key="invite.id">
+                <div><strong :text="invite.mailbox"></strong><span :text="invite.recipient"></span></div>
+                <span :text="invite.status === 'accepted' ? 'Accepted' : invite.status === 'setting_up' ? 'Setting up' : 'Pending'"></span>
+                <button :if="invite.status === 'pending'" class="mail-text-link" type="button" @click="updateInvitations('revoke', invite.id)" :disabled="pending !== ''">Revoke invitation</button>
+              </li>
+            </ul>
+            <p :if="error" class="signup-error" role="alert" :text="error"></p>
+            <p :if="notice" role="status" :text="notice"></p>
+          </section>
+          <p :if="teamSetup && !teamSetup.team && !teamSetup.owners.length">Set up a paid mailbox on this domain to make it the first team owner.</p>
+          <form :if="teamSetup && !teamSetup.team && teamSetup.owners.length" class="domain-team-form" @submit.prevent="updateTeam(true)">
+            <div>
+              <label for="domain-team-name">Team name</label>
+              <input id="domain-team-name" x-model="teamName" required maxlength="100" :disabled="pending !== ''">
+            </div>
+            <div>
+              <label for="domain-team-owner">First owner</label>
+              <select id="domain-team-owner" aria-describedby="domain-team-owner-address" :value="teamOwner" @change="teamOwner.set($event.target.value)" :disabled="pending !== ''">
+                <option :for="owner in teamSetup.owners" :key="owner" :value="owner" :text="owner.split('@')[0]"></option>
+              </select>
+            </div>
+            <small id="domain-team-owner-address" class="domain-team-owner-address" :text="teamOwner"></small>
+            <button type="submit" class="mail-button" :disabled="pending !== ''">Create team</button>
+          </form>
+        </section>
+      @endif
+      <div class="domain-actions">
+        <button :if="canStart" class="mail-button" type="button" @click="updateDomain('check')" :disabled="pending !== ''" :text="pending === 'check' ? 'Checking DNS…' : 'Check DNS'"></button>
+        <button :if="selected?.verifiedAt && !transferOpen && !outgoing" class="mail-text-link" type="button" @click="transferOpen.set(true)" :disabled="pending !== ''">Transfer domain</button>
+        <button :if="selected?.verifiedAt && !retirementOpen" class="mail-text-link" type="button" @click="updateRetirement('open')" :disabled="pending !== ''">Retire mailboxes</button>
+        <button :if="!confirmRemoval" class="mail-text-link" type="button" @click="confirmRemoval.set(true)" :disabled="pending !== ''">Remove from setup</button>
+        <button :if="confirmRemoval" class="mail-text-link" type="button" @click="updateDomain('release')" :disabled="pending !== ''">Confirm removal</button>
+        <button :if="confirmRemoval" class="mail-text-link" type="button" @click="confirmRemoval.set(false)" :disabled="pending !== ''">Cancel</button>
+      </div>
+      <section :if="transferOpen || outgoing" class="w-full domain-team-panel domain-transfer-panel" aria-labelledby="domain-transfer-heading">
+        <h2 id="domain-transfer-heading">Transfer ownership</h2>
+        <p :if="transferOpen && !outgoing">The recipient needs a paid account and access to publish a new DNS record. Mail support reviews transfers that include existing mailboxes.</p>
+        <form :if="transferOpen && !outgoing" class="domain-entry" @submit.prevent="updateTransfer('offer')">
+          <div><label for="domain-transfer-recipient">Recipient’s verified email</label>
+            <input id="domain-transfer-recipient" type="email" x-model="transferRecipient" required maxlength="254" autocomplete="off" :disabled="pending !== ''"></div>
+          <button type="submit" class="mail-button" :disabled="pending !== ''">Offer transfer</button>
+          <label class="domain-transfer-choice"><input type="checkbox" :checked="retainsMailboxes" @change="retainsMailboxes.set($event.target.checked)" :disabled="pending !== ''"> Transfer billing and keep current mailbox access</label>
+        </form>
+        <p :if="outgoing && !outgoing.awaitingOperator">Waiting for <strong :text="outgoing?.recipient"></strong>. Ask them to sign in and open this page before <time :datetime="outgoing && new Date(outgoing.expiresAt * 1000).toISOString()" :text="outgoing && transferDeadline(outgoing.expiresAt)"></time>.</p>
+        <p :if="outgoing?.awaitingOperator">Waiting for Mail support. Transfer reference <code :text="outgoing?.id"></code></p>
+        <button :if="outgoing" type="button" class="mail-text-link" @click="updateTransfer('revoke', outgoing.id)" :disabled="pending !== ''">Cancel transfer</button>
+        <button :if="transferOpen && !outgoing" type="button" class="mail-text-link" @click="transferOpen.set(false)" :disabled="pending !== ''">Close</button>
+      </section>
+      <section :if="retirementOpen" class="w-full domain-team-panel domain-transfer-panel" aria-labelledby="domain-retirement-heading">
+        <h2 id="domain-retirement-heading">Retire mailboxes and release domain</h2>
+        <p :if="!retirement">Retirement ends mailbox access and delivery. Mail keeps stored messages for operator recovery and reserves the retired addresses. Mail support reviews the request before release.</p>
+        <form :if="!retirement" class="domain-entry" @submit.prevent="updateRetirement('request')">
+          <div><label for="domain-retirement-confirm">Enter the domain name</label>
+            <input id="domain-retirement-confirm" type="text" x-model="retirementConfirmation" required maxlength="253" autocomplete="off" spellcheck="false" :disabled="pending !== ''"></div>
+          <button type="submit" class="mail-button" :disabled="pending !== '' || retirementConfirmation !== selection">Request retirement</button>
+        </form>
+        <p :if="retirement">Retirement reference <code :text="retirement?.id"></code></p>
+        <p :if="retirement?.locked">Mail support has locked the mailbox roster for retirement.</p>
+        <button :if="retirement && !retirement.locked" type="button" class="mail-text-link" @click="updateRetirement('cancel')" :disabled="pending !== ''">Cancel retirement</button>
+        <button type="button" class="mail-text-link" @click="retirementOpen.set(false)" :disabled="pending !== ''">Close retirement</button>
+      </section>
+    </section>
+  @endif
+</section>
+@endsection

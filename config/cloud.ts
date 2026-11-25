@@ -3,7 +3,14 @@ import type { CloudConfig as TsCloudConfig } from '@stacksjs/ts-cloud'
 import { env } from '@stacksjs/env'
 
 const APP_SLUG = 'mail-app'
-const APP_DOMAIN = env.APP_DOMAIN || undefined
+const target = env.APP_ENV === 'staging' || env.APP_ENV === 'stage'
+  ? 'staging'
+  : env.APP_ENV === 'development' || env.APP_ENV === 'dev' ? 'development' : 'production'
+const domain = {
+  production: env.APP_DOMAIN,
+  staging: env.STAGING_APP_DOMAIN,
+  development: env.DEVELOPMENT_APP_DOMAIN,
+}
 
 /**
  * Safe application cloud defaults.
@@ -46,6 +53,24 @@ export const tsCloud: TsCloudConfig = {
         LOG_LEVEL: 'info',
       },
     },
+    staging: {
+      type: 'staging',
+      region: 'us-east-1',
+      variables: {
+        APP_ENV: 'staging',
+        NODE_ENV: 'production',
+        LOG_LEVEL: 'info',
+      },
+    },
+    development: {
+      type: 'development',
+      region: 'us-east-1',
+      variables: {
+        APP_ENV: 'development',
+        NODE_ENV: 'production',
+        LOG_LEVEL: 'info',
+      },
+    },
   },
 
   infrastructure: {
@@ -69,15 +94,17 @@ export const tsCloud: TsCloudConfig = {
     main: {
       root: '.',
       path: '/',
-      domain: APP_DOMAIN,
+      domain: domain[target] || undefined,
       start: 'bun node_modules/@stacksjs/buddy/dist/serve-entry.js',
       port: 3000,
+      // Buddy's scheduler discovery does not recognize constructor-registered tasks.
+      scheduler: process.env.MAIL_FREE_SIGNUP_ENABLED === 'true' || process.env.MAIL_HOSTED_BILLING_ENABLED === 'true',
       preStart: [
         'bun install --frozen-lockfile',
         'bun node_modules/@stacksjs/buddy/dist/cli.js migrate',
       ],
       env: {
-        APP_ENV: 'production',
+        APP_ENV: target,
         NODE_ENV: 'production',
         PORT_API: '3008',
         API_URL: 'http://127.0.0.1:3008',
@@ -91,7 +118,7 @@ export const tsCloud: TsCloudConfig = {
       preStart: ['bun install --frozen-lockfile'],
       env: {
         HOST: '127.0.0.1',
-        APP_ENV: 'production',
+        APP_ENV: target,
         NODE_ENV: 'production',
       },
     },

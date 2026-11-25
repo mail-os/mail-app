@@ -1,0 +1,60 @@
+# Mail release handoff
+
+[Launch assets and support handoff #84](https://github.com/mail-os/mail/issues/84)
+
+## Screenshots and setup
+
+| Asset | Use | Evidence |
+| --- | --- | --- |
+| Desktop Inbox, 1440 × 940 | Homepage on wide screens and release notes | Webmail signed in to a disposable native HTTPS mailbox, opened “Tuesday design handoff,” and rendered the message. [Desktop asset](../../public/assets/mail/inbox.webp) |
+| Phone Inbox, 390 × 844 | Homepage at 560 px and below | The same disposable mailbox rendered the list at phone width. [Phone asset](../../public/assets/mail/inbox-mobile.webp) |
+| Calendar week, 1440 × 586 | Homepage Calendar preview | The native browser switched to Week and rendered two events created over CalDAV. [Calendar asset](../../public/assets/mail/calendar.webp) |
+
+The captures use synthetic messages, addresses, and appointments from native candidate [7ac3098](https://github.com/mail-os/mail/commit/7ac30982a2db3f5808acae19187fd187c01e84a1). The rendered pages use these assets and identify Calendar as a preview. Match the capture revision to the engine that is ultimately released.
+
+Use [Help](../../resources/views/help.stx) for the public quick starts and frequently asked questions. The self-host path starts with a loopback mailbox and a self-send. The free-hosted path starts at Signup when enabled and explains the recovery code and mailbox password. The plans page sends a test-mode site to Billing preview. Production billing availability is a separate launch gate. [Offer and claim inventory](product-marketing.md)
+
+## Launch copy drafts
+
+### Self-hosting
+
+Run Mail on a server you manage and use your own domain. Read email in your browser or connect an IMAP client. Try a local mailbox first. Sign in, send yourself a message, and look for it in Inbox and Sent.
+
+**Action** Read the self-hosting guide at `/self-host`.
+
+### Free hosted signup
+
+Create one personal address on the Mail service domain. Choose your address, confirm a recovery email you can already open, then send yourself a message from webmail. Hosting shows the storage limit and daily recipient allowance.
+
+**Action** Create a free mailbox at `/signup` when that offer is open for the intended audience.
+
+### Hosted team pilot invitation
+
+Try Mail with a team domain in the invited pilot. Bring a domain you can use for testing and have access to its DNS settings. Choose the number of mailboxes and review monthly or annual billing in Stripe test mode. Keep your current mail route while you test delivery.
+
+**Action** Open Billing preview from Hosting on the pilot site.
+
+## Destinations and support
+
+| Reader intent | Destination | Verification or remaining work |
+| --- | --- | --- |
+| Try Mail and send a test message | `/self-host#try-locally` | The published package smoke test verifies loopback sign-in, self-delivery, Inbox and Sent. |
+| Create a free mailbox | `/signup` | A disposable HTTPS candidate verified the link, code email, activation, password fallback and a real self-send. Verify the deployed host and limits before opening enrollment. |
+| Review paid billing | `/billing` from the test-mode plans page | The link opens the billing preview. The authenticated Stripe fixture covers Checkout, its retry and the billing portal. The launch price, checkout and cancellation terms need production review. |
+| Reset a mailbox password | `/forgot` on the configured webmail host | The Help link uses that origin. The candidate and the current Mail host both served the recovery page. [Mail recovery](https://mail.stacksjs.com/forgot) |
+| Check delivery service | `/status` on the configured webmail host | Help directs readers to sign in first. The current host serves the page and requires a mailbox session for detailed checks. Verify report freshness from a disposable account on the launch host. [Mail delivery](https://mail.stacksjs.com/status) · [Signed-out status follow-up](https://github.com/mail-os/mail/issues/134) |
+| Report a self-hosting problem | The public Mail issue tracker | The Help link opens the project’s issue list. Ask for version, operating system and steps from a test mailbox. [Mail issues](https://github.com/mail-os/mail/issues) |
+| Resolve a private hosted account, billing, export, or deletion request | Hosted support destination | Confirm the monitored destination and the owning team. Test a handoff with a disposable hosted account before rollout. [Hosted operations](https://github.com/mail-os/mail/issues/64) |
+| Read the privacy and service policies | Mail-specific policy destinations | Obtain approved pages and check their links from signup, hosting and the site footer. |
+
+Ask for the environment, affected action, and time of failure when handling a hosted case. Use the hosted operator diagnostics for provisioning, delivery, and recovery. Route duplicate charges or mismatched mailbox capacity to the billing owner. Escalate accepted mail loss, account isolation failures, and sustained delivery alerts through the pilot incident process. [Hosted operator diagnostics](../staging-deployment.md#hosted-mailbox-diagnostics) · [Invited pilot](https://github.com/mail-os/mail/issues/83)
+
+## Local verification
+
+- The published binary passed `bun run test:mail`. The HTTPS candidate passed the signup fixture with its webmail handoff.
+- Chromium, Firefox, and WebKit verified the homepage, Help, self-hosting guide, Hosting, Signup, recovery, and Mail delivery at 320, 390, and 1440 px. Browser checks covered the responsive Inbox image, destination links, and document overflow.
+- The Stacks browser crawler checked the four linked public pages at 320 and 1440 px with hosted offers off. Closed signup omitted signup actions, and an unconfigured inbox origin omitted its recovery and delivery links.
+- The public issue tracker, sign-in, recovery, and status destinations responded to unauthenticated HTTPS checks.
+- The billing preview loaded at 320 and 1440 px and asked anonymous visitors to sign in. Checkout and portal links were verified using simulated Stripe responses and signed test events.
+
+Before publication, repeat the checks on the shared release preview, complete the invited pilot and first-click sessions, confirm the policy and hosted support destinations, and record the final Mail version and screenshots. [Setup and plans #68](https://github.com/mail-os/mail/issues/68) · [Comprehension and activation #69](https://github.com/mail-os/mail/issues/69) · [Release and pilot #83](https://github.com/mail-os/mail/issues/83)

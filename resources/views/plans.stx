@@ -1,30 +1,54 @@
 @extends('default')
 @section('content')
 <script server>
+import { hostedBillingConfig } from '../../app/Billing/config'
+import { freeMailboxLimits, freeSignupConfig } from '../../app/Signup/config'
+
 const pageTitle = 'Hosting options'
-const pageDescription = 'Compare running Mail yourself with the planned free and paid hosted options.'
+const pageDescription = 'See what it takes to run Mail on your own domain and check availability, storage, and sending limits for a free hosted mailbox.'
 const canonicalPath = '/plans'
+const billingEnabled = Boolean(hostedBillingConfig())
+const signup = freeSignupConfig()
+const signupEnabled = Boolean(signup)
+const hostedAddress = signup ? '@' + signup.domain : ''
+const hostedLimits = signup ? freeMailboxLimits(signup) : ''
 </script>
 
 <section class="inner-page mail-width">
   <h1>Hosting options</h1>
-  <p class="page-intro">Self-hosting is available today. We’re still building the hosted service.</p>
+  <p class="page-intro">Choose who runs the server and which domain your address uses.</p>
   <dl class="plan-list">
     <div>
       <dt>Self-hosted</dt>
       <dd>
-        <p>Run Mail on your server and use your own domain. You handle DNS, delivery, backups, and updates.</p>
+        <p>Use your own domain and run Mail on your server. You handle DNS, TLS certificates, delivery, backups, and updates.</p>
         <a class="mail-text-link" href="/self-host">Read the self-hosting guide <span aria-hidden="true">→</span></a>
       </dd>
     </div>
     <div>
-      <dt>Free hosted <span>In development</span></dt>
-      <dd>One personal mailbox on a Mail domain, with personal email and calendar and published usage limits.</dd>
+      <dt>Free hosted @if(!signupEnabled)<span>Signup closed</span>@endif</dt>
+      <dd>
+        @if(signupEnabled)
+          <p>One personal mailbox with an address ending in <strong>{{ hostedAddress }}</strong>. You’ll need another email address to verify the signup.</p>
+          <p>{{ hostedLimits }}</p>
+          <a class="mail-text-link" href="/signup">Create a free mailbox</a>
+        @else
+          <p>One personal mailbox on a Mail service domain. Storage and daily sending limits will be shown when signup opens.</p>
+        @endif
+      </dd>
     </div>
     <div>
       <dt>Paid hosted <span>In development</span></dt>
-      <dd>Use your own domain and add teammates. Mail runs the service. You pay for each personal mailbox, monthly or annually.</dd>
+      <dd>
+        <p>Planned for teams that want to bring their own domain and have Mail run the server.</p>
+        @if(billingEnabled)
+          <a class="mail-text-link" href="/billing">Open billing preview</a>
+        @else
+          <p>Pricing and checkout are still in development.</p>
+        @endif
+      </dd>
     </div>
   </dl>
+  <p class="mt-6"><a class="mail-text-link" href="/help">Get help with setup or sign-in <span aria-hidden="true">→</span></a></p>
 </section>
 @endsection

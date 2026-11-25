@@ -31,7 +31,7 @@
         <nav class="flex flex-wrap gap-5" aria-label="Footer navigation">
           <a href="https://github.com/mail-os/mail">Source code</a>
           <a href="https://github.com/mail-os/mail/issues/26">Roadmap</a>
-          <a href="/self-host">Setup guide</a>
+          <a href="/help">Help</a>
         </nav>
       </div>
     </footer>

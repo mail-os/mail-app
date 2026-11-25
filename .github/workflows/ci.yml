@@ -139,3 +139,41 @@ jobs:
           path: storage/framework/runtime/library-release/
           if-no-files-found: error
           retention-days: 30
+
+  hosted-rehearsal:
+    name: Hosted signup with published staging SDK
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Setup Pantry
+        uses: pantry-pm/pantry/packages/action@cdb82193cb344c2b881a88ea79f88243f5522e0f # v0.11.75
+        with:
+          install: 'false'
+
+      - name: Package the selected app revision
+        run: |
+          mkdir "$RUNNER_TEMP/mail-app-staging-source"
+          bun --no-env-file run scripts/shared-staging-release.ts package "$(git rev-parse HEAD)" "$RUNNER_TEMP/mail-app-staging.tar.gz" > "$RUNNER_TEMP/mail-app-staging.json"
+          tar -xzf "$RUNNER_TEMP/mail-app-staging.tar.gz" -C "$RUNNER_TEMP/mail-app-staging-source"
+
+      - name: Install and verify the packaged staging app
+        working-directory: ${{ runner.temp }}/mail-app-staging-source
+        run: |
+          bun install --frozen-lockfile
+          python3 scripts/check-free-signup.py --handoff --measure
+          python3 scripts/check-paid-native.py
+
+      - name: Retain the verified staging bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: mail-app-staging
+          path: |
+            ${{ runner.temp }}/mail-app-staging.tar.gz
+            ${{ runner.temp }}/mail-app-staging.json
+          if-no-files-found: error

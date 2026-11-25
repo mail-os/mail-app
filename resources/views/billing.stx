@@ -1,0 +1,284 @@
+@extends('default')
+@section('content')
+<script server>
+import { hostedBillingConfig, hostedDomainSetupConfig } from '../../app/Billing/config'
+
+const pageTitle = 'Mailbox billing'
+const pageDescription = 'Set up or manage a Mail subscription.'
+const canonicalPath = '/billing'
+const noindex = true
+const billingConfig = hostedBillingConfig()
+const billingEnabled = Boolean(billingConfig)
+const domainSetupEnabled = Boolean(billingConfig && hostedDomainSetupConfig(billingConfig))
+</script>
+
+<section class="inner-page mail-width">
+  <h1>Mailbox billing</h1>
+  @if(!billingEnabled)
+    <p class="page-intro">Hosted billing is currently unavailable.</p>
+    <a class="mail-text-link" href="/plans">See hosting options</a>
+  @else
+    <p class="page-intro">Choose how many mailboxes you need and review the price in Stripe test mode.</p>
+
+    <script client>
+    import { withCsrfHeader } from '@stacksjs/browser/composables/csrf'
+
+    const route = useRoute()
+    const checkoutReturned = derived(() => route.query.checkout === 'returned')
+    const loading = state(true)
+    const needsLogin = state(false)
+    const ready = state(false)
+    const hasBillingAccount = state(false)
+    const maxSeats = state(1)
+    const seats = state(1)
+    const interval = state('monthly')
+    const busy = state(false)
+    const error = state('')
+    const paymentUrl = state('')
+    const linkLabel = state('')
+    const mailboxDomain = state('')
+    const verifiedMailboxDomains = state<string[]>([])
+    const mailboxDomains = derived(() => [mailboxDomain(), ...verifiedMailboxDomains()])
+    const selectedMailboxDomain = state('')
+    const webmailSignIn = state('')
+    const webmailMailboxes = state<string[]>([])
+    const webmailMailbox = state('')
+    const webmailOpening = state(false)
+    const webmailError = state('')
+    const webmailExchange = state('')
+    const webmailProof = state('')
+    const availableSeats = state(0)
+    const mailboxes = state<Array<{ mailbox: string, status: 'pending' | 'ready' }>>([])
+    const otherMailboxes = derived(() => mailboxes().filter(entry => !webmailMailboxes().includes(entry.mailbox)))
+    const mailboxName = state('')
+    const mailboxPassword = state('')
+    const mailboxBusy = state(false)
+    const mailboxError = state('')
+    const mailboxNotice = state('')
+    const canCreateMailbox = derived(() => availableSeats() > 0 || mailboxes().some(mailbox => mailbox.status === 'pending'))
+    const hasReadyMailbox = derived(() => mailboxes().some(mailbox => mailbox.status === 'ready'))
+
+    async function loadBilling() {
+      try {
+        const response = await fetch('/api/billing', { credentials: 'same-origin', cache: 'no-store' })
+        if (response.status === 401) {
+          needsLogin.set(true)
+          return
+        }
+        if (response.status === 403) {
+          error.set('Verify your account email before opening billing.')
+          return
+        }
+        if (!response.ok) {
+          error.set('Billing is currently unavailable.')
+          return
+        }
+        const data = await response.json()
+        maxSeats.set(data.maxSeats)
+        hasBillingAccount.set(data.hasBillingAccount)
+        mailboxDomain.set(data.mailboxProvisioning?.domain || '')
+        verifiedMailboxDomains.set(data.verifiedMailboxDomains ?? [])
+        if (!mailboxDomains().includes(selectedMailboxDomain()))
+          selectedMailboxDomain.set(mailboxDomain())
+        webmailSignIn.set(data.mailboxProvisioning?.signIn || '')
+        webmailMailboxes.set(data.mailboxProvisioning?.webmailMailboxes ?? [])
+        if (!webmailMailboxes().includes(webmailMailbox()))
+          webmailMailbox.set(webmailMailboxes()[0] ?? '')
+        availableSeats.set(data.mailboxProvisioning?.availableSeats ?? 0)
+        mailboxes.set(data.mailboxes ?? [])
+        ready.set(true)
+      }
+      catch {
+        error.set('Could not reach Mail. Try again shortly.')
+      }
+      finally {
+        loading.set(false)
+      }
+    }
+
+    onMount(loadBilling)
+
+    async function openWebmail(event: SubmitEvent) {
+      if (webmailOpening() || !webmailMailbox()) return
+      const form = event.currentTarget as HTMLFormElement
+      webmailOpening.set(true)
+      webmailError.set('')
+      try {
+        const response = await fetch('/api/billing/mailboxes/sign-in', {
+          method: 'POST',
+          headers: withCsrfHeader({ 'Content-Type': 'application/json' }),
+          credentials: 'same-origin',
+          body: JSON.stringify({ mailbox: webmailMailbox() }),
+        })
+        const data = await response.json()
+        if (!response.ok) {
+          webmailError.set(data.message || 'Mail could not open this mailbox.')
+          return
+        }
+        webmailExchange.set(data.exchange)
+        webmailProof.set(data.proof)
+        await nextTick()
+        form.submit()
+      }
+      catch {
+        webmailError.set('Could not reach Mail. Try again shortly.')
+      }
+      finally {
+        webmailOpening.set(false)
+      }
+    }
+
+    async function startBilling(portal: boolean) {
+      if (busy()) return
+      busy.set(true)
+      error.set('')
+      paymentUrl.set('')
+      try {
+        const response = await fetch(portal ? '/api/billing/portal' : '/api/billing/checkout', {
+          method: 'POST',
+          headers: withCsrfHeader({ 'Content-Type': 'application/json' }),
+          credentials: 'same-origin',
+          body: JSON.stringify(portal ? {} : { interval: interval(), seats: Number(seats()) }),
+        })
+        if (response.status === 401) {
+          ready.set(false)
+          hasBillingAccount.set(false)
+          needsLogin.set(true)
+          return
+        }
+        const data = await response.json()
+        if (!response.ok) {
+          error.set(data.message || 'Billing is currently unavailable.')
+          if (response.status === 409 && !portal) await loadBilling()
+          return
+        }
+        linkLabel.set(portal ? 'Open Stripe billing portal' : 'Continue to Stripe Checkout')
+        paymentUrl.set(data.url)
+        hasBillingAccount.set(true)
+      }
+      catch {
+        error.set('Could not reach Mail. Try again shortly.')
+      }
+      finally {
+        busy.set(false)
+      }
+    }
+
+    async function createMailbox() {
+      if (mailboxBusy()) return
+      mailboxBusy.set(true)
+      mailboxError.set('')
+      mailboxNotice.set('')
+      try {
+        const response = await fetch('/api/billing/mailboxes', {
+          method: 'POST',
+          headers: withCsrfHeader({ 'Content-Type': 'application/json' }),
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            name: mailboxName(),
+            password: mailboxPassword(),
+            domain: selectedMailboxDomain() === mailboxDomain() ? undefined : selectedMailboxDomain(),
+          }),
+        })
+        if (response.status === 401) {
+          ready.set(false)
+          needsLogin.set(true)
+          return
+        }
+        const data = await response.json()
+        if (response.ok) {
+          mailboxName.set('')
+          mailboxNotice.set(data.reused
+            ? data.mailbox + ' is ready. Use the password you originally set for this mailbox.'
+            : data.mailbox + ' is ready.')
+        }
+        else {
+          mailboxError.set(data.message || 'Mail could not finish setting up the mailbox.')
+        }
+        await loadBilling()
+      }
+      catch {
+        mailboxError.set('Mail could not finish setting up the mailbox. Try again with the same name.')
+        await loadBilling()
+      }
+      finally {
+        mailboxPassword.set('')
+        mailboxBusy.set(false)
+      }
+    }
+    </script>
+
+    <p :if="loading" role="status">Loading billing…</p>
+    <p :if="needsLogin"><a class="mail-text-link" href="/login?redirect=%2Fbilling">Sign in to manage billing</a></p>
+    <p :if="error" class="signup-error" role="alert" :text="error"></p>
+    <p :if="ready && checkoutReturned" class="signup-notice" role="status">You can review the payment in your billing portal.</p>
+
+    <form :if="ready" class="signup-form" @submit.prevent="startBilling(false)">
+      <div>
+        <label for="billing-interval">Billing interval</label>
+        <select id="billing-interval" x-model="interval">
+          <option value="monthly">Monthly</option>
+          <option value="annual">Annual</option>
+        </select>
+      </div>
+      <div>
+        <label for="billing-seats">Mailboxes</label>
+        <input id="billing-seats" x-model.number="seats" type="number" min="1" :max="maxSeats" required>
+      </div>
+      <button type="submit" class="mail-button" :disabled="busy">Prepare checkout</button>
+    </form>
+    <div :if="hasBillingAccount" class="signup-form">
+      <h2>Manage your subscription</h2>
+      <button type="button" class="mail-button" @click="startBilling(true)" :disabled="busy">Prepare billing portal</button>
+    </div>
+    @if(domainSetupEnabled)
+      <p class="mt-4" :if="ready"><a class="mail-text-link" href="/domains">Set up a custom domain</a></p>
+    @endif
+    <p :if="paymentUrl" class="signup-notice" aria-live="polite">
+      <a class="mail-text-link" :href="paymentUrl" :text="linkLabel"></a>
+    </p>
+    <section :if="ready && (mailboxes.length || mailboxError || (mailboxDomain && canCreateMailbox))" class="signup-form" aria-labelledby="paid-mailboxes-heading">
+      <h2 id="paid-mailboxes-heading">Paid mailboxes</h2>
+      <p :if="availableSeats" :text="availableSeats === 1 ? '1 seat available' : availableSeats + ' seats available'"></p>
+      <ul :if="otherMailboxes.length" class="w-full break-all" aria-label="Your paid mailboxes">
+        <li :for="entry in otherMailboxes" :key="entry.mailbox">
+          <span :text="entry.mailbox"></span>
+          <span :if="entry.status === 'pending'"> · Setup pending</span>
+        </li>
+      </ul>
+      <p :if="mailboxError" class="signup-error" role="alert" :text="mailboxError"></p>
+      <p :if="mailboxNotice" class="signup-notice" role="status" :text="mailboxNotice"></p>
+      <form :if="webmailMailboxes.length" class="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end w-full" method="post" :action="webmailExchange" @submit.prevent="openWebmail($event)">
+        <div class="min-w-0">
+          <label for="webmail-mailbox-picker">Open a mailbox</label>
+          <select id="webmail-mailbox-picker" class="w-full" :value="webmailMailbox" @change="webmailMailbox.set($event.target.value)" :disabled="webmailOpening">
+            <option :for="address in webmailMailboxes" :value="address" :text="address"></option>
+          </select>
+        </div>
+        <input type="hidden" name="proof" :value="webmailProof">
+        <button class="justify-self-start mail-button" type="submit" :disabled="webmailOpening">Open webmail</button>
+        <p :if="webmailError" class="sm:col-span-2 signup-error" role="alert" :text="webmailError"></p>
+      </form>
+      <a :if="hasReadyMailbox && webmailSignIn" class="mail-text-link" :href="webmailSignIn">Sign in with a mailbox password</a>
+      <form :if="mailboxDomain && canCreateMailbox" class="grid gap-4 w-full" @submit.prevent="createMailbox()">
+        <div :if="mailboxDomains.length > 1">
+          <label for="paid-mailbox-domain-picker">Mailbox domain</label>
+          <select id="paid-mailbox-domain-picker" class="w-full" :value="selectedMailboxDomain" @change="selectedMailboxDomain.set($event.target.value)" :disabled="mailboxBusy">
+            <option :for="domain in mailboxDomains" :value="domain" :text="domain"></option>
+          </select>
+        </div>
+        <div>
+          <label for="paid-mailbox-name">Mailbox name</label>
+          <input id="paid-mailbox-name" x-model="mailboxName" class="w-full" type="text" aria-describedby="paid-mailbox-domain" autocomplete="off" spellcheck="false" minlength="2" maxlength="32" required>
+          <small id="paid-mailbox-domain" class="block mt-1 break-all" :text="'@' + selectedMailboxDomain"></small>
+        </div>
+        <div>
+          <label for="paid-mailbox-password">Mailbox password</label>
+          <input id="paid-mailbox-password" x-model="mailboxPassword" class="w-full" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required>
+        </div>
+        <button type="submit" class="justify-self-start mail-button" :disabled="mailboxBusy">Set up mailbox</button>
+      </form>
+    </section>
+  @endif
+</section>
+@endsection

@@ -1,61 +1,85 @@
 @extends('default')
 @section('content')
 <script server>
-const pageTitle = 'Self-host email on your own domain'
-const pageDescription = 'Run Mail on your own server. Read your inbox in a browser, connect your existing mail clients, and keep your address on your own domain.'
+import { freeSignupConfig } from '../../app/Signup/config'
+
+const pageTitle = 'Email and calendar for your domain'
+const pageDescription = 'Run Mail on your server and read email in webmail or your IMAP client. See the Calendar preview and compare self-hosting with hosted signup.'
 const canonicalPath = '/'
+const signupEnabled = Boolean(freeSignupConfig())
 </script>
 
 <section class="hero-grid mail-width">
   <div class="hero-copy">
-    <h1>Self-host email on your own domain.</h1>
-    <p>Run Mail on your server. Open your inbox in a browser or connect the mail client you already use.</p>
+    <h1>Email &amp; calendar for your domain</h1>
+    <p>Run Mail on your server. Use webmail or your IMAP client. Calendar is in preview.</p>
     <div class="flex flex-wrap gap-4 items-center">
       <a class="mail-button" href="/self-host">Read the self-hosting guide <span aria-hidden="true">→</span></a>
-      <a class="mail-text-link" href="/plans">See hosting options</a>
+      @if(signupEnabled)
+        <a class="mail-text-link" href="/signup">Create a free mailbox</a>
+      @else
+        <a class="mail-text-link" href="/plans">See hosting options</a>
+      @endif
     </div>
   </div>
   <figure class="product-frame">
     <picture>
-      <source media="(max-width: 560px)" srcset="/assets/mail/inbox-mobile.webp">
-      <img src="/assets/mail/inbox.webp" width="1440" height="850" alt="Mail webmail with folders, a conversation list, and a selected message" fetchpriority="high">
+      <source media="(max-width: 560px)" srcset="/assets/mail/inbox-mobile.webp" width="390" height="844">
+      <img src="/assets/mail/inbox.webp" width="1440" height="940" alt="Mail inbox with a list of conversations, including a message about a design handoff" fetchpriority="high">
     </picture>
-    <figcaption>Mail webmail, shown with sample messages.</figcaption>
+    <figcaption>Webmail preview with sample messages</figcaption>
   </figure>
 </section>
 
 <section class="mail-width product-section" aria-labelledby="daily-mail">
   <div>
-    <h2 id="daily-mail">What you can do with Mail today</h2>
-    <p>Use the same mailbox from webmail and an IMAP client.</p>
+    <h2 id="daily-mail">From first draft to last reply</h2>
   </div>
   <dl class="feature-list">
     <div>
-      <dt>Pick up a draft where you left it</dt>
-      <dd>Drafts save on the server, including recipients and attachments.</dd>
+      <dt>Keep your place in a draft</dt>
+      <dd>Close the tab and come back to your saved message, recipients, and attachments.</dd>
     </div>
     <div>
-      <dt>Find a conversation across folders</dt>
-      <dd>Narrow the search by sender, date, flags, or attachments.</dd>
+      <dt>Search across folders</dt>
+      <dd>Find an old conversation by sender or date, or look for messages with attachments.</dd>
     </div>
     <div>
-      <dt>Catch a mistake before a message goes out</dt>
-      <dd>Cancel a queued message during the Undo Send window.</dd>
+      <dt>Take back a message before it goes out</dt>
+      <dd>Undo Send gives you time to stop a message while it’s still in the Outbox.</dd>
     </div>
     <div>
-      <dt>Read email with remote images blocked</dt>
-      <dd>Read formatted mail in a sandbox or switch to plain text.</dd>
+      <dt>Read in plain text</dt>
+      <dd>Switch a formatted message to plain text in the reader.</dd>
     </div>
   </dl>
 </section>
 
+<section class="calendar-preview mail-width product-section" aria-labelledby="calendar-preview">
+  <div>
+    <h2 id="calendar-preview">Calendar preview</h2>
+    <p>Switch between day, week, month, and agenda views. Preview an ICS file before importing it, or download a calendar you own.</p>
+    <a class="mail-text-link" href="https://github.com/mail-os/mail/pull/96">See what’s in the release candidate <span aria-hidden="true">→</span></a>
+  </div>
+  <figure class="product-frame">
+    <img src="/assets/mail/calendar.webp" width="1440" height="586" alt="Mail Calendar in week view with two events on the selected day" loading="lazy">
+  </figure>
+</section>
+
 <section class="mail-width product-section" aria-labelledby="hosted-mail">
-  <div>
-    <h2 id="hosted-mail">Hosted Mail is in development</h2>
-    <p>We’re building personal mailboxes on a Mail domain and paid hosting for people and teams that bring their own domain.</p>
-  </div>
-  <div>
-    <a class="mail-text-link" href="/plans">Compare self-hosted and planned hosted options <span aria-hidden="true">→</span></a>
-  </div>
+  @if(signupEnabled)
+    <div>
+      <h2 id="hosted-mail">Want us to run the server?</h2>
+      <p>Free signup gives you one personal address on the Mail service domain. See the storage and sending limits before you sign up.</p>
+    </div>
+    <div>
+      <a class="mail-text-link" href="/plans">Check hosting options <span aria-hidden="true">→</span></a>
+    </div>
+  @else
+    <div>
+      <h2 id="hosted-mail">Prefer a hosted mailbox?</h2>
+      <p>Hosted signup is currently closed. You can run Mail on your own server today.</p>
+    </div>
+  @endif
 </section>
 @endsection

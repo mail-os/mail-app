@@ -9,7 +9,9 @@
         "@stacksjs/env": "^0.75.643",
         "@stacksjs/mail": "0.3.26",
         "@stacksjs/path": "^0.75.643",
+        "@stacksjs/payments": "0.75.643",
         "@stacksjs/stx": "0.2.908",
+        "dns2": "3.1.1",
         "stacks": "^0.75.643",
       },
       "devDependencies": {
@@ -402,6 +404,8 @@
     "craft-native": ["craft-native@0.0.526", "", { "bin": { "craft-sdk": "dist/cli.js" } }, "sha512-ETH9bzaIrvMk1KFcWzIGLGwcB7KFgMuj9WhvZzOXCpICkRJPLLogPWip0MIRX4yb00/3WStemOHB/CvrvdrJgA=="],
 
     "cz-git": ["cz-git@1.14.0", "", {}, "sha512-QjwlXZrGWsXQkyregBHhA2qNNGB2TCuf0ovkW1Q5OLgdJDs9Tq1yahfKpSMLyqOBjVRuv1iHBTDP83zJDBlJdg=="],
+
+    "dns2": ["dns2@3.1.1", "", {}, "sha512-YesLP4UjH7uzFIlNEruPrijm5UNaDWRS8EdyAyOaysLuEuJnmyngrAqd9lDZNDLNRgZdwrkd4x49s7j5kV/Ksw=="],
 
     "dynamodb-tooling": ["dynamodb-tooling@0.3.6", "", { "hasInstallScript": true, "bin": { "dbtooling": "./dist/cli.js" } }, "sha512-G/yixeLt3lawdwXVQCz+IKIPEb+yT21YjDdG1UGZA8YQwS8BwdUoGxBwJJytZfn0LouZ8Sq/YbdNiV2R/VsYnQ=="],
 
