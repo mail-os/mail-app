@@ -5,7 +5,7 @@ import { freeSignupConfig } from '../../app/Signup/config'
 
 const pageTitle = 'Email and calendar for your domain'
 const pageDescription = 'Run Mail on your server and read email in webmail or your IMAP client. See the Calendar preview and compare self-hosting with hosted signup.'
-const canonicalPath = '/'
+const canonicalPath = process.env.MAIL_PRODUCT_PATH === '/product' ? '/product' : '/'
 const signupEnabled = Boolean(freeSignupConfig())
 </script>
 

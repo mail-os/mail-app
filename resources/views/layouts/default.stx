@@ -6,13 +6,14 @@
   </head>
   <body class="min-h-screen antialiased">
     <script server>
+    const productPath = process.env.MAIL_PRODUCT_PATH === '/product' ? '/product' : '/'
     const inboxOrigin = process.env.MAIL_WEBMAIL_ORIGIN?.replace(/\/+$/, '')
     const inboxSignIn = inboxOrigin && /^https?:\/\/[^/?#@]+$/.test(inboxOrigin) ? inboxOrigin + '/login' : ''
     </script>
     <a href="#main" class="mail-skip">Skip to content</a>
     <header class="mail-header">
       <div class="flex flex-wrap gap-4 items-center justify-between mail-width">
-        <a class="mail-logo" href="/">Mail<span aria-hidden="true">.</span></a>
+        <a class="mail-logo" href="{{ productPath }}">Mail<span aria-hidden="true">.</span></a>
         <nav class="flex flex-wrap gap-5 items-center" aria-label="Main navigation">
           <a href="/plans">Hosting</a>
           <a href="/self-host">Self-host</a>
@@ -27,7 +28,7 @@
     </main>
     <footer class="mail-footer">
       <div class="flex flex-wrap gap-4 items-center justify-between mail-width">
-        <a class="mail-logo" href="/">Mail<span aria-hidden="true">.</span></a>
+        <a class="mail-logo" href="{{ productPath }}">Mail<span aria-hidden="true">.</span></a>
         <nav class="flex flex-wrap gap-5" aria-label="Footer navigation">
           <a href="https://github.com/mail-os/mail">Source code</a>
           <a href="https://github.com/mail-os/mail/issues/26">Roadmap</a>

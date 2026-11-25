@@ -29,7 +29,7 @@ const headDescription = typeof pageDescription !== 'undefined' && pageDescriptio
 const headPath = typeof canonicalPath !== 'undefined' && canonicalPath ? canonicalPath : '/'
 const canonicalUrl = siteUrl ? `${siteUrl}${headPath}` : ''
 const hideFromSearch = typeof noindex !== 'undefined' && noindex
-const previewImage = siteUrl && headPath === '/' ? `${siteUrl}/assets/mail/inbox.webp` : ''
+const previewImage = siteUrl && (headPath === '/' || headPath === '/product') ? `${siteUrl}/assets/mail/inbox.webp` : ''
 </script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
