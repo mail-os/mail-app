@@ -200,6 +200,14 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None)
                    MAIL_ENCRYPTION="null", MAIL_USERNAME="", MAIL_PASSWORD="",
                    MAIL_FROM_ADDRESS=f"no-reply@{domain}")
     app_env["MAIL_PROVISIONING_SDK_CANDIDATE"] = str(sdk) if sdk else ""
+    if not watchdog:
+        app_env.update(MAIL_HOSTED_BILLING_ENABLED="true", STRIPE_SECRET_KEY="sk_test_mailfixture",
+                       MAIL_HOSTED_BILLING_DB=str(sandbox / "billing.db"), MAIL_HOSTED_BILLING_MAX_SEATS="7",
+                       MAIL_HOSTED_BILLING_MONTHLY_PRICE="price_MailFixtureMonthly",
+                       MAIL_HOSTED_BILLING_ANNUAL_PRICE="price_MailFixtureAnnual",
+                       MAIL_HOSTED_BILLING_PORTAL="bpc_MailFixture",
+                       MAIL_HOSTED_PAID_MAILBOXES_ENABLED="true", MAIL_HOSTED_PAID_MAILBOX_DOMAIN=domain,
+                       MAIL_HOSTED_PAID_MAILBOX_QUOTA_BYTES="26214400", MAIL_HOSTED_PAID_MAILBOX_SEND_RECIPIENTS_PER_DAY="18")
     if measure:
         app_env.update(MAIL_PRODUCT_METRICS_DB=str(sandbox / "metrics.db"), MAIL_PRODUCT_METRICS_ORIGIN=origin,
                        MAIL_HOSTED_BILLING_DB=str(sandbox / "billing.db"))
@@ -352,6 +360,12 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None)
                 status, _, page = call(origin + view)
                 assert status == 200 and b"10 MiB" in page and b"1 recipient per day" in page, (view, status)
                 assert domain.encode() in page, (view, page[:200])
+                assert token.encode() not in page
+                if view == "/plans" and not watchdog:
+                    assert b"Up to 7 mailboxes" in page and b"25 MiB" in page and b"18 recipients per day" in page
+                    assert b"sk_test_mailfixture" not in page
+                else:
+                    assert b"18 recipients per day" not in page
             app_headers = signup_headers()
             def resume_signup(_):
                 status, headers, result = call(activate, {"code": code, "password": password}, app_headers)

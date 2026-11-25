@@ -1,7 +1,8 @@
 @extends('default')
 @section('content')
 <script server>
-import { freeMailboxLimits, freeSignupConfig } from '../../app/Signup/config'
+import { mailboxLimitsText } from '../../app/Provisioning/plans'
+import { freeSignupConfig } from '../../app/Signup/config'
 const pageTitle = 'Create a free mailbox'
 const pageDescription = 'Create one personal mailbox on the Mail service domain.'
 const canonicalPath = '/signup'
@@ -9,7 +10,7 @@ const noindex = true
 const signup = freeSignupConfig()
 const serviceDomain = signup?.domain ?? ''
 const addressSuffix = serviceDomain ? '@' + serviceDomain : ''
-const hostedLimits = signup ? freeMailboxLimits(signup) : ''
+const hostedLimits = signup ? mailboxLimitsText(signup) : ''
 </script>
 
 <section class="inner-page mail-width">

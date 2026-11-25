@@ -122,14 +122,14 @@ export const finishFreeSignup = signupRoute(async (data, config, db) => {
       actor: signup.id,
       operation_id: signup.id,
       revision: 1,
-      quota_bytes: config.quota,
+      quota_bytes: config.quotaBytes,
       send_recipients_per_day: config.dailyRecipients,
       enabled: true,
       initial_recovery: signup.recovery,
       initial_password: password,
     })
     if (observed.mailbox !== signup.mailbox || observed.revision !== 1
-      || observed.quota_bytes !== config.quota || observed.send_recipients_per_day !== config.dailyRecipients)
+      || observed.quota_bytes !== config.quotaBytes || observed.send_recipients_per_day !== config.dailyRecipients)
       throw new Error('The provisioning service returned an incompatible mailbox state.')
     if (!observed.enabled)
       return respond(409, 'This mailbox is paused. Contact your Mail operator.')

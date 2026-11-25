@@ -1,4 +1,5 @@
 import { hostedDomainPattern, hostedOrigin } from '../Provisioning/address'
+import { hostedPlanCatalog } from '../Provisioning/plans'
 import type { DomainDnsSettings } from './domain-dns'
 import { domainName } from './domain-dns'
 
@@ -22,12 +23,12 @@ export function hostedBillingConfig() {
   const monthly = process.env.MAIL_HOSTED_BILLING_MONTHLY_PRICE
   const annual = process.env.MAIL_HOSTED_BILLING_ANNUAL_PRICE
   const portal = process.env.MAIL_HOSTED_BILLING_PORTAL
-  const maxSeats = Number(process.env.MAIL_HOSTED_BILLING_MAX_SEATS)
+  const { maxSeats } = hostedPlanCatalog().paid
   const graceSeconds = Number(process.env.MAIL_HOSTED_BILLING_GRACE_SECONDS ?? 0)
   const readOnlySeconds = Number(process.env.MAIL_HOSTED_BILLING_READ_ONLY_SECONDS ?? 0)
   if (!database || !monthly || !annual || !portal || monthly === annual
     || !/^price_[A-Za-z0-9]+$/.test(monthly) || !/^price_[A-Za-z0-9]+$/.test(annual)
-    || !/^bpc_[A-Za-z0-9]+$/.test(portal) || !Number.isSafeInteger(maxSeats) || maxSeats < 1
+    || !/^bpc_[A-Za-z0-9]+$/.test(portal) || !maxSeats
     || !Number.isSafeInteger(graceSeconds) || graceSeconds < 0
     || !Number.isSafeInteger(readOnlySeconds) || readOnlySeconds < 0)
     return
@@ -71,12 +72,10 @@ export function hostedPaidMailboxConfig() {
   const inbox = hostedOrigin(process.env.MAIL_WEBMAIL_ORIGIN ?? '')
   const baseUrl = process.env.MAIL_PROVISIONING_URL
   const token = process.env.MAIL_PROVISIONING_TOKEN
-  const quotaBytes = Number(process.env.MAIL_HOSTED_PAID_MAILBOX_QUOTA_BYTES)
-  const dailyRecipients = Number(process.env.MAIL_HOSTED_PAID_MAILBOX_SEND_RECIPIENTS_PER_DAY)
+  const allowance = hostedPlanCatalog().paid.mailbox
   if (!domain || domain.length > 220 || !hostedDomainPattern.test(domain) || !baseUrl || !token || !/^[a-f0-9]{64}$/i.test(token)
-    || !Number.isSafeInteger(quotaBytes) || quotaBytes < 1 || quotaBytes > 2 ** 40
-    || !Number.isSafeInteger(dailyRecipients) || dailyRecipients < 1 || dailyRecipients > 1_000_000)
+    || !allowance)
     return
 
-  return { domain, baseUrl, token, quotaBytes, dailyRecipients, inbox }
+  return { domain, baseUrl, token, ...allowance, inbox }
 }
