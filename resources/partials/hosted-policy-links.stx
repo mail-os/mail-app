@@ -1,3 +1,9 @@
+<script server>
+interface InheritedContext {
+  hostedLinks: ReturnType<typeof import('../../app/Support/config').hostedHelpLinks>
+  policyLinkClass: string
+}
+</script>
 @if(hostedLinks.privacy)
   <a class="{{ policyLinkClass }}" href="{{ hostedLinks.privacy }}">Privacy policy</a>
 @endif

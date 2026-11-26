@@ -3,6 +3,10 @@
 <script server>
 import { mailboxLimitsText } from '../../app/Provisioning/plans'
 import { freeSignupConfig } from '../../app/Signup/config'
+interface InheritedContext {
+  hostedLinks: ReturnType<typeof import('../../app/Support/config').hostedHelpLinks>
+}
+
 const pageTitle = 'Create a free mailbox'
 const pageDescription = 'Create one personal mailbox on the Mail service domain.'
 const canonicalPath = '/signup'
@@ -132,7 +136,7 @@ const hostedLimits = signup ? mailboxLimitsText(signup) : ''
   @endif
   @if(hostedLinks.privacy || hostedLinks.terms)
     <nav class="flex flex-wrap gap-x-5 gap-y-2 mt-6" aria-label="Hosted Mail policies">
-      @include('hosted-policy-links', { policyLinkClass: 'mail-text-link' })
+      @include('hosted-policy-links', { hostedLinks: hostedLinks, policyLinkClass: 'mail-text-link' })
     </nav>
   @endif
 </section>

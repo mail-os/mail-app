@@ -4,6 +4,10 @@
 import { hostedOrigin } from '../../app/Provisioning/address'
 import { freeSignupConfig } from '../../app/Signup/config'
 
+interface InheritedContext {
+  hostedLinks: ReturnType<typeof import('../../app/Support/config').hostedHelpLinks>
+}
+
 const pageTitle = 'Mail setup and help'
 const pageDescription = 'Try Mail locally, set up a free hosted mailbox when signup is open, or find help signing in.'
 const canonicalPath = '/help'

@@ -5,6 +5,10 @@ import { hostedBillingConfig, hostedPaidMailboxConfig } from '../../app/Billing/
 import { mailboxLimitsText } from '../../app/Provisioning/plans'
 import { freeSignupConfig } from '../../app/Signup/config'
 
+interface InheritedContext {
+  hostedLinks: ReturnType<typeof import('../../app/Support/config').hostedHelpLinks>
+}
+
 const pageTitle = 'Hosting options'
 const pageDescription = 'See what it takes to run Mail on your own domain and check availability, storage, and sending limits for a free hosted mailbox.'
 const canonicalPath = '/plans'
@@ -60,7 +64,7 @@ const hostedLimits = signup ? mailboxLimitsText(signup) : ''
   </dl>
   @if(hostedLinks.privacy || hostedLinks.terms)
     <nav class="flex flex-wrap gap-x-5 gap-y-2 mt-6" aria-label="Hosted Mail policies">
-      @include('hosted-policy-links', { policyLinkClass: 'mail-text-link' })
+      @include('hosted-policy-links', { hostedLinks: hostedLinks, policyLinkClass: 'mail-text-link' })
     </nav>
   @endif
   <p class="mt-6"><a class="mail-text-link" href="/help">Get help with setup or sign-in <span aria-hidden="true">→</span></a></p>
