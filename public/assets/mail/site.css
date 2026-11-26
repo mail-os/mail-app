@@ -118,12 +118,14 @@ a:focus-visible,
   min-height: 2.85rem;
   padding: .65rem 1rem;
   background: var(--accent);
+  border: 1px solid var(--accent);
   color: white;
   border-radius: .6rem;
 }
 
 .mail-button:hover {
   background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 
 .mail-text-link {
@@ -278,7 +280,7 @@ a:focus-visible,
 
 .signup-form { display: grid; gap: 1rem; justify-items: start; max-width: 30rem; margin-top: 2rem; }
 .signup-form label { display: block; margin-bottom: .35rem; font-weight: 650; }
-.signup-form :is(input:not([type="checkbox"]), select, .mail-button) { min-height: 2.85rem; border: 1px solid var(--control-border); border-radius: .6rem; }
+.signup-form :is(input:not([type="checkbox"]), select) { min-height: 2.85rem; border: 1px solid var(--control-border); border-radius: .6rem; }
 .signup-form input:not([type="checkbox"]), .signup-form select { background: var(--surface); padding: .55rem .7rem; max-width: 100%; }
 .signup-form select {
   -webkit-appearance: none;
