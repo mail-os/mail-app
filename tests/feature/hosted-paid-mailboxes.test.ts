@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite'
 import { expect, test } from 'bun:test'
 import { app } from '@stacksjs/config'
 import { stripe } from '@stacksjs/payments'
+import { resetRateLimiters } from '@stacksjs/router'
 import { featureTest } from '@stacksjs/testing'
 import { synchronizePaidMailboxAccess } from '../../app/Billing/mailbox-access'
 import { billingStore } from '../../app/Billing/store'
@@ -13,6 +14,7 @@ const path = '/api/billing/mailboxes'
 
 test.skipIf(!native)('verified paid seats provision real Mail mailboxes and recover a lost reply', async () => {
   const sdk = process.env.MAIL_TEST_PAID_PROVISIONING_SDK
+  const restoredNative = process.env.MAIL_TEST_PAID_RESTORED_PROVISIONING_URL
   const token = process.env.MAIL_TEST_PAID_PROVISIONING_TOKEN
   const webmail = process.env.MAIL_TEST_PAID_WEBMAIL_ORIGIN
   const certificate = process.env.MAIL_TEST_PAID_WEBMAIL_CA
@@ -30,6 +32,7 @@ test.skipIf(!native)('verified paid seats provision real Mail mailboxes and reco
   let seats = 1
   let privateRequests = 0
   let privateWrites = 0
+  let nativeTarget = native
   let loseReply = true
   const created = Promise.withResolvers<void>()
   const releaseReply = Promise.withResolvers<void>()
@@ -39,7 +42,7 @@ test.skipIf(!native)('verified paid seats provision real Mail mailboxes and reco
     async fetch(request) {
       privateRequests++
       const url = new URL(request.url)
-      const response = await fetch(`${native}${url.pathname}${url.search}`, {
+      const response = await fetch(`${nativeTarget}${url.pathname}${url.search}`, {
         method: request.method,
         headers: request.headers,
         body: request.body,
@@ -178,6 +181,23 @@ test.skipIf(!native)('verified paid seats provision real Mail mailboxes and reco
       mailbox: `paid-studio@${domain}`, reused: true,
     })
     expect(privateWrites).toBe(writes)
+    if (restoredNative) {
+      expect(restoredNative).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+      resetRateLimiters()
+      nativeTarget = restoredNative
+      try {
+        const requests = privateRequests
+        const retry = await buyer.post(path, form)
+        await retry.assertStatus(409).assertJson({ message: 'This mailbox needs recovery. Contact your Mail operator.' })
+        expect(privateRequests).toBeGreaterThan(requests)
+        expect(privateWrites).toBe(writes)
+      }
+      finally {
+        nativeTarget = native
+      }
+      await (await buyer.post(path, form)).assertStatus(200).assertJson({ reused: true })
+      expect(privateWrites).toBe(writes)
+    }
     const initial = await nativeAccess('paid-studio')
     expect(initial.access_window).toEqual({ service_until: paidThrough + 60, read_until: paidThrough + 180 })
 

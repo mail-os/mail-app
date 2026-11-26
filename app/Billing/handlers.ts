@@ -203,8 +203,20 @@ export async function completePaidMailbox(billing: HostedBillingConfig, db: Bill
 }): Promise<Response> {
   const { account, mailbox, recovery, password, claim, invitation } = input
   const reservation = db.reserveMailbox(account, mailbox, recovery, config, Math.floor(Date.now() / 1000), claim, invitation?.id)
-  if (reservation.result === 'ready')
-    return json(200, { mailbox, reused: true })
+  if (reservation.result === 'ready') {
+    const client = input.client ?? await loadProvisioningClient(config)
+    try {
+      const observed = await client.mailbox(mailbox, reservation.assignment.id)
+      if (!observed.enabled || observed.retired)
+        return problem(409, 'This mailbox is paused. Contact your Mail operator.')
+      return json(200, { mailbox, reused: true })
+    }
+    catch (error) {
+      if (provisioningErrorCode(error) !== 'mailbox_not_found')
+        throw error
+      return problem(409, 'This mailbox needs recovery. Contact your Mail operator.')
+    }
+  }
   if (reservation.result === 'no_capacity')
     return problem(409, 'There is no verified paid seat available for this mailbox.')
   if (reservation.result === 'busy')
