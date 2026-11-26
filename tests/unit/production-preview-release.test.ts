@@ -4,12 +4,25 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { PreviewDeployment, previewFileDigest } from '../../scripts/preview-deployment-receipts'
+import { checkPreviewPages } from '../../scripts/production-preview-release'
 
 const firstId = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'
 const secondId = 'bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb'
 const incumbent = { revision: '1'.repeat(40), digest: 'a'.repeat(64) }
 const verified = ['/product', '/login', '/healthz', '/billing (404)']
 const stateModule = fileURLToPath(new URL('../../scripts/preview-deployment-receipts.ts', import.meta.url))
+
+test('preview checks the homepage through each layer and keeps the public canonical URL', () => {
+  for (const [layer, home] of [['direct', '/'], ['gateway', '/product']] as const) {
+    const requests: string[] = []
+    checkPreviewPages((route) => {
+      requests.push(route)
+      return route === home ? '<link rel="canonical" href="https://mail.stacksjs.com/product">' : ''
+    }, layer)
+    expect(requests).toEqual([home, '/plans', '/self-host', '/help'])
+  }
+  expect(() => checkPreviewPages(() => '<link rel="canonical" href="http://127.0.0.1:18339/">', 'direct')).toThrow('public canonical URL')
+})
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'mail-preview-receipt-'))

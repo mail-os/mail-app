@@ -17,7 +17,9 @@ const protectedUnits = ['mail-app-production-api.service', 'mail.service', 'rpx-
 const host = 'mail.stacksjs.com'
 const origin = 'https://' + host
 const env = { PATH: '/usr/local/bin:/usr/sbin:/usr/bin:/bin' }
-const previewRoutes = ['/product', '/plans', '/self-host', '/help', '/login', '/healthz']
+const publicHome = '/product'
+const previewPages = ['/plans', '/self-host', '/help']
+const otherPreviewRoutes = ['/login', '/healthz']
 const noHostedRoutes = ['/signup', '/billing']
 const flightPort = '18339'
 
@@ -85,6 +87,13 @@ function probe(route: string, want = '200'): string {
 
 function probeFlight(route: string): string {
   return command(['curl', '--fail', '--silent', '--show-error', '--max-time', '3', `http://127.0.0.1:${flightPort}${route}`])
+}
+
+export function checkPreviewPages(request: (route: string) => string, layer: 'direct' | 'gateway'): void {
+  const home = request(layer === 'direct' ? '/' : publicHome)
+  if (!home.includes(`rel="canonical" href="${origin}${publicHome}"`))
+    throw new Error('The preview homepage does not declare its public canonical URL.')
+  for (const route of previewPages) request(route)
 }
 
 function checkStylesheet(page: string, directory: string): void {
@@ -164,7 +173,7 @@ with tarfile.open(sys.argv[1], 'r:gz') as bundle:
     }
     if (!ready)
       throw new Error('The isolated preview listener did not become ready.')
-    for (const route of ['/product', '/plans', '/self-host', '/help']) probeFlight(route)
+    checkPreviewPages(probeFlight, 'direct')
     if (!probeFlight('/signup').includes('Free hosted signup is currently unavailable.')
       || !probeFlight('/billing').includes('Hosted billing is currently unavailable.'))
       throw new Error('Production runtime flags must keep hosted signup and billing closed.')
@@ -208,10 +217,11 @@ async function verify(release: PreviewRelease): Promise<string[]> {
       if (before && protectedUnits.map(pid).some((value, index) => value !== before![index]))
         throw new Error('A production dependency changed processes during activation.')
       checkNative()
-      for (const route of previewRoutes) probe(route)
+      checkPreviewPages(probe, 'gateway')
+      for (const route of otherPreviewRoutes) probe(route)
       for (const route of noHostedRoutes) probe(route, '404')
       checkStylesheet(probe('/assets/mail/site.css'), target)
-      return [...previewRoutes, '/assets/mail/site.css', ...noHostedRoutes.map(route => route + ' (404)')]
+      return [publicHome, ...previewPages, ...otherPreviewRoutes, '/assets/mail/site.css', ...noHostedRoutes.map(route => route + ' (404)')]
     }
     catch {
       if (attempt === 24) break

@@ -21,7 +21,7 @@ base=/var/lib/stacks-deployments/mail-app-production
   INCUMBENT_COMMIT INCUMBENT_ARCHIVE_SHA256 /private/path/preview.tar.gz
 ```
 
-The command retains the archive and queues a systemd worker. Repeating the same request returns its existing receipt. Resolve a pending attempt before starting one for another release. The worker checks the pinned Bun version, frozen dependencies and stable Mail SDK. It preflights the app on loopback with the protected preview environment, then switches the symlink and restarts the preview web unit. The receipt records the routes checked after activation or rollback.
+The command retains the archive and queues a systemd worker. Repeating the same request returns its existing receipt. Resolve a pending attempt before starting one for another release. The worker checks the pinned Bun version, frozen dependencies and stable Mail SDK. The worker preflights the app at its loopback homepage `/` and checks the public canonical URL. After switching the symlink and restarting the preview web unit, it checks `/product` through the gateway. The receipt records the routes checked after activation or rollback.
 
 ## Read the result after a disconnect
 
