@@ -31,10 +31,21 @@ const hostedLimits = signup ? mailboxLimitsText(signup) : ''
     const message = state('')
     const error = state('')
     const busy = state(false)
-    const stage = state('reserve')
+    type SignupStage = 'reserve' | 'verify' | 'active'
+    const stage = state<SignupStage>('reserve')
+    const stageFocus = {
+      reserve: useRef('signupName'),
+      verify: useRef('signupCode'),
+      active: useRef('signupReady'),
+    }
     const mailbox = state('')
     const signIn = state('')
     const handoff = state<{ proof: string, expires_at: number, exchange: string } | null>(null)
+
+    function showStage(next: SignupStage) {
+      stage.set(next)
+      void nextTick(() => stageFocus[next].current?.focus())
+    }
 
     function openWebmail(event: SubmitEvent) {
       const proof = handoff()
@@ -66,11 +77,11 @@ const hostedLimits = signup ? mailboxLimitsText(signup) : ''
           handoff.set(result.handoff ?? null)
           password.set('')
           code.set('')
-          stage.set('active')
+          showStage('active')
         }
         else {
           message.set(result.message)
-          stage.set('verify')
+          showStage('verify')
         }
       }
       catch {
@@ -81,34 +92,34 @@ const hostedLimits = signup ? mailboxLimitsText(signup) : ''
       }
     }
     </script>
-    <p :if="error" class="signup-error" role="alert" :text="error"></p>
-    <p :if="message" class="signup-notice" role="status" :text="message"></p>
+    <div role="alert"><p :if="error" class="signup-error" :text="error"></p></div>
+    <div role="status"><p :if="message" class="signup-notice" :text="message"></p></div>
     <form :if="stage === 'reserve'" class="signup-form" @submit.prevent="submit('/api/signup', { name: name(), recovery: recovery() })">
       <div>
         <label for="name">Mailbox name</label>
-        <div class="signup-address"><input id="name" x-model="name" required minlength="2" maxlength="32" autocomplete="off" spellcheck="false" aria-describedby="mailbox-domain"><span id="mailbox-domain">{{ addressSuffix }}</span></div>
+        <div class="signup-address"><input id="name" ref="signupName" x-model="name" required minlength="2" maxlength="32" autocomplete="off" spellcheck="false" aria-describedby="mailbox-domain"><span id="mailbox-domain">{{ addressSuffix }}</span></div>
       </div>
       <div>
         <label for="recovery">Recovery email</label>
         <input id="recovery" type="email" x-model="recovery" required maxlength="254" autocomplete="email">
       </div>
       <button type="submit" class="mail-button" :disabled="busy">Email me a verification code</button>
-      <button type="button" class="mail-text-link" @click="stage.set('verify')">I already have a code</button>
+      <button type="button" class="mail-text-link" @click="showStage('verify')">I already have a code</button>
     </form>
     <form :if="stage === 'verify'" class="signup-form" @submit.prevent="submit('/api/signup/activate', { code: code(), password: password() })">
       <div>
         <label for="code">Verification code</label>
-        <input id="code" x-model="code" required maxlength="43" autocomplete="one-time-code" spellcheck="false">
+        <input id="code" ref="signupCode" x-model="code" required maxlength="43" autocomplete="one-time-code" spellcheck="false">
       </div>
       <div>
         <label for="password">Mail password</label>
         <input id="password" type="password" x-model="password" required minlength="12" maxlength="1024" autocomplete="new-password">
       </div>
       <button type="submit" class="mail-button" :disabled="busy">Create my mailbox</button>
-      <button type="button" class="mail-text-link" @click="stage.set('reserve')">Change address or request a new code</button>
+      <button type="button" class="mail-text-link" @click="showStage('reserve')">Change address or request a new code</button>
     </form>
     <section :if="stage === 'active'" class="signup-form" aria-live="polite">
-      <h2>Your mailbox is ready</h2>
+      <h2 ref="signupReady" tabindex="-1">Your mailbox is ready</h2>
       <p class="w-full [overflow-wrap:anywhere]" :text="mailbox"></p>
       <form :if="handoff" method="post" :action="handoff?.exchange" @submit="openWebmail($event)">
         <input type="hidden" name="proof" :value="handoff?.proof">
