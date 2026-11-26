@@ -96,13 +96,13 @@ export const billingStatus = billingRoute(async (_request, config, db, account) 
     paidSeats,
     paidThrough,
     seatReductionPending: entitlement?.review_from ? entitlement.seats : null,
-    mailboxes: mailboxes.map(({ mailbox, provisioned_at }) => ({ mailbox, status: provisioned_at === null ? 'pending' : 'ready' })),
+    mailboxes: mailboxes.map(({ mailbox, provisioned_at, accessEnds }) => ({ mailbox, status: provisioned_at === null ? 'pending' : 'ready', accessEnds })),
     verifiedMailboxDomains: domainSettings ? db.domainClaims(account)
       .filter(claim => claim.verified_at !== null && canSetUpHostedDomain(claim.name, domainSettings))
       .map(claim => claim.name) : [],
     mailboxProvisioning: paidConfig ? {
       domain: paidConfig.domain,
-      availableSeats: Math.max(0, paidSeats - mailboxes.length),
+      availableSeats: Math.max(0, paidSeats - mailboxes.filter(mailbox => !mailbox.accessEnds).length),
       signIn: paidConfig.inbox ? `${paidConfig.inbox}/login` : null,
       ...(webmailMailboxes && { webmailMailboxes }),
     } : null,

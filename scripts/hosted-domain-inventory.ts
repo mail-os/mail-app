@@ -25,6 +25,7 @@ interface Assignment {
   provisioned_at: number | null
   lease_until: number
   last_access_attempt: number | null
+  renewal_decision: string | null
   pending_access_service_until: number | null
   pending_access_read_until: number | null
 }
@@ -64,12 +65,16 @@ export function hostedDomainInventory(path: string, name: string, nativeReport: 
   const db = new Database(path, { readonly: true, strict: true })
   try {
     return db.transaction(() => {
+      const hasRenewalDecisions = db.query<{ name: string }, []>('PRAGMA table_info(billing_mailbox)').all()
+        .some(column => column.name === 'renewal_decision')
+      const renewalSeat = hasRenewalDecisions ? 'AND renewal_decision IS NULL' : ''
       const owner = db.query<{ account: string, verified_at: number }, [string]>(`
         SELECT account, verified_at FROM billing_domain_claim WHERE name = ? AND verified_at IS NOT NULL
       `).get(domain)
       const assignments = db.query<Assignment, [string]>(`
         SELECT id, account, mailbox, create_attempts, provisioned_at, lease_until, last_access_attempt,
-               pending_access_service_until, pending_access_read_until
+               pending_access_service_until, pending_access_read_until,
+               ${hasRenewalDecisions ? 'renewal_decision' : 'NULL AS renewal_decision'}
         FROM billing_mailbox WHERE substr(mailbox, -length(?1)-1) = ('@'||?1) COLLATE NOCASE ORDER BY mailbox
       `).all(domain)
       const byAddress = new Map(native.mailboxes.map(mailbox => [mailbox.mailbox.toLowerCase(), mailbox]))
@@ -83,6 +88,7 @@ export function hostedDomainInventory(path: string, name: string, nativeReport: 
           mailbox: assignment.mailbox, account: assignment.account, assignment: assignment.id, billing, agreement,
           ownerMismatch: owner?.account !== assignment.account, activeLease: assignment.lease_until > now,
           lastAccessAttempt: assignment.last_access_attempt, native: found ?? null,
+          renewalDecision: assignment.renewal_decision,
           unconfirmedAccessWindow: assignment.pending_access_service_until === null ? null : {
             service_until: assignment.pending_access_service_until, read_until: assignment.pending_access_read_until,
           },
@@ -98,7 +104,7 @@ export function hostedDomainInventory(path: string, name: string, nativeReport: 
       const seatUsage = (account: string) => {
         const row = db.query<{ seats: number, paid_through: number, review_from: number | null, used: number }, [string]>(`
           SELECT seats, paid_through, review_from,
-                 (SELECT count(*) FROM billing_mailbox WHERE account = e.account) AS used
+                 (SELECT count(*) FROM billing_mailbox WHERE account = e.account ${renewalSeat}) AS used
           FROM billing_entitlement e WHERE account = ?
         `).get(account)
         const active = Boolean(row && row.seats > 0 && row.paid_through > now)
@@ -112,7 +118,7 @@ export function hostedDomainInventory(path: string, name: string, nativeReport: 
         ownerCapacity: owner ? seatUsage(owner.account) : null,
         recipientCapacity,
         recipientCapacityCoversBillingAssignments: recipientCapacity === null ? null : Boolean(owner && recipient !== owner.account
-          && recipientCapacity.active && recipientCapacity.available >= assignments.length),
+          && recipientCapacity.active && recipientCapacity.available >= assignments.filter(row => row.renewal_decision === null).length),
         mailboxes, nativeOnly,
         pendingMailboxInvitations: invitation.count, pendingOffer,
         nativeActivity: Object.fromEntries(nativeActivity.map(key => [key, native[key].length])),

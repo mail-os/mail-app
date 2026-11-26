@@ -2,8 +2,11 @@ import type { Stripe } from '@stacksjs/payments'
 import { stripe } from '@stacksjs/payments'
 import { readJsonBody } from '@stacksjs/router'
 import { createHash } from 'node:crypto'
+import { loadProvisioningClient, provisioningErrorCode } from '../Provisioning/client'
 import type { HostedBillingConfig } from './config'
+import { hostedPaidMailboxConfig } from './config'
 import { billingRoute, json, problem } from './handlers'
+import { paidCapacity } from './reconciliation'
 import type { BillingStore, DisputeDecision, RefundOperation } from './store'
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
@@ -115,6 +118,78 @@ function awaitingDisputeDecision(dispute: Stripe.Dispute, now: number): boolean 
   return dispute.status === 'needs_response' && !dispute.evidence_details.past_due && !dispute.evidence_details.has_evidence
     && dispute.evidence_details.submission_count === 0 && (dispute.evidence_details.due_by ?? 0) > now
 }
+
+export const inspectSeatReview = billingRoute(async (request, _config, db, operator) => {
+  if (!authorizedOperator(operator))
+    return problem(403, 'Billing operator access is required.')
+  if (request.headers.get('Content-Type')?.split(';')[0]?.trim() !== 'application/json')
+    return problem(415, 'Send the account as JSON.')
+  const data = await readJsonBody(request.clone(), 1024)
+  if (!data || typeof data !== 'object' || !('account' in data) || typeof data.account !== 'string' || !uuid.test(data.account))
+    return problem(400, 'Select a Mail billing account.')
+  const review = db.seatReview(data.account, Math.floor(Date.now() / 1000))
+  if (!review)
+    return problem(404, 'This account has no paid seat review.')
+  return json(200, {
+    review: review.review, revision: review.entitlement.revision, seats: review.entitlement.seats,
+    paidThrough: review.entitlement.paid_through, blocked: review.blocked, mailboxes: review.mailboxes,
+  })
+})
+
+export const approveSeatReview = billingRoute(async (request, config, db, operator) => {
+  if (!authorizedOperator(operator))
+    return problem(403, 'Billing operator access is required.')
+  if (request.headers.get('Content-Type')?.split(';')[0]?.trim() !== 'application/json')
+    return problem(415, 'Send the seat decision as JSON.')
+  const data = await readJsonBody(request.clone(), 8_192)
+  if (!data || typeof data !== 'object'
+    || !('account' in data) || typeof data.account !== 'string' || !uuid.test(data.account)
+    || !('operation' in data) || typeof data.operation !== 'string' || !uuid.test(data.operation)
+    || !('review' in data) || typeof data.review !== 'string' || !/^[a-f0-9]{64}$/.test(data.review)
+    || !('renew' in data) || !Array.isArray(data.renew) || data.renew.length > config.maxSeats
+    || !data.renew.every(id => typeof id === 'string' && uuid.test(id))
+    || !('reason' in data) || typeof data.reason !== 'string' || !data.reason.trim() || data.reason.length > 240
+    || /[\u0000-\u001F\u007F]/u.test(data.reason) || !('confirm' in data) || data.confirm !== true)
+    return problem(400, 'Supply the reviewed roster, request ID, reason, and confirmation.')
+
+  const now = Math.floor(Date.now() / 1000)
+  const decision = { id: data.operation, account: data.account, operator, review: data.review, renew: data.renew, reason: data.reason.trim() }
+  const conflict = () => problem(409, 'The billing state or mailbox roster changed. Review it again before approving.')
+  if (!db.seatReviewReceipt(decision.id)) {
+    const state = db.seatReview(decision.account, now)
+    if (!state || state.blocked || state.review !== decision.review || decision.renew.length !== state.entitlement.seats
+      || new Set(decision.renew).size !== decision.renew.length
+      || decision.renew.some(id => !state.mailboxes.some(mailbox => mailbox.id === id)))
+      return conflict()
+    const live = await paidCapacity(state.customer, config, now)
+    if (!live || live.invoice !== state.entitlement.invoice || live.subscription !== state.entitlement.subscription
+      || live.seats !== state.entitlement.seats || live.paid_through !== state.entitlement.paid_through)
+      return conflict()
+    const provisioning = hostedPaidMailboxConfig()
+    if (!provisioning)
+      return problem(503, 'Hosted provisioning is unavailable.')
+    const client = await loadProvisioningClient(provisioning)
+    try {
+      for (const mailbox of state.mailboxes) {
+        const current = await client.mailbox(mailbox.mailbox, mailbox.id)
+        if (current.mailbox !== mailbox.mailbox || current.retired || !Number.isSafeInteger(current.revision) || current.revision < 1
+          || current.access_window?.service_until !== mailbox.service_until || current.access_window?.read_until !== mailbox.read_until)
+          return conflict()
+      }
+    }
+    catch (error) {
+      if (provisioningErrorCode(error) === 'mailbox_not_found')
+        return conflict()
+      throw error
+    }
+  }
+  const receipt = db.approveSeatReview(decision, Math.floor(Date.now() / 1000))
+  if (!receipt)
+    return conflict()
+  return json(200, { operation: receipt.id, operator: receipt.operator, revision: receipt.entitlement_revision,
+    invoice: receipt.invoice, reason: receipt.reason, seats: receipt.seats, appliedAt: receipt.applied_at,
+    mailboxes: JSON.parse(receipt.mailboxes) })
+})
 
 export const inspectBillingPayment = billingRoute(async (request, config, db, operator) => {
   if (!authorizedOperator(operator))
