@@ -6,9 +6,12 @@
   </head>
   <body class="min-h-screen antialiased">
     <script server>
+    import { hostedHelpLinks } from '../../../app/Support/config'
+
     const productPath = process.env.MAIL_PRODUCT_PATH === '/product' ? '/product' : '/'
     const inboxOrigin = process.env.MAIL_WEBMAIL_ORIGIN?.replace(/\/+$/, '')
     const inboxSignIn = inboxOrigin && /^https?:\/\/[^/?#@]+$/.test(inboxOrigin) ? inboxOrigin + '/login' : ''
+    const hostedLinks = hostedHelpLinks()
     </script>
     <a href="#main" class="mail-skip">Skip to content</a>
     <header class="mail-header">
@@ -33,6 +36,7 @@
           <a href="https://github.com/mail-os/mail">Source code</a>
           <a href="https://github.com/mail-os/mail/issues/26">Roadmap</a>
           <a href="/help">Help</a>
+          @include('hosted-policy-links', { policyLinkClass: '' })
         </nav>
       </div>
     </footer>

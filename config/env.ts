@@ -392,6 +392,10 @@ const envSchema = defineEnv({
     default: '',
   },
 
+  MAIL_HOSTED_SUPPORT_URL: { validation: schema.string(), default: '' },
+  MAIL_HOSTED_PRIVACY_URL: { validation: schema.string(), default: '' },
+  MAIL_HOSTED_TERMS_URL: { validation: schema.string(), default: '' },
+
   SEARCH_ENGINE_DRIVER: {
     validation: schema.enum(['meilisearch', 'algolia', 'typesense']),
     default: 'meilisearch',

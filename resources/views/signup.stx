@@ -119,5 +119,10 @@ const hostedLimits = signup ? mailboxLimitsText(signup) : ''
       <p>Send yourself a message, then look for it in Inbox and Sent.</p>
     </section>
   @endif
+  @if(hostedLinks.privacy || hostedLinks.terms)
+    <nav class="flex flex-wrap gap-x-5 gap-y-2 mt-6" aria-label="Hosted Mail policies">
+      @include('hosted-policy-links', { policyLinkClass: 'mail-text-link' })
+    </nav>
+  @endif
 </section>
 @endsection
