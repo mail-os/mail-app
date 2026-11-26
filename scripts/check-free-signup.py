@@ -132,7 +132,10 @@ def fixture_proxy(port, upstream_port, *, tls=None, drop_reply=None):
                         self.send_header(name, value)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # The browser can cancel an asset request when it leaves a page.
 
     with ThreadingHTTPServer(("127.0.0.1", int(port)), Proxy) as server:
         if tls:
@@ -155,7 +158,122 @@ def copy_fixture_database(source, destination):
         assert restored.execute("PRAGMA quick_check").fetchone() == ("ok",)
 
 
-def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None, restore_signup=False):
+def verify_in_browser(origin, inbox, domain, verification_code, output):
+    from playwright.sync_api import expect, sync_playwright
+
+    output.mkdir(parents=True, exist_ok=True)
+    layouts = [
+        ("chromium", 1440, "light"),
+        ("firefox", 1440, "dark"),
+        ("webkit", 320, "dark"),
+    ]
+    with sync_playwright() as playwright:
+        for engine, width, theme in layouts:
+            touch = width == 320
+            name = f"launch-{engine}"
+            recovery = f"{name}@recovery.example.test"
+            mailbox = f"{name}@{domain}"
+            browser = getattr(playwright, engine).launch()
+            try:
+                page = browser.new_page(ignore_https_errors=True, viewport={"width": width, "height": 900},
+                                        color_scheme=theme, has_touch=touch, is_mobile=touch)
+                page.set_default_timeout(12000)
+                errors = []
+                page.on("pageerror", lambda error: errors.append(str(error)))
+
+                def activate(control):
+                    control.tap() if touch else control.press("Enter")
+
+                page.goto(origin + "/")
+                main = page.get_by_role("main")
+                expect(main.get_by_role("heading", level=1)).to_have_text("Email & calendar for your domain")
+                activate(main.get_by_role("link", name="Read the self-hosting guide"))
+                expect(main.get_by_role("heading", level=1)).to_have_text("Self-host Mail")
+
+                page.goto(origin + "/plans")
+                expect(main.get_by_role("heading", level=1)).to_have_text("Hosting options")
+                for offer in ("Self-hosted", "Free hosted", "Paid hosted"):
+                    expect(main.locator("dt").filter(has_text=re.compile(f"^{offer}"))).to_be_visible()
+                expect(main.get_by_text(f"@{domain}", exact=True)).to_be_visible()
+                expect(main.get_by_text("Up to 7 mailboxes per subscription in the billing preview.")).to_be_visible()
+                activate(main.get_by_role("link", name="Open billing preview"))
+                expect(main.get_by_role("link", name="Sign in to manage billing")).to_be_visible()
+
+                page.goto(origin + "/plans")
+                activate(main.get_by_role("link", name="Create a free mailbox"))
+                expect(main.get_by_role("heading", level=1)).to_have_text("Create a free mailbox")
+                name_input = main.get_by_role("textbox", name="Mailbox name")
+                code_input = main.get_by_role("textbox", name="Verification code")
+                expect(name_input).to_have_accessible_description(f"@{domain}")
+                activate(main.get_by_role("button", name="I already have a code"))
+                expect(code_input).to_be_focused()
+                activate(main.get_by_role("button", name="Change address or request a new code"))
+                expect(name_input).to_be_focused()
+
+                name_input.fill(name)
+                main.get_by_role("textbox", name="Recovery email").fill(recovery)
+                activate(main.get_by_role("button", name="Email me a verification code"))
+                expect(code_input).to_be_focused()
+                expect(main.get_by_role("status")).to_contain_text("verification")
+                page.screenshot(path=output / f"{engine}-verify.png", full_page=True)
+                (output / f"{engine}-verify.yml").write_text(main.aria_snapshot())
+
+                password = secrets.token_hex(18)
+                code_input.fill("x" * 43)
+                password_input = main.get_by_label("Mail password")
+                password_input.fill(password)
+                create = main.get_by_role("button", name="Create my mailbox")
+                activate(create)
+                expect(main.get_by_role("alert")).to_contain_text("code")
+                code_input.fill(verification_code(recovery))
+                activate(create)
+                ready_heading = main.get_by_role("heading", name="Your mailbox is ready")
+                expect(ready_heading).to_be_focused()
+                expect(main.get_by_text(mailbox, exact=True)).to_be_visible()
+                assert page.evaluate("document.documentElement.scrollWidth") == width
+                page.screenshot(path=output / f"{engine}-ready.png", full_page=True)
+                (output / f"{engine}-ready.yml").write_text(main.aria_snapshot())
+
+                open_webmail = main.get_by_role("button", name="Open webmail")
+                if not touch:
+                    page.keyboard.press("Tab")
+                    expect(open_webmail).to_be_focused()
+                activate(open_webmail)
+                page.wait_for_url(inbox + "/")
+                session = page.request.get(inbox + "/webmail/auth/me")
+                assert session.ok and session.json()["user"]["username"] == mailbox
+                activate(page.get_by_role("button", name="Compose", exact=True))
+                composer = page.get_by_role("dialog", name="Compose message")
+                to = composer.get_by_role("combobox", name="To", exact=True)
+                to.fill(mailbox)
+                to.press("Enter")
+                subject = f"First message from {engine}"
+                composer.get_by_label("Subject", exact=True).fill(subject)
+                composer.get_by_label("Message body").fill("Hello from a newly activated mailbox.")
+                composer.get_by_label("Undo Send delay", exact=True).select_option("0")
+                with page.expect_response(lambda response: urllib.parse.urlsplit(response.url).path == "/webmail/api/compose"
+                                          and response.request.method == "POST") as sent:
+                    activate(composer.get_by_role("button", name="Send", exact=True))
+                assert sent.value.ok, f"Compose returned HTTP {sent.value.status}"
+                expect(composer).to_be_hidden()
+                pending_folders = {"INBOX", "Sent"}
+                deadline = time.monotonic() + 12
+                while pending_folders and time.monotonic() < deadline:
+                    for folder in list(pending_folders):
+                        listing = page.request.get(inbox + f"/webmail/api/messages?folder={folder}")
+                        assert listing.ok, f"{folder} returned HTTP {listing.status}"
+                        if any(message["subject"] == subject for message in listing.json()["items"]):
+                            pending_folders.remove(folder)
+                    if pending_folders:
+                        time.sleep(0.25)
+                assert not pending_folders, f"First message missing from {pending_folders}"
+                assert not errors, errors
+                print(f"Verified {engine} {width}px {theme} offer routes, signup focus, native handoff, and first mail.")
+            finally:
+                browser.close()
+
+
+def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None, restore_signup=False, browser_output=None):
     mail_smtp, inbox_port, private_port, submission, catch_smtp, catch_submission, front_port, api_port, backend_port, proxy_port, smtps_port, private_proxy_port = ports(12)
     front = f"http://127.0.0.1:{front_port}"
     inbox = f"https://localhost:{inbox_port}" if handoff else f"http://127.0.0.1:{inbox_port}"
@@ -194,7 +312,7 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None,
     lost_reply = sandbox / "lost-provisioning-reply"
     signup_database = sandbox / "signups.db"
     signup_checkpoint = sandbox / "signup-checkpoint.db"
-    private_proxy = fixture_proxy(private_proxy_port, private_port, drop_reply=lost_reply)
+    private_proxy = fixture_proxy(private_proxy_port, private_port, drop_reply=None if browser_output else lost_reply)
     app_env = dict(os.environ, APP_ENV="development", APP_URL=origin, APP_KEY=secrets.token_hex(32),
                    PORT=front_port, PORT_API=api_port, PORT_BACKEND=backend_port,
                    DB_CONNECTION="sqlite", DB_DATABASE_PATH=str(sandbox / "stacks.sqlite"),
@@ -323,6 +441,9 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None,
         with process(serve + ["--disable-tls", "--port", catch_smtp, "--disable-auth"], catch_work, catch_env, sandbox / "catcher.log"):
             with process(app_command, ROOT, app_env, sandbox / "app.log") as app:
                 ready(app, front + "/api/hello")
+                if browser_output:
+                    verify_in_browser(origin, inbox, domain, verification_code, browser_output)
+                    return
                 check_crawl_metadata("/")
                 status, _, home = call(origin + "/")
                 assert status == 200 and b'href="/self-host"' in home
@@ -569,11 +690,15 @@ def main():
     parser.add_argument("--measure", action="store_true", help="Verify first-party activation")
     parser.add_argument("--ops-watchdog", type=Path, help="Path to native Mail scripts/test-mail-delivery-alerts.py")
     parser.add_argument("--restore-signup", action="store_true", help="Replay a signup checkpoint against newer native state")
+    parser.add_argument("--browser-output", type=Path, help="Run the hosted browser journey and save its captures")
     args = parser.parse_args()
+    if args.browser_output and not args.handoff:
+        parser.error("--browser-output requires --handoff")
     binary = args.binary.resolve(strict=True) if args.binary else installed_binary()
     with tempfile.TemporaryDirectory(prefix="mail-free-signup-") as directory:
         verify(binary, args.sdk.resolve(strict=True) if args.sdk else None, Path(directory),
-               handoff=args.handoff, measure=args.measure, watchdog=args.ops_watchdog, restore_signup=args.restore_signup)
+               handoff=args.handoff, measure=args.measure, watchdog=args.ops_watchdog, restore_signup=args.restore_signup,
+               browser_output=args.browser_output)
 
 
 if __name__ == "__main__":
