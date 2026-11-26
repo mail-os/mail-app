@@ -1,8 +1,12 @@
+import { Database } from 'bun:sqlite'
 import { expect, test } from 'bun:test'
+import { chmodSync } from 'node:fs'
 import { Auth } from '@stacksjs/auth'
 import { app } from '@stacksjs/config'
 import { featureTest } from '@stacksjs/testing'
+import { hostedBillingConfig } from '../../app/Billing/config'
 import { billingStore } from '../../app/Billing/store'
+import { checkHostedMailboxBilling } from '../../scripts/check-hosted-mailbox-billing'
 import { billingFixture, prepareBillingAccounts } from '../helpers/hosted-billing'
 
 test('billing operators verify invoice payments, recover a lost refund response, and keep paid mailbox access', async () => {
@@ -314,7 +318,34 @@ test('operators approve a paid renewal roster once and preserve existing mailbox
     expect(ledger.signInMailbox(account, charlie.mailbox)).toEqual({ id: charlie.id })
     expect(ledger.mailboxes(account)).toContainEqual({ mailbox: charlie.mailbox, provisioned_at: now, accessEnds: authorized })
     expect((await customer.get('/api/billing')).status).toBe(200)
+
+    using source = new Database(fixture.path)
+    const copy = (suffix: string) => {
+      const file = fixture.path + suffix
+      source.run('VACUUM INTO ?', [file])
+      chmodSync(file, 0o600)
+      return file
+    }
+    const evidenceInput = { ledger: copy('.approved'), caseRef: 'case-review', mailboxId: charlie.id, peerId: alpha.id, reviewId: operation }
+    const config = hostedBillingConfig()!
+    const checkedAt = ledger.seatReviewReceipt(operation)!.applied_at
+    const evidence = await checkHostedMailboxBilling(evidenceInput, config, checkedAt)
+    expect(evidence).toMatchObject({
+      state: 'mailbox_renewal_excluded', caseRef: 'case-review', mailboxId: charlie.id, peerId: alpha.id,
+      reviewId: operation, paidSeats: 2, paidThrough, checkedAt,
+      serviceUntil: authorized.service_until, readUntil: authorized.read_until,
+    })
+    expect(evidence.evidenceSha256).toMatch(/^[a-f0-9]{64}$/)
+    expect(JSON.stringify(evidence)).not.toContain(customerId)
+    expect(JSON.stringify(evidence)).not.toContain(charlie.mailbox)
+    const observedReads = providerReads
+    await expect(checkHostedMailboxBilling({ ...evidenceInput, peerId: 'f1811f01-21df-4a72-9c79-100642d2ca62' }, config, checkedAt))
+      .rejects.toThrow('renewing peer')
+    expect(providerReads).toBe(observedReads)
+    expect(await checkHostedMailboxBilling(evidenceInput, config, checkedAt)).toEqual(evidence)
+
     reconcile('evt_next_paid_term', { ...paid, paid_through: paidThrough + 86_400 })
+    await expect(checkHostedMailboxBilling({ ...evidenceInput, ledger: copy('.unmatched') }, config, checkedAt)).rejects.toThrow('Stripe sandbox does not match')
     expect(ledger.pendingMailboxAccess(0, 1200, now, 20).map(row => row.id).sort()).toEqual([alpha.id, bravo.id].sort())
     expect(ledger.beginMailboxAccessWrite(charlie.id, account, paidThrough + 86_400, authorized)).toBe(false)
     expect(ledger.entitlement(account)?.review_from).toBeNull()

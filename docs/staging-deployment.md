@@ -370,3 +370,31 @@ Send the same `account`, returned `review` fingerprint, a new `operation` UUID, 
 Keep the response and request ID in the private operator record. The original operator can repeat the same request after a lost reply. The audit records the operator, invoice, reviewed revision, disposition and earned deadlines for each mailbox. Mail continues renewing the approved mailboxes. The other mailboxes keep their current access through their recorded deadlines, and the addresses remain reserved. Later invoices can provide additional available seats. Previously reviewed mailboxes retain their recorded end dates.
 
 Seal a fresh paired checkpoint and compare a restored copy with a separately retained reference. The authority comparison includes the renewal decisions and their audit receipts.
+
+### Verify billing evidence for a mailbox erasure case
+
+For a staging mailbox excluded by an approved paid seat reduction, use a fresh private
+SQLite backup of the billing ledger from the same staging app. Use a complete copy
+with mode `0600` and no journal or WAL sidecars. Load the protected sandbox
+configuration and run the check from the app directory. Keep the output in the
+private case record. The check reads the scoped ledger snapshot and Stripe sandbox.
+
+```bash
+umask 077
+bun --config=/dev/null --no-env-file scripts/check-hosted-mailbox-billing.ts \
+  /secure/billing.sqlite CASE_REF MAILBOX_ASSIGNMENT PEER_ASSIGNMENT REVIEW_OPERATION \
+  > /secure/billing-evidence.json
+```
+
+Use the billing assignment IDs from the approved review and the operation ID from
+its receipt. The check requires the selected mailbox to be excluded from renewal
+and the peer in the same account to remain selected. It compares the current
+retained entitlement to Stripe sandbox, including the paid invoice, quantity and
+paid-through date. The evidence includes the case and review references, the
+ledger revisions, the reviewed access deadlines, and a digest.
+An exit status of 1 means the check could not verify the evidence. Refresh the
+ledger copy and resolve any outstanding reconciliation before retrying.
+
+Record the evidence alongside the approved retention disposition for the billing
+ledger. Run the native Mail erasure and backup checks for the same case. Use the
+approved seat reduction workflow for billing changes.
