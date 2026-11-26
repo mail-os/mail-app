@@ -148,7 +148,7 @@ def fixture_proxy(port, upstream_port, *, tls=None, drop_reply=None):
             thread.join()
 
 
-def copy_signup_database(source, destination):
+def copy_fixture_database(source, destination):
     with (closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as original,
           closing(sqlite3.connect(destination)) as restored):
         original.backup(restored)
@@ -299,6 +299,12 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None,
         assert call(private + f"/provisioning/v1/domain?name={domain}", headers=private_headers)[0] == 200
         assert call(private + "/provisioning/v1/domain?name=other.example.test", headers=private_headers)[0] == 404
 
+        if restore_signup:
+            older_native = sandbox / "older-native"
+            older_native.mkdir()
+            older_database = older_native / "smtp.db"
+            copy_fixture_database(mail_work / "smtp.db", older_database)
+
         if watchdog:
             alert_fixture = runpy.run_path(str(watchdog))
             sink = stack.enter_context(alert_fixture["receiver"]())
@@ -352,7 +358,7 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None,
                 assert len(messages) == 1, messages
                 code = verification_code(recovery)
                 if restore_signup:
-                    copy_signup_database(signup_database, signup_checkpoint)
+                    copy_fixture_database(signup_database, signup_checkpoint)
                     with closing(sqlite3.connect(signup_checkpoint)) as restored:
                         signup_operation, state = restored.execute(
                             "SELECT id, state FROM free_signups WHERE mailbox=?", (mailbox,),
@@ -390,7 +396,7 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None,
         app_env["MAIL_PRODUCT_PATH"] = "/product"
         if restore_signup:
             restored_signup = sandbox / "restored-signup.db"
-            copy_signup_database(signup_checkpoint, restored_signup)
+            copy_fixture_database(signup_checkpoint, restored_signup)
             app_env["MAIL_FREE_SIGNUP_DB"] = str(restored_signup)
         with (process(serve + ["--disable-tls", "--port", catch_smtp, "--disable-auth"], catch_work, catch_env, sandbox / "catcher-restarted.log"),
               process(app_command, ROOT, app_env, sandbox / "app-restarted.log") as app):
@@ -502,7 +508,7 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None,
         assert call(inbox + "/webmail/auth/login", {"username": mailbox, "password": password}, {"Origin": inbox})[0] == 401
         if restore_signup:
             suspended_signup = sandbox / "restored-after-suspension.db"
-            copy_signup_database(signup_checkpoint, suspended_signup)
+            copy_fixture_database(signup_checkpoint, suspended_signup)
             app_env["MAIL_FREE_SIGNUP_DB"] = str(suspended_signup)
             with process(app_command, ROOT, app_env, sandbox / "app-suspended-restore.log") as app:
                 ready(app, front + "/api/hello")
@@ -514,6 +520,32 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None,
                     "SELECT operation_id, revision FROM provisioning_operations WHERE mailbox=? ORDER BY revision", (mailbox,),
                 ).fetchall() == [(signup_operation, 1), (suspend["operation_id"], 2)]
             print("Verified older signup checkpoint replay kept one native assignment and respected a later suspension.")
+
+            old_smtp, old_webmail, old_private, old_submission, old_smtps = ports(5)
+            older_inbox = f"https://localhost:{old_webmail}" if handoff else f"http://127.0.0.1:{old_webmail}"
+            older_private = f"http://127.0.0.1:{old_private}"
+            older_mail_env = mail_env | {
+                "SMTP_DB_PATH": str(older_database), "SMTP_WEBMAIL_PORT": old_webmail,
+                "SMTP_PROVISIONING_PORT": old_private, "SUBMISSION_PORT": old_submission, "SMTPS_PORT": old_smtps,
+            }
+            older_app_env = app_env | {
+                "MAIL_FREE_SIGNUP_DB": str(restored_signup),
+                "MAIL_WEBMAIL_ORIGIN": older_inbox, "MAIL_PROVISIONING_URL": older_private,
+            }
+            with (process(serve + native_args + ["--port", old_smtp, "--enable-auth"], older_native,
+                          older_mail_env, sandbox / "older-native.log") as old_engine,
+                  process(app_command, ROOT, older_app_env, sandbox / "app-against-older-native.log") as old_app):
+                ready(old_engine, older_inbox + "/login", context=ca)
+                ready(old_app, front + "/api/hello")
+                lookup = older_private + f"/provisioning/v1/mailbox?mailbox={mailbox}&actor={actor}"
+                assert call(lookup, headers=private_headers)[0] == 404
+                status, _, result = call(activate, {"code": code, "password": password}, signup_headers())
+                assert status == 409 and "handoff" not in json.loads(result), (status, result)
+                assert call(lookup, headers=private_headers)[0] == 404
+                assert call(older_inbox + "/webmail/auth/login", {"username": mailbox, "password": password},
+                            {"Origin": older_inbox})[0] == 401
+            print("Verified an active signup ledger reports a missing native assignment and never recreates it.")
+
         if handoff:
             print("Verified single-use HTTPS signup handoff, concurrent activation recovery, and password fallback.")
         print("Verified email delivery, code validation, signup limits, lost provisioning reply, restart recovery and mailbox send/receive.")
