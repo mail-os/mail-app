@@ -102,6 +102,8 @@ export function hostedDomainInventory(path: string, name: string, nativeReport: 
           FROM billing_entitlement e WHERE account = ?
         `).get(account)
         const active = Boolean(row && row.seats > 0 && row.paid_through > now)
+        if (row && row.used <= row.seats)
+          row.review_from = null
         return { account, ...row, active, available: active && row ? Math.max(0, row.seats - row.used) : 0 }
       }
       const recipientCapacity = recipient ? seatUsage(recipient) : null

@@ -6,7 +6,7 @@ import { schedule } from '@stacksjs/scheduler'
 import type { FeatureTestResponse } from '@stacksjs/testing'
 import { featureTest } from '@stacksjs/testing'
 import { retryPendingBillingEvents } from '../../app/Billing/reconciliation'
-import { billingStore } from '../../app/Billing/store'
+import { BillingStore, billingStore } from '../../app/Billing/store'
 import { productActivationReport } from '../../scripts/report-product-activation'
 import configureScheduler from '../../app/Scheduler'
 import { billingFixture, prepareBillingAccounts } from '../helpers/hosted-billing'
@@ -202,7 +202,7 @@ test('signed billing events reconcile paid capacity from Stripe and preserve it 
     // A late delivery says checkout completed with 19 seats, but Stripe's
     // current paid item still has two. Reconciliation must not replay 19.
     await expectStatus(event('evt_late', 'checkout.session.completed', { created: now - 3600 }), 204)
-    await (await authenticated.get('/api/billing')).assertStatus(200).assertJson({ paidSeats: 2, seatReductionPending: 2 })
+    await (await authenticated.get('/api/billing')).assertStatus(200).assertJson({ paidSeats: 2, seatReductionPending: null })
 
     // An older in-flight Stripe read must not replace a faster, newer result.
     seats = lineQuantity = 5
@@ -246,3 +246,54 @@ test('signed billing events reconcile paid capacity from Stripe and preserve it 
     fixture.close()
   }
 }, 30_000)
+
+
+test('paid seat reduction review counts confirmed and in-flight assignments under the same entitlement revision', () => {
+  const store = new BillingStore(':memory:')
+  const now = Math.floor(Date.now() / 1000)
+  const account = 'reduction-fixture'
+  const customer = 'cus_reduction_fixture'
+  const window = { service_until: now + 3600, read_until: now + 7200 }
+  store.reserveCustomer(account, 'owner@example.test', now)
+  store.bindCustomer(account, customer)
+
+  function begin(id: string) {
+    return store.beginEvent({ id, kind: 'invoice.paid', customer }, now)
+  }
+  function finish(id: string, revision: number, seats: number) {
+    return store.finishEvent(id, account, revision, { subscription: 'sub_reduction_fixture', invoice: id, seats,
+      paid_through: window.service_until }, now)
+  }
+  function reserve(name: string) {
+    return store.reserveMailbox(account, `${name}@example.test`, `${name}-owner@example.test`,
+      { quotaBytes: 1024, dailyRecipients: 10 }, now)
+  }
+  expect(finish('evt_initial_fixture', begin('evt_initial_fixture')!.revision, 4)).toBe(true)
+  const ready = reserve('ready')
+  const pending = reserve('pending')
+  if (ready.result !== 'reserved' || pending.result !== 'reserved')
+    throw new Error('Expected the two fixture assignments to reserve seats.')
+  store.confirmMailbox(ready.assignment.id, ready.lease, now, window)
+  store.beginMailboxCreation(pending.assignment.id, pending.lease, now)
+  expect(finish('evt_exact_fit', begin('evt_exact_fit')!.revision, 2)).toBe(true)
+  expect(store.entitlement(account)?.review_from).toBeNull()
+  expect(reserve('would_exceed').result).toBe('no_capacity')
+
+  expect(finish('evt_raise_cap', begin('evt_raise_cap')!.revision, 4)).toBe(true)
+  const decrease = begin('evt_over_assigned')!
+  const concurrent = reserve('in_flight')
+  if (concurrent.result !== 'reserved')
+    throw new Error('Expected the concurrent assignment to reserve a seat under the current capacity.')
+  store.beginMailboxCreation(concurrent.assignment.id, concurrent.lease, now)
+  expect(finish('evt_over_assigned', decrease.revision, 2)).toBe(true)
+  expect(store.entitlement(account)?.review_from).toBe(4)
+  expect(store.mailboxes(account)).toHaveLength(3)
+  expect(reserve('would_exceed').result).toBe('no_capacity')
+
+  store.releaseMailboxLease(concurrent.assignment.id, concurrent.lease, true)
+  expect(store.mailboxes(account)).toHaveLength(2)
+  expect(store.entitlement(account)?.review_from).toBeNull()
+  expect(begin('evt_over_assigned')).toBeNull()
+  expect(finish('evt_delayed_fixture', begin('evt_delayed_fixture')!.revision, 2)).toBe(true)
+  expect(store.entitlement(account)).toMatchObject({ seats: 2, review_from: null, paid_through: window.service_until })
+})

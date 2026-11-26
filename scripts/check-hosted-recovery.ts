@@ -129,7 +129,8 @@ export function checkHostedRecovery(snapshots: RecoverySnapshots, paidDomain: st
       c.customer IS NULL OR e.subscription IS NULL OR e.invoice IS NULL OR e.paid_through <= 0
     )
     UNION ALL
-    SELECT 'billing_entitlement_needs_review', account FROM billing.billing_entitlement WHERE review_from IS NOT NULL
+    SELECT 'billing_entitlement_needs_review', e.account FROM billing.billing_entitlement e WHERE e.review_from IS NOT NULL
+      AND (SELECT count(*) FROM billing.billing_mailbox WHERE account = e.account) > e.seats
     UNION ALL
     SELECT 'paid_custom_domain_owner_mismatch', b.mailbox FROM billing.billing_mailbox b
     WHERE substr(b.mailbox, instr(b.mailbox, '@') + 1) <> ?

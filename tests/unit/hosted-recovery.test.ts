@@ -260,6 +260,12 @@ test('the recovery report compares assignments and receipts using offline databa
     appendFileSync(archive, 'tampered')
     await expect(checkRecoveryAuthority(checkpointDirectory, reference)).rejects.toThrow('SHA-256 mismatch')
 
+    billingCheckpoint.run('UPDATE billing_entitlement SET review_from = 4 WHERE account = ?', [account])
+    expect(checkHostedRecovery(paths, domain).discrepancies).toEqual([])
+    billingCheckpoint.run('UPDATE billing_entitlement SET seats = 0 WHERE account = ?', [account])
+    expect(checkHostedRecovery(paths, domain).discrepancies).toEqual([
+      { check: 'billing_entitlement_needs_review', subject: account },
+    ])
     billingCheckpoint.exec("DELETE FROM billing_entitlement")
     expect(checkHostedRecovery(paths, domain).discrepancies).toEqual([
       { check: 'paid_mailbox_evidence_missing', subject: paidMailbox },
