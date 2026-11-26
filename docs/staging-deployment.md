@@ -219,3 +219,33 @@ Back on the Stacks host, release the domain with the original request ID. Stacks
 ```bash
 bun scripts/retire-hosted-domain.ts release request-id --apply
 ```
+
+## Sandbox billing operators
+
+The sandbox billing API grants operator access only to verified Stacks accounts
+whose UUIDs appear in `MAIL_BILLING_OPERATOR_ACCOUNTS`. Set this comma-separated
+list in the protected staging service environment. Operator access uses the
+normal signed-in session, same-origin checks, and CSRF protection. The health
+monitor credential cannot act as a billing operator.
+
+1. Send an authenticated `POST /api/operations/billing/payment` with JSON fields
+   `account` (the affected Mail account UUID), `invoice`, and `charge`. Mail
+   verifies the bound Stripe customer, known paid subscription, Mail invoice
+   lines, and the charge applied to the invoice. The response reports captured
+   and refundable amounts in minor units, dispute status and response deadlines,
+   and the recent Mail refund audit. A Stripe dispute blocks refunds in Mail.
+2. To refund, also supply `operation` (a new UUID), the exact `amount` in minor
+   units, and a concise operator `reason` to
+   `POST /api/operations/billing/refund`. Use the reported remaining amount
+   for a full refund. Keep the request ID and all fields for retries. The
+   operator who started the refund can retry it safely after a lost response.
+   Keep recovery details outside the reason field if they contain customer data.
+3. If Mail reports that an old attempt needs review, look up the charge’s
+   Stripe refunds by the `mail_refund_operation` metadata. A subsequent call
+   with the same request ID can link an existing provider refund. Escalate an
+   unresolved attempt through support before making another refund on that charge.
+
+In this sandbox workflow a refund or dispute observation preserves the mailbox
+assignments and the already-verified paid-through date. Refund records and
+read-only dispute inspection are separate from access and cancellation. This
+allows an operator to review the case without automatically disabling mailboxes.

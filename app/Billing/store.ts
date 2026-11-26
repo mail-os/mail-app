@@ -35,6 +35,22 @@ export interface Entitlement {
   review_from: number | null
 }
 
+export interface RefundOperation {
+  id: string
+  account: string
+  operator: string
+  invoice: string
+  charge: string
+  amount: number
+  reason: string
+  created_at: number
+  checked_at: number | null
+  refund: string | null
+  status: string | null
+}
+
+type NewRefundOperation = Omit<RefundOperation, 'checked_at' | 'refund' | 'status'>
+
 interface PaidMailbox {
   id: string
   account: string
@@ -182,6 +198,27 @@ export class BillingStore {
         paid_through INTEGER NOT NULL DEFAULT 0,
         review_from INTEGER
       );
+      CREATE TABLE IF NOT EXISTS billing_paid_subscription (
+        account TEXT NOT NULL,
+        subscription TEXT NOT NULL,
+        PRIMARY KEY (account, subscription)
+      );
+      CREATE TABLE IF NOT EXISTS billing_refund_operation (
+        id TEXT PRIMARY KEY,
+        account TEXT NOT NULL,
+        operator TEXT NOT NULL,
+        invoice TEXT NOT NULL,
+        charge TEXT NOT NULL,
+        amount INTEGER NOT NULL CHECK (amount > 0),
+        reason TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        checked_at INTEGER,
+        refund TEXT UNIQUE,
+        status TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS billing_refund_pending_charge ON billing_refund_operation (charge)
+        WHERE refund IS NULL AND status IS NULL;
+      CREATE INDEX IF NOT EXISTS billing_refund_charge_audit ON billing_refund_operation (account, invoice, charge, created_at);
       CREATE TABLE IF NOT EXISTS billing_product_milestones (
         event TEXT NOT NULL CHECK (event IN ('paid_checkout_verified', 'domain_dns_ready')),
         subject TEXT NOT NULL,
@@ -350,6 +387,41 @@ export class BillingStore {
 
   entitlement(account: string): Entitlement | null {
     return this.db.query<Entitlement, [string]>('SELECT * FROM billing_entitlement WHERE account = ?').get(account)
+  }
+
+  ownsPaidSubscription(account: string, subscription: string): boolean {
+    return this.entitlement(account)?.subscription === subscription || Boolean(this.db.query(
+      'SELECT 1 FROM billing_paid_subscription WHERE account = ? AND subscription = ?',
+    ).get(account, subscription))
+  }
+
+  refundOperation(id: string): RefundOperation | null {
+    return this.db.query<RefundOperation, [string]>('SELECT * FROM billing_refund_operation WHERE id = ?').get(id)
+  }
+
+  refundAudit(account: string, invoice: string, charge: string): RefundOperation[] {
+    return this.db.query<RefundOperation, [string, string, string]>(`
+      SELECT * FROM billing_refund_operation WHERE account = ? AND invoice = ? AND charge = ?
+      ORDER BY created_at DESC, id LIMIT 50
+    `).all(account, invoice, charge)
+  }
+
+  reserveRefund(operation: NewRefundOperation): RefundOperation | null {
+    return this.db.transaction(() => {
+      this.db.run(`
+        INSERT INTO billing_refund_operation (id, account, operator, invoice, charge, amount, reason, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+      `, [operation.id, operation.account, operation.operator, operation.invoice, operation.charge, operation.amount, operation.reason, operation.created_at])
+      return this.refundOperation(operation.id)
+    }).immediate()
+  }
+
+  recordRefund(id: string, refund: string | null, status: string, now: number): RefundOperation {
+    this.db.run(`
+      UPDATE billing_refund_operation SET refund = ?, status = ?, checked_at = ?
+      WHERE id = ? AND (refund = ? OR (refund IS NULL AND status IS NULL))
+    `, [refund, status, now, id, refund])
+    return this.refundOperation(id)!
   }
 
   hasPaidSeats(account: string, now: number): boolean {
@@ -950,6 +1022,11 @@ export class BillingStore {
         // Paid capacity can fall, but deciding which assigned mailboxes to
         // keep is a separate action. Retain the review across event replays.
         const reviewFrom = Math.max(previous.seats, previous.review_from ?? 0)
+        for (const subscription of new Set([previous.subscription, capacity.subscription])) {
+          if (subscription) {
+            this.db.run('INSERT OR IGNORE INTO billing_paid_subscription (account, subscription) VALUES (?, ?)', [account, subscription])
+          }
+        }
         this.db.run(`
           UPDATE billing_entitlement
           SET subscription = ?, invoice = ?, seats = ?, paid_through = ?, review_from = ?
