@@ -91,9 +91,6 @@ export const finishFreeSignup = signupRoute(async (data, config, db) => {
     return respond(400, 'That code is invalid or expired. Request a fresh code.')
   const complete = (handoff?: { proof: string, expires_at: number, exchange: string }) =>
     respond(200, 'Your mailbox is ready.', { mailbox: signup.mailbox, signIn: `${config.inbox}/login`, ...(handoff && { handoff }) })
-  if (signup.state === 'active')
-    return complete()
-
   const client = await provisioner(config)
   const finish = async () => {
     if (db.activate(signup.id) && config.exchange && client.webmailSignInWithPassword) {
@@ -110,11 +107,16 @@ export const finishFreeSignup = signupRoute(async (data, config, db) => {
   }
   try {
     const already = await client.mailbox(signup.mailbox, signup.id)
-    return already.enabled ? finish() : respond(409, 'This mailbox is paused. Contact your Mail operator.')
+    if (!already.enabled)
+      return respond(409, 'This mailbox is paused. Contact your Mail operator.')
+    return signup.state === 'active' ? complete() : finish()
   }
   catch (error) {
     if (provisioningErrorCode(error) !== 'mailbox_not_found')
       throw error
+    // Restoring an older native store can remove an already activated assignment.
+    if (signup.state === 'active')
+      return respond(409, 'This mailbox needs recovery. Contact your Mail operator.')
   }
   try {
     const observed = await client.apply({
