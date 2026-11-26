@@ -44,8 +44,8 @@ Try Mail with a team domain in the invited pilot. Bring a domain you can use for
 | Reset a mailbox password | `/forgot` on the configured webmail host | The Help link uses that origin. The candidate and the current Mail host both served the recovery page. [Mail recovery](https://mail.stacksjs.com/forgot) |
 | Check delivery service | `/status` on the configured webmail host | Help directs readers to sign in first. The current host serves the page and requires a mailbox session for detailed checks. Verify report freshness from a disposable account on the launch host. [Mail delivery](https://mail.stacksjs.com/status) · [Signed-out status follow-up](https://github.com/mail-os/mail/issues/134) |
 | Report a self-hosting problem | The public Mail issue tracker | The Help link opens the project’s issue list. Ask for version, operating system and steps from a test mailbox. [Mail issues](https://github.com/mail-os/mail/issues) |
-| Resolve a private hosted account, billing, export, or deletion request | Hosted support destination | Confirm the monitored destination and the owning team. Test a handoff with a disposable hosted account before rollout. [Hosted operations](https://github.com/mail-os/mail/issues/64) |
-| Read the privacy and service policies | Mail-specific policy destinations | Obtain approved pages and check their links from signup, hosting and the site footer. |
+| Resolve a private hosted account, billing, export, or deletion request | Hosted support destination | Confirm the monitored destination and the owning team. Test a handoff with a disposable hosted account before rollout. [Hosted operations](https://github.com/mail-os/mail/issues/64) · [Support and policy readiness](https://github.com/mail-os/mail/issues/174) |
+| Read the privacy and service policies | Mail-specific policy destinations | Obtain approved pages and check their links from signup, hosting and the site footer. [Policy readiness](https://github.com/mail-os/mail/issues/174) |
 
 Ask for the environment, affected action, and time of failure when handling a hosted case. Use the hosted operator diagnostics for provisioning, delivery, and recovery. Route duplicate charges or mismatched mailbox capacity to the billing owner. Escalate accepted mail loss, account isolation failures, and sustained delivery alerts through the pilot incident process. [Hosted operator diagnostics](../staging-deployment.md#hosted-mailbox-diagnostics) · [Invited pilot](https://github.com/mail-os/mail/issues/83)
 
@@ -57,4 +57,9 @@ Ask for the environment, affected action, and time of failure when handling a ho
 - The public issue tracker, sign-in, recovery, and status destinations responded to unauthenticated HTTPS checks.
 - The billing preview loaded at 320 and 1440 px and asked anonymous visitors to sign in. Checkout and portal links were verified using simulated Stripe responses and signed test events.
 
-Before publication, repeat the checks on the shared release preview, complete the invited pilot and first-click sessions, confirm the policy and hosted support destinations, and record the final Mail version and screenshots. [Setup and plans #68](https://github.com/mail-os/mail/issues/68) · [Comprehension and activation #69](https://github.com/mail-os/mail/issues/69) · [Release and pilot #83](https://github.com/mail-os/mail/issues/83)
+## Shared preview verification
+
+- Chromium rendered the product homepage, Hosting, self-hosting, and Help at 320 and 1440 px on shared staging and production without horizontal overflow. The homepage used the phone and desktop Inbox images at their intended widths. The product canonical is `/` on staging and `/product` on production.
+- Shared staging keeps free signup closed and exposes Billing preview with Stripe test-mode wording and a sign-in destination. Production omits signup and checkout actions. Both Help pages link to the deployed recovery and delivery pages and the self-hosting issue tracker.
+
+Complete the invited pilot and first-click sessions, confirm private support and approved policies, and record the final Mail version and screenshots before opening hosted enrollment. [Setup and plans #68](https://github.com/mail-os/mail/issues/68) · [Comprehension and activation #69](https://github.com/mail-os/mail/issues/69) · [Release and pilot #83](https://github.com/mail-os/mail/issues/83)

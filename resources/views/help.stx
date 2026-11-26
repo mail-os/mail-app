@@ -21,7 +21,7 @@ const deliveryUrl = inbox ? inbox + '/status' : ''
       <dt>Run Mail yourself</dt>
       <dd>
         <p>Try a mailbox on your machine. Sign in, send yourself a message, and check Inbox and Sent before you change your domain’s mail records.</p>
-        <a class="mail-text-link" href="/self-host#try-locally">Try Mail locally <span aria-hidden="true">→</span></a>
+        <a class="mail-text-link" href="/self-host#try-locally" data-stx-no-router>Try Mail locally <span aria-hidden="true">→</span></a>
       </dd>
     </div>
     <div>
@@ -66,7 +66,7 @@ const deliveryUrl = inbox ? inbox + '/status' : ''
       @endif
       <div>
         <dt>Can I move existing mail?</dt>
-        <dd>Start with a test mailbox and keep the original account available. The release preview includes an IMAP importer and an operator export for mail, calendars, and contacts. <a class="mail-text-link" href="/self-host#moving-mail">Read about moving a mailbox</a>.</dd>
+        <dd>Start with a test mailbox and keep the original account available. The release preview includes an IMAP importer and an operator export for mail, calendars, and contacts. <a class="mail-text-link" href="/self-host#moving-mail" data-stx-no-router>Read about moving a mailbox</a>.</dd>
       </div>
       @if(deliveryUrl)
         <div>
