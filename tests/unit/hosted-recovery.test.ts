@@ -1,13 +1,16 @@
 import { Database } from 'bun:sqlite'
-import { expect, test } from 'bun:test'
+import { expect, setSystemTime, test } from 'bun:test'
 import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { hostedBillingConfig } from '../../app/Billing/config'
 import { BillingStore } from '../../app/Billing/store'
 import { SignupStore } from '../../app/Signup/store'
 import { checkHostedRecovery } from '../../scripts/check-hosted-recovery'
 import { checkRecoveryAuthority } from '../../scripts/check-hosted-recovery-authority'
+import { checkHostedReopen } from '../../scripts/check-hosted-reopen'
 import { captureApp, sealCheckpoint, verifyCheckpoint } from '../../scripts/hosted-recovery-checkpoint'
+import { billingFixture } from '../helpers/hosted-billing'
 
 test('the recovery report compares assignments and receipts using offline databases', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'mail-recovery-check-'))
@@ -113,6 +116,7 @@ test('the recovery report compares assignments and receipts using offline databa
     const checkpointDirectory = join(directory, 'checkpoint')
     const appRevision = 'a'.repeat(40)
     const nativeRevision = 'b'.repeat(40)
+    setSystemTime(now * 1000)
     await captureApp(checkpointDirectory, appRevision, paths)
     await expect(captureApp(checkpointDirectory, appRevision, paths)).rejects.toThrow()
     const archiveSource = join(directory, 'archive')
@@ -179,6 +183,7 @@ test('the recovery report compares assignments and receipts using offline databa
       return destination
     }
 
+    setSystemTime((now + 60) * 1000)
     const reference = await sealFixture('reference', laterNative)
     const corrected = await sealFixture('corrected', laterNative)
     expect(await checkRecoveryAuthority(corrected, reference)).toMatchObject({ state: 'checkpoint_authority_agrees', discrepancies: [] })
@@ -201,6 +206,57 @@ test('the recovery report compares assignments and receipts using offline databa
     expect(JSON.stringify(delta)).not.toContain(domainProof)
     expect(await verifyCheckpoint(checkpointDirectory)).toEqual(sealed)
     await expect(checkRecoveryAuthority(reference, reference)).rejects.toThrow('distinct sealed checkpoint')
+    const missed = { id: 'evt_after_original', kind: 'invoice.paid', customer: 'cus_fixture' } as const
+    let calls = 0
+    const provider = billingFixture('https://restore.example.test', (request) => {
+      calls++
+      expect(request.method).toBe('GET')
+      const url = new URL(request.url)
+      const list = (data: object[]) => Response.json({ object: 'list', has_more: false, data })
+      switch (url.pathname) {
+        case '/v1/events':
+          expect(url.searchParams.get('created[gte]')).toBe(String(now))
+          return list([{ id: missed.id, type: missed.kind, created: now + 30, livemode: false, data: { object: { customer: missed.customer } } }])
+        case '/v1/customers/cus_fixture':
+          return Response.json({ id: missed.customer, livemode: false })
+        case '/v1/checkout/sessions':
+          return list([])
+        case '/v1/subscriptions':
+          return list([{ id: 'sub_fixture', customer: missed.customer, livemode: false, status: 'active', latest_invoice: 'in_fixture',
+            items: { has_more: false, data: [{ id: 'si_fixture', quantity: 2, price: { id: 'price_month' }, current_period_end: serviceUntil }] } }])
+        case '/v1/invoices/in_fixture':
+          return Response.json({ id: 'in_fixture', customer: missed.customer, livemode: false, status: 'paid',
+            parent: { subscription_details: { subscription: 'sub_fixture' } } })
+        case '/v1/invoices/in_fixture/lines':
+          return list([{ invoice: 'in_fixture', livemode: false, quantity: 2, amount: 1000,
+            period: { start: now, end: serviceUntil }, pricing: { price_details: { price: 'price_month' } },
+            parent: { subscription_item_details: { subscription_item: 'si_fixture' } } }])
+        default:
+          return new Response(null, { status: 500 })
+      }
+    }, { STRIPE_SECRET_KEY: 'sk_test_mailrestorefixture' })
+    try {
+      const config = hostedBillingConfig()!
+      expect(await checkHostedReopen(checkpointDirectory, checkpointDirectory, reference, config)).toMatchObject({
+        state: 'reconciliation_required', stripe: null,
+      })
+      expect(calls).toBe(0)
+      await expect(checkHostedReopen(reference, checkpointDirectory, reference, config)).rejects.toThrow('original backup')
+      expect(calls).toBe(0)
+      expect(await checkHostedReopen(checkpointDirectory, corrected, reference, config)).toMatchObject({
+        state: 'reconciliation_required', authority: { discrepancies: [] }, stripe: { eventsToReplay: [missed], discrepancies: [] },
+      })
+      billingCheckpoint.run('INSERT INTO billing_event (id, kind, customer, received_at, processed_at) VALUES (?, ?, ?, ?, ?)',
+        [missed.id, missed.kind, missed.customer, now + 30, now + 60])
+      const reconciled = await sealFixture('reconciled', laterNative)
+      expect(await checkHostedReopen(checkpointDirectory, reconciled, reference, config)).toMatchObject({
+        state: 'reopen_checks_passed', authority: { discrepancies: [] }, stripe: { eventsToReplay: [], discrepancies: [] },
+      })
+    }
+    finally {
+      provider.close()
+    }
+
     appendFileSync(archive, 'tampered')
     await expect(checkRecoveryAuthority(checkpointDirectory, reference)).rejects.toThrow('SHA-256 mismatch')
 
@@ -217,6 +273,7 @@ test('the recovery report compares assignments and receipts using offline databa
     expect(() => checkHostedRecovery(paths, domain)).toThrow('complete offline SQLite copy')
   }
   finally {
+    setSystemTime()
     rmSync(directory, { recursive: true, force: true })
   }
 })
