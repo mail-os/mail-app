@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, lstatSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { awaitConfig } from '@stacksjs/config'
 import type { HostedBillingConfig } from '../app/Billing/config'
 import { hostedBillingConfig } from '../app/Billing/config'
 import { paidCapacity } from '../app/Billing/reconciliation'
@@ -94,6 +95,7 @@ export async function checkHostedMailboxBilling(input: {
     || target.service_until !== reviewedTarget.service_until || target.read_until !== reviewedTarget.read_until)
     throw new Error('The approved receipt does not bind this mailbox and peer to opposite renewal decisions.')
 
+  await awaitConfig()
   const capacity = await paidCapacity(billing.customer, config, now)
   if (!capacity || capacity.subscription !== billing.subscription || capacity.invoice !== billing.invoice
     || capacity.seats !== billing.seats || capacity.paid_through !== billing.paid_through)

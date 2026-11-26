@@ -2,6 +2,7 @@ import { constants, Database } from 'bun:sqlite'
 import { existsSync, lstatSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { awaitConfig } from '@stacksjs/config'
 import type { Stripe } from '@stacksjs/payments'
 import { stripe } from '@stacksjs/payments'
 import type { HostedBillingConfig } from '../app/Billing/config'
@@ -73,6 +74,7 @@ export async function checkStripeRecovery(ledger: string, capturedAt: string, co
     SELECT kind, customer, processed_at FROM billing_event WHERE id=?
   `)
   const changes = ['customer.created', 'checkout.session.expired', ...billingEventTypes] satisfies Stripe.Event.Type[]
+  await awaitConfig()
   for await (const event of stripe.events.list({ types: changes, created: { gte: since, lte: now }, limit: 100 })) {
     if (event.livemode !== false || event.account || !Number.isSafeInteger(event.created) || event.created < since || event.created > now)
       throw new Error('Stripe returned an event outside the selected sandbox window.')
