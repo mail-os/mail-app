@@ -185,6 +185,7 @@ def verify_in_browser(origin, inbox, domain, verification_code, output):
                     control.tap() if touch else control.press("Enter")
 
                 page.goto(origin + "/")
+                expect(page.locator("script[data-stx-hmr]")).to_have_count(0)
                 main = page.get_by_role("main")
                 expect(main.get_by_role("heading", level=1)).to_have_text("Email & calendar for your domain")
                 activate(main.get_by_role("link", name="Read the self-hosting guide"))
@@ -328,6 +329,9 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None,
                    MAIL_MAILER="smtp", MAIL_HOST="127.0.0.1", MAIL_PORT=catch_smtp,
                    MAIL_ENCRYPTION="null", MAIL_USERNAME="", MAIL_PASSWORD="",
                    MAIL_FROM_ADDRESS=f"no-reply@{domain}")
+    if browser_output:
+        # Match the packaged staging renderer behind the fixture's HTTPS proxy.
+        app_env.update(APP_ENV="staging", NODE_ENV="production", BUN_ENV="production")
     app_env["MAIL_PROVISIONING_SDK_CANDIDATE"] = str(sdk) if sdk else ""
     if not watchdog:
         app_env.update(MAIL_HOSTED_BILLING_ENABLED="true", STRIPE_SECRET_KEY="sk_test_mailfixture",
