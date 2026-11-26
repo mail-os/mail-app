@@ -128,6 +128,18 @@ export async function captureApp(directory: string, appRevision: string, input: 
   return record
 }
 
+export function extractNativeDatabase(archive: string, name: 'smtp.db' | 'caldav.db', destination: string): void {
+  const output = openSync(destination, 'wx', 0o600)
+  try {
+    const extracted = Bun.spawnSync(['tar', '-xOzf', archive, name], { stdout: output, stderr: 'ignore' })
+    if (!extracted.success)
+      throw new Error('Unable to read the database from the native archive.')
+  }
+  finally {
+    closeSync(output)
+  }
+}
+
 export async function sealCheckpoint(directory: string, paidDomain: string, nativeRevision: string): Promise<PairedCheckpoint> {
   privateDirectory(directory)
   if (existsSync(join(directory, pairedRecord)))
@@ -148,17 +160,8 @@ export async function sealCheckpoint(directory: string, paidDomain: string, nati
   const work = mkdtempSync(join(directory, '.native-check-'))
   const databases = ['smtp.db', 'caldav.db'] as const
   try {
-    for (const name of databases) {
-      const output = openSync(join(work, name), 'wx', 0o600)
-      try {
-        const extracted = Bun.spawnSync(['tar', '-xOzf', archive, name], { stdout: output, stderr: 'ignore' })
-        if (!extracted.success)
-          throw new Error('Unable to read the database from the native archive.')
-      }
-      finally {
-        closeSync(output)
-      }
-    }
+    for (const name of databases)
+      extractNativeDatabase(archive, name, join(work, name))
     validateDatabase(join(work, 'caldav.db'))
     const report = checkHostedRecovery({
       accounts: join(directory, 'accounts.sqlite'),
