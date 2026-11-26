@@ -220,6 +220,34 @@ Back on the Stacks host, release the domain with the original request ID. Stacks
 bun scripts/retire-hosted-domain.ts release request-id --apply
 ```
 
+## Capture a paired hosted checkpoint
+
+Record the app and native release SHAs from the active deployment records. Choose one private checkpoint identifier for both hosts. Pause new app requests and stop the app API, web, and scheduler units first. Wait for in-flight requests to finish, then stop native Mail and its storage writers. Keep the same writers paused across both captures. The commands below read application data and publish new checkpoint files. Service control stays with the operator.
+
+On the app host, use the actual files from `DB_DATABASE_PATH`, `MAIL_FREE_SIGNUP_DB`, and `MAIL_HOSTED_BILLING_DB`. Supply the directory for this new checkpoint on private backup storage.
+
+```sh
+umask 077
+bun --config=/dev/null --no-env-file scripts/hosted-recovery-checkpoint.ts capture-app \
+  /private/checkpoints/ID FULL_APP_COMMIT /private/app/accounts.sqlite \
+  /private/app/signups.sqlite /private/app/billing.sqlite
+```
+
+On the native host, create the Mail data archive in a fresh backup directory for the same checkpoint. Transfer the resulting data archive to `native.tgz` in the app checkpoint directory with mode 0600. Keep runtime environment files in the protected configuration backup. These include the Stacks application key, provisioning credentials, Stripe credentials and offer identifiers, native certificate configuration, and the Restic recovery credential. [Native Mail backup procedure](https://github.com/mail-os/mail/blob/bc3dd65747070cfa33c27513ad09f60da2416986/docs/ENCRYPTION_AT_REST.md#backup-operations)
+
+```sh
+bun --config=/dev/null --no-env-file scripts/hosted-recovery-checkpoint.ts seal \
+  /private/checkpoints/ID hosted.example.test FULL_NATIVE_COMMIT
+bun --config=/dev/null --no-env-file scripts/hosted-recovery-checkpoint.ts verify \
+  /private/checkpoints/ID
+```
+
+The seal records both release SHAs and the sizes and hashes of the three app copies and the native archive. It verifies SQLite integrity, the native Maildir and DAV entries, and the mailbox assignment and receipt check. Keep the sealed directory in encrypted backup storage. A rejected seal leaves the original checkpoint files available for private diagnosis and publishes no paired record. Retry with the corrected archive before reopening those writes. A failed initial app capture can be repeated under a fresh checkpoint identifier.
+
+Before activating any restore, verify the seal and extract the archive into a new private recovery directory. Rebind native message identities with `mail backup rebind-local` and run the local ledger check against the copies. Test the native listeners and app with isolated state. Complete the provider and post-checkpoint reconciliation before reopening. If any check fails, leave the candidate offline and return to the original release and state pair using the recorded release and mount paths.
+
+The shared staging rehearsal used app `68d6058` and native `76d2b28` in isolated Linux listeners. It rejected an archive from before provisioning and restored a matching set with the original message reference, CalDAV bytes and ETag, suspension, and paid domain binding. A separate Stripe sandbox replay corrected the restored seat count from four to two using the later paid event. The paid-through date and the original customer binding survived. Concurrent capture and seal attempts each published one verified record. [Checkpoint and replay evidence](https://github.com/mail-os/mail-app/issues/7#issuecomment-7192550037)
+
 ## Compare restored hosted ledgers
 
 Keep signup, billing writes, the scheduler, and native Mail listeners paused while examining a restored pair. Work in a private directory from completed SQLite copies of the Stacks account database, the free-signup store, the hosted billing store, and native Mail's `smtp.db`. Capture or restore SQLite with its backup API. An input with an accompanying WAL, shared memory, or rollback journal needs a fresh offline copy.
