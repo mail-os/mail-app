@@ -6,8 +6,28 @@
   --line: #cad4e2;
   --control-border: #828895;
   --accent: #075bb6;
-  --accent-hover: #064d9a;
+  --button: #075bb6;
+  --button-hover: #064d9a;
+  --error: #842417;
+  --frame-shadow: #182c4810;
   --surface: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --paper: #191b20;
+    --ink: #eff2f7;
+    --muted: #b1bac9;
+    --line: #363b45;
+    --control-border: #687487;
+    --accent: #8cbdff;
+    --button: #1766c8;
+    --button-hover: #1a69ce;
+    --error: #ffad9d;
+    --surface: #23272f;
+    --frame-shadow: #00000035;
+  }
 }
 
 body {
@@ -117,13 +137,15 @@ a:focus-visible,
   gap: .65rem;
   min-height: 2.85rem;
   padding: .65rem 1rem;
-  background: var(--accent);
+  background: var(--button);
+  border: 1px solid var(--button);
   color: white;
   border-radius: .6rem;
 }
 
 .mail-button:hover {
-  background: var(--accent-hover);
+  background: var(--button-hover);
+  border-color: var(--button-hover);
 }
 
 .mail-text-link {
@@ -138,7 +160,7 @@ a:focus-visible,
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 1rem;
-  box-shadow: 0 .8rem 2.5rem #182c4810;
+  box-shadow: 0 .8rem 2.5rem var(--frame-shadow);
 }
 
 .product-frame img {
@@ -278,7 +300,7 @@ a:focus-visible,
 
 .signup-form { display: grid; gap: 1rem; justify-items: start; max-width: 30rem; margin-top: 2rem; }
 .signup-form label { display: block; margin-bottom: .35rem; font-weight: 650; }
-.signup-form :is(input:not([type="checkbox"]), select, .mail-button) { min-height: 2.85rem; border: 1px solid var(--control-border); border-radius: .6rem; }
+.signup-form :is(input:not([type="checkbox"]), select) { min-height: 2.85rem; border: 1px solid var(--control-border); border-radius: .6rem; }
 .signup-form input:not([type="checkbox"]), .signup-form select { background: var(--surface); padding: .55rem .7rem; max-width: 100%; }
 .signup-form select {
   -webkit-appearance: none;
@@ -297,7 +319,7 @@ a:focus-visible,
 .signup-form button:disabled { opacity: .65; }
 .signup-address { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; overflow-wrap: anywhere; }
 .signup-notice, .signup-error { max-width: 38rem; margin-top: 1rem; padding: .65rem .8rem; border: 1px solid currentColor; border-radius: .35rem; }
-.signup-error { color: #842417; }
+.signup-error { color: var(--error); }
 
 .domain-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 1rem; }
 .domain-entry > div { width: 100%; }

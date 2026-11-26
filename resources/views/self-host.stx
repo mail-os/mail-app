@@ -25,24 +25,35 @@ onMount(() => {
 
   <section class="guide-section" aria-labelledby="try-locally">
     <h2 id="try-locally">Try Mail locally</h2>
-    <p>Install the published package with Bun and use the binary for your operating system and processor. The example uses Apple silicon. It runs webmail on a loopback address with a disposable mailbox.</p>
-    <pre tabindex="0" role="region" aria-label="Commands to try Mail locally"><code>mkdir mail-local
-cd mail-local
-bun init -y
-bun add --exact @stacksjs/mail@0.3.26
-export MAIL_BIN="$PWD/node_modules/@stacksjs/mail/bin/mail-aarch64-macos"
-mkdir data
-cd data
-printf 'Choose a password for this local mailbox: '
-read -r -s MAIL_PASSWORD
-printf '\n'
-"$MAIL_BIN" user:local create you@example.test "$MAIL_PASSWORD" you@example.test
-unset MAIL_PASSWORD
-SMTP_HOSTNAME=mail.example.test SMTP_LOCAL_DOMAINS=example.test \
-SMTP_ENABLE_WEBMAIL=true SMTP_WEBMAIL_PORT=8080 \
-SMTP_WEBMAIL_TLS=false SMTP_WEBMAIL_SECURE_COOKIES=false \
-IMAP_ENABLED=false CALDAV_ENABLED=false SUBMISSION_PORT=25870 \
-"$MAIL_BIN" serve --host 127.0.0.1 --port 2525 --disable-tls --enable-auth</code></pre>
+    <p>Use macOS 15 or later, or Linux with glibc 2.28 or later, on Arm or x86-64. Install <a class="mail-text-link" href="https://bun.sh/">Bun</a>, then run these commands in Bash to start webmail with a disposable local mailbox.</p>
+    <pre tabindex="0" role="region" aria-label="Commands to try Mail locally"><code>(
+  set -e
+  case "$(uname -s):$(uname -m)" in
+    Darwin:arm64) platform=aarch64-macos ;;
+    Darwin:x86_64) platform=x86_64-macos ;;
+    Linux:aarch64|Linux:arm64) platform=aarch64-linux ;;
+    Linux:x86_64) platform=x86_64-linux ;;
+    *) printf '%s\n' 'Use macOS or Linux on Arm or x86-64.' &gt;&amp;2; exit 1 ;;
+  esac
+
+  mkdir mail-local
+  cd mail-local
+  bun init -y
+  bun add --exact @stacksjs/mail@0.3.26
+  MAIL_BIN="$PWD/node_modules/@stacksjs/mail/bin/mail-$platform"
+  mkdir data
+  cd data
+  printf 'Choose a password for this local mailbox: '
+  read -r -s MAIL_PASSWORD
+  printf '\n'
+  "$MAIL_BIN" user:local create you@example.test "$MAIL_PASSWORD" you@example.test
+  unset MAIL_PASSWORD
+  SMTP_HOSTNAME=mail.example.test SMTP_LOCAL_DOMAINS=example.test \
+  SMTP_ENABLE_WEBMAIL=true SMTP_WEBMAIL_PORT=8080 \
+  SMTP_WEBMAIL_TLS=false SMTP_WEBMAIL_SECURE_COOKIES=false \
+  IMAP_ENABLED=false CALDAV_ENABLED=false SUBMISSION_PORT=25870 \
+  "$MAIL_BIN" serve --host 127.0.0.1 --port 2525 --disable-tls --enable-auth
+)</code></pre>
     <p>Open <a class="mail-text-link" href="http://localhost:8080/login">localhost:8080/login</a> and sign in as <code>you@example.test</code>. Send a message to that same address. It should appear in Inbox and Sent.</p>
     <p>This setup uses HTTP on your machine and keeps IMAP and CalDAV off. Calendar is part of the <a class="mail-text-link" href="https://github.com/mail-os/mail/pull/96">release preview</a>.</p>
   </section>

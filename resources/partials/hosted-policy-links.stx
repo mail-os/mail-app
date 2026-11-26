@@ -1,0 +1,6 @@
+@if(hostedLinks.privacy)
+  <a class="{{ policyLinkClass }}" href="{{ hostedLinks.privacy }}">Privacy policy</a>
+@endif
+@if(hostedLinks.terms)
+  <a class="{{ policyLinkClass }}" href="{{ hostedLinks.terms }}">Terms of service</a>
+@endif

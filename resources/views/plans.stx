@@ -58,6 +58,11 @@ const hostedLimits = signup ? mailboxLimitsText(signup) : ''
       </dd>
     </div>
   </dl>
+  @if(hostedLinks.privacy || hostedLinks.terms)
+    <nav class="flex flex-wrap gap-x-5 gap-y-2 mt-6" aria-label="Hosted Mail policies">
+      @include('hosted-policy-links', { policyLinkClass: 'mail-text-link' })
+    </nav>
+  @endif
   <p class="mt-6"><a class="mail-text-link" href="/help">Get help with setup or sign-in <span aria-hidden="true">→</span></a></p>
 </section>
 @endsection
