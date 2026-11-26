@@ -265,6 +265,22 @@ Exit 1 means at least one store needs reconciliation. Exit 2 means an input is a
 
 An exit 0 means the local checks found no discrepancies among these four copies. Before reopening, verify the paired Maildir and DAV archive, replay post-checkpoint access changes from the operator record, and reconcile current Stripe and domain ownership state. A report with `stripeReconciliationRequired` includes Stripe customer bindings that must be checked against the provider. See [paired hosted recovery](https://github.com/mail-os/mail-app/issues/7) and [native restore and rollback](https://github.com/mail-os/mail/issues/70).
 
+## Check Stripe state after a restore
+
+Keep hosted billing writes paused. Load the protected Mail sandbox configuration for the deployment that produced the checkpoint. Run the Stripe check against the sealed directory. Keep the report private because it contains account, customer, and event references.
+
+```sh
+umask 077
+bun --config=/dev/null --no-env-file scripts/check-hosted-stripe-recovery.ts \
+  /private/checkpoints/ID > /private/recovery/stripe-check.json
+```
+
+The check lists unprocessed billing events for customers in the restored ledger, compares paid capacity with the current Stripe invoice, and flags Mail customer and open Checkout records whose bindings are missing or changed. It uses Mail's checkout and customer-creation markers on a shared Stripe sandbox account. A historical backup outside Stripe's 30-day Events API window requires the retained operator and billing records before the restore can be reconciled. [Stripe Events API](https://docs.stripe.com/api/events/list)
+
+Exit 1 means the report has receipts to replay or cases to reconcile. An existing receipt can cause a replay to leave the old seat count in place. Select later verified events and replay them through the isolated restored app. Review missing bindings against the retained app record before allowing new Checkout for the affected account. For an earned term with ambiguous current provider state, preserve the term and complete billing review. Exit 2 means the report could not verify its inputs or finish the Stripe check.
+
+After reconciliation, repeat the command with the verified working billing copy as a second argument. Exit 0 verifies the current Stripe checks through the reported timestamp. Repeat the local ledger check and complete the DNS and access review before reopening hosted writes.
+
 ## Sandbox billing operators
 
 The sandbox billing API grants operator access only to verified Stacks accounts

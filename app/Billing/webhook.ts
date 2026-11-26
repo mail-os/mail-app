@@ -2,21 +2,8 @@ import type { Stripe } from '@stacksjs/payments'
 import { constructEvent } from '@stacksjs/payments'
 import { readTextBody, RequestBodyError } from '@stacksjs/router'
 import { hostedBillingConfig } from './config'
-import { reconcileBillingEvent } from './reconciliation'
+import { billingEventTypes, reconcileBillingEvent, recordedBillingEvent } from './reconciliation'
 import { billingStore } from './store'
-
-const billingEventTypes = new Set([
-  'checkout.session.completed',
-  'checkout.session.async_payment_succeeded',
-  'checkout.session.async_payment_failed',
-  'customer.subscription.created',
-  'customer.subscription.updated',
-  'customer.subscription.deleted',
-  'invoice.paid',
-  'invoice.payment_failed',
-  'invoice.voided',
-  'invoice.marked_uncollectible',
-])
 
 export async function reconcileStripeBilling(request: Request): Promise<Response> {
   const config = hostedBillingConfig()
@@ -53,18 +40,17 @@ export async function reconcileStripeBilling(request: Request): Promise<Response
       return new Response(null, { status: 503 })
     }
   }
-  if (!billingEventTypes.has(event.type))
+  if (!billingEventTypes.includes(event.type))
     return new Response(null, { status: 204 })
 
-  const object = event.data?.object
-  const customer = object && typeof object === 'object' && 'customer' in object && typeof object.customer === 'string' ? object.customer : null
-  if (!customer || typeof event.id !== 'string' || !event.id.startsWith('evt_'))
+  const receipt = recordedBillingEvent(event)
+  if (!receipt)
     return new Response(null, { status: 400 })
 
   try {
     const db = billingStore(config.database)
     const now = Math.floor(Date.now() / 1000)
-    const reconciled = await reconcileBillingEvent(db, config, { id: event.id, kind: event.type, customer }, now)
+    const reconciled = await reconcileBillingEvent(db, config, receipt, now)
     return new Response(null, { status: reconciled ? 204 : 503 })
   }
   catch {

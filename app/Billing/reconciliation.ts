@@ -8,7 +8,28 @@ import { billingStore } from './store'
 const retryDelay = 5 * 60
 const retryBatchSize = 25
 
-async function paidCapacity(customer: string, config: HostedBillingConfig, now: number): Promise<PaidCapacity | null> {
+export const billingEventTypes: readonly Stripe.Event.Type[] = [
+  'checkout.session.completed',
+  'checkout.session.async_payment_succeeded',
+  'checkout.session.async_payment_failed',
+  'customer.subscription.created',
+  'customer.subscription.updated',
+  'customer.subscription.deleted',
+  'invoice.paid',
+  'invoice.payment_failed',
+  'invoice.voided',
+  'invoice.marked_uncollectible',
+]
+
+export function recordedBillingEvent(event: Stripe.Event): RecordedBillingEvent | null {
+  const object = event.data?.object
+  const customer = object && typeof object === 'object' && 'customer' in object && typeof object.customer === 'string' ? object.customer : null
+  return customer && typeof event.id === 'string' && event.id.startsWith('evt_')
+    ? { id: event.id, kind: event.type, customer }
+    : null
+}
+
+export async function paidCapacity(customer: string, config: HostedBillingConfig, now: number): Promise<PaidCapacity | null> {
   let subscription: Stripe.Subscription | undefined
   for await (const current of stripe.subscriptions.list({ customer, status: 'all', limit: 100 })) {
     if (current.customer !== customer || current.livemode !== false)
