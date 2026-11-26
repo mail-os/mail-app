@@ -233,7 +233,7 @@ bun --config=/dev/null --no-env-file scripts/hosted-recovery-checkpoint.ts captu
   /private/app/signups.sqlite /private/app/billing.sqlite
 ```
 
-On the native host, create the Mail data archive in a fresh backup directory for the same checkpoint. Transfer the resulting data archive to `native.tgz` in the app checkpoint directory with mode 0600. Keep runtime environment files in the protected configuration backup. These include the Stacks application key, provisioning credentials, Stripe credentials and offer identifiers, native certificate configuration, and the Restic recovery credential. [Native Mail backup procedure](https://github.com/mail-os/mail/blob/bc3dd65747070cfa33c27513ad09f60da2416986/docs/ENCRYPTION_AT_REST.md#backup-and-restore)
+On the native host, create the Mail data archive in a fresh backup directory for the same checkpoint. Transfer the resulting data archive to `native.tgz` in the app checkpoint directory with mode 0600. Keep runtime environment files in the protected configuration backup. These include the Stacks application key, provisioning credentials, Stripe credentials and offer identifiers, native certificate configuration, and the Restic recovery credential. [Native Mail backup procedure](https://github.com/mail-os/mail/blob/bc3dd65747070cfa33c27513ad09f60da2416986/docs/ENCRYPTION_AT_REST.md#backup-operations)
 
 ```sh
 bun --config=/dev/null --no-env-file scripts/hosted-recovery-checkpoint.ts seal \
@@ -246,7 +246,7 @@ The seal records both release SHAs and the sizes and hashes of the three app cop
 
 Before activating any restore, verify the seal and extract the archive into a new private recovery directory. Rebind native message identities with `mail backup rebind-local` and run the local ledger check against the copies. Test the native listeners and app with isolated state. Complete the provider and post-checkpoint reconciliation before reopening. If any check fails, leave the candidate offline and return to the original release and state pair using the recorded release and mount paths.
 
-The shared staging rehearsal used app `68d6058` and native `76d2b28` in isolated Linux listeners. It rejected an archive from before provisioning and restored a matching set with the original message reference, CalDAV bytes and ETag, suspension, and paid domain binding. A separate Stripe sandbox replay corrected the restored seat count from four to two using the later paid event. The paid-through date and the original customer binding survived. [Checkpoint and replay evidence](https://github.com/mail-os/mail-app/issues/7#issuecomment-7192550037)
+The shared staging rehearsal used app `68d6058` and native `76d2b28` in isolated Linux listeners. It rejected an archive from before provisioning and restored a matching set with the original message reference, CalDAV bytes and ETag, suspension, and paid domain binding. A separate Stripe sandbox replay corrected the restored seat count from four to two using the later paid event. The paid-through date and the original customer binding survived. Concurrent capture and seal attempts each published one verified record. [Checkpoint and replay evidence](https://github.com/mail-os/mail-app/issues/7#issuecomment-7192550037)
 
 ## Compare restored hosted ledgers
 
