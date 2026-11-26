@@ -178,12 +178,16 @@ jobs:
         run: |
           python3 -m pip install --target "$RUNNER_TEMP/mail-browser-packages" playwright==1.65.1
           PYTHONPATH="$RUNNER_TEMP/mail-browser-packages" python3 -m playwright install --with-deps chromium firefox webkit
+          curl --fail --silent --show-error --location https://registry.npmjs.org/axe-core/-/axe-core-4.11.1.tgz \
+            | tar -xzOf - package/axe.min.js > "$RUNNER_TEMP/mail-axe.min.js"
+          printf '%s  %s\n' '7dbfabdfc6062936d79c873ddbb5f811a1219fca3928bd8cc9dd81f1e65f4720' \
+            "$RUNNER_TEMP/mail-axe.min.js" | sha256sum --check
 
-      - name: Verify hosted launch journeys in Chromium, Firefox and WebKit
+      - name: Verify hosted launch journeys and WCAG checks in Chromium, Firefox and WebKit
         working-directory: ${{ runner.temp }}/mail-app-staging-source
         run: |
           PYTHONPATH="$RUNNER_TEMP/mail-browser-packages" python3 scripts/check-free-signup.py \
-            --handoff --browser-output "$RUNNER_TEMP/mail-hosted-browser"
+            --handoff --browser-output "$RUNNER_TEMP/mail-hosted-browser" --axe-script "$RUNNER_TEMP/mail-axe.min.js"
 
       - name: Retain hosted browser captures
         if: ${{ !cancelled() }}

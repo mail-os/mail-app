@@ -158,7 +158,22 @@ def copy_fixture_database(source, destination):
         assert restored.execute("PRAGMA quick_check").fetchone() == ("ok",)
 
 
-def verify_in_browser(origin, inbox, domain, verification_code, output):
+def scan_accessibility(page, axe_script):
+    if not page.evaluate("Boolean(window.axe)"):
+        page.add_script_tag(path=axe_script)
+    return page.evaluate("""async () => {
+        const report = await window.axe.run({
+            runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] },
+        })
+        const findings = rules => rules.map(({ id, impact, helpUrl, nodes }) => ({
+            id, impact, helpUrl, targets: nodes.map(node => node.target),
+        }))
+        return { version: report.testEngine.version, rulesPassed: report.passes.length,
+                 violations: findings(report.violations), manualReview: findings(report.incomplete) }
+    }""")
+
+
+def verify_in_browser(origin, inbox, domain, verification_code, output, axe_script=None):
     from playwright.sync_api import expect, sync_playwright
 
     output.mkdir(parents=True, exist_ok=True)
@@ -167,19 +182,53 @@ def verify_in_browser(origin, inbox, domain, verification_code, output):
         ("firefox", 1440, "dark"),
         ("webkit", 320, "dark"),
     ]
+    if axe_script:
+        # Scan both schemes on each state before advancing the same signup.
+        layouts = [(engine, width, "light") for engine in ("chromium", "firefox", "webkit")
+                   for width in (320, 1440)]
+    failed_scans = []
     with sync_playwright() as playwright:
         for engine, width, theme in layouts:
             touch = width == 320
-            name = f"launch-{engine}"
+            label = f"{engine}-{width}" if axe_script else engine
+            name = f"launch-{label}"
             recovery = f"{name}@recovery.example.test"
             mailbox = f"{name}@{domain}"
+            scans = {"light": {}, "dark": {}} if axe_script else {}
             browser = getattr(playwright, engine).launch()
             try:
                 page = browser.new_page(ignore_https_errors=True, viewport={"width": width, "height": 900},
-                                        color_scheme=theme, has_touch=touch, is_mobile=touch)
+                                        color_scheme=theme, has_touch=touch, is_mobile=touch and engine != "firefox")
                 page.set_default_timeout(12000)
                 errors = []
                 page.on("pageerror", lambda error: errors.append(str(error)))
+
+                def capture(name):
+                    page.screenshot(path=output / f"{name}.png", full_page=True)
+                    (output / f"{name}.yml").write_text(main.aria_snapshot())
+
+                def scan(state, screenshot=None):
+                    if not axe_script:
+                        if screenshot:
+                            capture(f"{label}-{screenshot}")
+                        return
+                    for appearance, states in scans.items():
+                        page.emulate_media(color_scheme=appearance)
+                        assert page.evaluate("document.documentElement.scrollWidth") <= width, (label, appearance, state)
+                        if state in ("signup-code", "signup-invalid-code"):
+                            kind = "status" if state == "signup-code" else "alert"
+                            notice = main.get_by_role(kind).locator("p")
+                            border = notice.evaluate("(node) => getComputedStyle(node).borderTopColor")
+                            shared = page.get_by_role("banner").evaluate("(node) => getComputedStyle(node).borderBottomColor")
+                            assert border == shared, (label, appearance, state, border, shared)
+                        report = scan_accessibility(page, axe_script)
+                        assert report["rulesPassed"] > 0, (label, appearance, state)
+                        states[state] = report
+                        if report["violations"]:
+                            failed_scans.append((label, appearance, state, report["violations"]))
+                        if screenshot:
+                            capture(f"{label}-{appearance}-{screenshot}")
+                    page.emulate_media(color_scheme=theme)
 
                 def activate(control):
                     control.tap() if touch else control.press("Enter")
@@ -188,8 +237,22 @@ def verify_in_browser(origin, inbox, domain, verification_code, output):
                 expect(page.locator("script[data-stx-hmr]")).to_have_count(0)
                 main = page.get_by_role("main")
                 expect(main.get_by_role("heading", level=1)).to_have_text("Email & calendar for your domain")
+                if axe_script and engine == "chromium":
+                    page.keyboard.press("Tab")
+                    expect(page.get_by_role("link", name="Skip to content")).to_be_focused()
+                    page.keyboard.press("Enter")
+                    expect(main).to_be_focused()
+                    page.keyboard.press("Tab")
+                    expect(main.get_by_role("link", name="Read the self-hosting guide")).to_be_focused()
+                scan("product")
                 activate(main.get_by_role("link", name="Read the self-hosting guide"))
                 expect(main.get_by_role("heading", level=1)).to_have_text("Self-host Mail")
+                scan("self-host")
+
+                if axe_script:
+                    page.goto(origin + "/help")
+                    expect(main.get_by_role("heading", level=1)).to_be_visible()
+                    scan("help")
 
                 page.goto(origin + "/plans")
                 expect(main.get_by_role("heading", level=1)).to_have_text("Hosting options")
@@ -197,8 +260,10 @@ def verify_in_browser(origin, inbox, domain, verification_code, output):
                     expect(main.locator("dt").filter(has_text=re.compile(f"^{offer}"))).to_be_visible()
                 expect(main.get_by_text(f"@{domain}", exact=True)).to_be_visible()
                 expect(main.get_by_text("Up to 7 mailboxes per subscription in the billing preview.")).to_be_visible()
+                scan("plans")
                 activate(main.get_by_role("link", name="Open billing preview"))
                 expect(main.get_by_role("link", name="Sign in to manage billing")).to_be_visible()
+                scan("billing-sign-in-gate")
 
                 page.goto(origin + "/plans")
                 activate(main.get_by_role("link", name="Create a free mailbox"))
@@ -206,6 +271,7 @@ def verify_in_browser(origin, inbox, domain, verification_code, output):
                 name_input = main.get_by_role("textbox", name="Mailbox name")
                 code_input = main.get_by_role("textbox", name="Verification code")
                 expect(name_input).to_have_accessible_description(f"@{domain}")
+                scan("signup-address")
                 activate(main.get_by_role("button", name="I already have a code"))
                 expect(code_input).to_be_focused()
                 activate(main.get_by_role("button", name="Change address or request a new code"))
@@ -216,8 +282,7 @@ def verify_in_browser(origin, inbox, domain, verification_code, output):
                 activate(main.get_by_role("button", name="Email me a verification code"))
                 expect(code_input).to_be_focused()
                 expect(main.get_by_role("status")).to_contain_text("verification")
-                page.screenshot(path=output / f"{engine}-verify.png", full_page=True)
-                (output / f"{engine}-verify.yml").write_text(main.aria_snapshot())
+                scan("signup-code", screenshot="verify")
 
                 password = secrets.token_hex(18)
                 code_input.fill("x" * 43)
@@ -226,14 +291,14 @@ def verify_in_browser(origin, inbox, domain, verification_code, output):
                 create = main.get_by_role("button", name="Create my mailbox")
                 activate(create)
                 expect(main.get_by_role("alert")).to_contain_text("code")
+                scan("signup-invalid-code", screenshot="invalid-code" if axe_script else None)
                 code_input.fill(verification_code(recovery))
                 activate(create)
                 ready_heading = main.get_by_role("heading", name="Your mailbox is ready")
                 expect(ready_heading).to_be_focused()
                 expect(main.get_by_text(mailbox, exact=True)).to_be_visible()
                 assert page.evaluate("document.documentElement.scrollWidth") == width
-                page.screenshot(path=output / f"{engine}-ready.png", full_page=True)
-                (output / f"{engine}-ready.yml").write_text(main.aria_snapshot())
+                scan("signup-ready", screenshot="ready")
 
                 open_webmail = main.get_by_role("button", name="Open webmail")
                 if not touch:
@@ -269,12 +334,17 @@ def verify_in_browser(origin, inbox, domain, verification_code, output):
                         time.sleep(0.25)
                 assert not pending_folders, f"First message missing from {pending_folders}"
                 assert not errors, errors
-                print(f"Verified {engine} {width}px {theme} offer routes, signup focus, native handoff, and first mail.")
+                appearance = "light and dark" if axe_script else theme
+                print(f"Verified {engine} {width}px {appearance} offer routes, signup focus, native handoff, and first mail.")
             finally:
+                for appearance, states in scans.items():
+                    (output / f"{label}-{appearance}-wcag.json").write_text(json.dumps(states, indent=2) + "\n")
                 browser.close()
+    assert not failed_scans, json.dumps(failed_scans, indent=2)
 
 
-def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None, restore_signup=False, browser_output=None):
+def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None, restore_signup=False,
+           browser_output=None, axe_script=None):
     mail_smtp, inbox_port, private_port, submission, catch_smtp, catch_submission, front_port, api_port, backend_port, proxy_port, smtps_port, private_proxy_port = ports(12)
     front = f"http://127.0.0.1:{front_port}"
     inbox = f"https://localhost:{inbox_port}" if handoff else f"http://127.0.0.1:{inbox_port}"
@@ -446,7 +516,7 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None,
             with process(app_command, ROOT, app_env, sandbox / "app.log") as app:
                 ready(app, front + "/api/hello")
                 if browser_output:
-                    verify_in_browser(origin, inbox, domain, verification_code, browser_output)
+                    verify_in_browser(origin, inbox, domain, verification_code, browser_output, axe_script)
                     return
                 check_crawl_metadata("/")
                 status, _, home = call(origin + "/")
@@ -695,14 +765,18 @@ def main():
     parser.add_argument("--ops-watchdog", type=Path, help="Path to native Mail scripts/test-mail-delivery-alerts.py")
     parser.add_argument("--restore-signup", action="store_true", help="Replay a signup checkpoint against newer native state")
     parser.add_argument("--browser-output", type=Path, help="Run the hosted browser journey and save its captures")
+    parser.add_argument("--axe-script", type=Path, help="Run WCAG-tagged scans using a pinned local axe.min.js")
     args = parser.parse_args()
+    if args.axe_script and not args.browser_output:
+        parser.error("--axe-script requires --browser-output")
     if args.browser_output and not args.handoff:
         parser.error("--browser-output requires --handoff")
     binary = args.binary.resolve(strict=True) if args.binary else installed_binary()
     with tempfile.TemporaryDirectory(prefix="mail-free-signup-") as directory:
         verify(binary, args.sdk.resolve(strict=True) if args.sdk else None, Path(directory),
                handoff=args.handoff, measure=args.measure, watchdog=args.ops_watchdog, restore_signup=args.restore_signup,
-               browser_output=args.browser_output)
+               browser_output=args.browser_output,
+               axe_script=args.axe_script.resolve(strict=True) if args.axe_script else None)
 
 
 if __name__ == "__main__":

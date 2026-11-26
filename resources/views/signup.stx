@@ -119,7 +119,7 @@ const hostedLimits = signup ? mailboxLimitsText(signup) : ''
       <button type="button" class="mail-text-link" @click="showStage('reserve')">Change address or request a new code</button>
     </form>
     <section :if="stage === 'active'" class="signup-form" aria-live="polite">
-      <h2 ref="signupReady" tabindex="-1">Your mailbox is ready</h2>
+      <h2 ref="signupReady" tabindex="-1" class="font-semibold text-xl signup-ready-title">Your mailbox is ready</h2>
       <p class="w-full [overflow-wrap:anywhere]" :text="mailbox"></p>
       <form :if="handoff" method="post" :action="handoff?.exchange" @submit="openWebmail($event)">
         <input type="hidden" name="proof" :value="handoff?.proof">
