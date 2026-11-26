@@ -1,13 +1,14 @@
 import { Database } from 'bun:sqlite'
 import { expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { BillingStore } from '../../app/Billing/store'
 import { SignupStore } from '../../app/Signup/store'
 import { checkHostedRecovery } from '../../scripts/check-hosted-recovery'
+import { captureApp, sealCheckpoint, verifyCheckpoint } from '../../scripts/hosted-recovery-checkpoint'
 
-test('the recovery report compares assignments and receipts using offline databases', () => {
+test('the recovery report compares assignments and receipts using offline databases', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'mail-recovery-check-'))
   try {
     const paths = {
@@ -100,6 +101,39 @@ test('the recovery report compares assignments and receipts using offline databa
     })
 
     expect(checkHostedRecovery(paths, domain)).toEqual(matching)
+
+    const checkpointDirectory = join(directory, 'checkpoint')
+    const appRevision = 'a'.repeat(40)
+    const nativeRevision = 'b'.repeat(40)
+    await captureApp(checkpointDirectory, appRevision, paths)
+    await expect(captureApp(checkpointDirectory, appRevision, paths)).rejects.toThrow()
+    const archiveSource = join(directory, 'archive')
+    const archive = join(checkpointDirectory, 'native.tgz')
+    mkdirSync(join(archiveSource, 'mail'), { recursive: true })
+    {
+      using dav = new Database(join(archiveSource, 'caldav.db'))
+      dav.exec('CREATE TABLE calendar_fixture(id INTEGER PRIMARY KEY)')
+    }
+    function archiveNative(snapshot: string) {
+      copyFileSync(snapshot, join(archiveSource, 'smtp.db'))
+      const result = Bun.spawnSync(['tar', '-czf', archive, '-C', archiveSource, 'mail', 'smtp.db', 'caldav.db'])
+      expect(result.success).toBe(true)
+      chmodSync(archive, 0o600)
+    }
+    archiveNative(oldNative)
+    await expect(sealCheckpoint(checkpointDirectory, domain, nativeRevision)).rejects.toThrow('need reconciliation')
+    expect(existsSync(join(checkpointDirectory, 'paired-checkpoint.json'))).toBe(false)
+    archiveNative(paths.native)
+    const sealed = await sealCheckpoint(checkpointDirectory, domain, nativeRevision)
+    expect(sealed).toMatchObject({ appRevision, nativeRevision, paidDomain: domain, stripeReconciliationRequired: true })
+    expect(await verifyCheckpoint(checkpointDirectory)).toEqual(sealed)
+    const sidecar = join(checkpointDirectory, 'billing.sqlite-wal')
+    writeFileSync(sidecar, 'pending SQLite writes')
+    await expect(verifyCheckpoint(checkpointDirectory)).rejects.toThrow('journal file')
+    unlinkSync(sidecar)
+    await expect(sealCheckpoint(checkpointDirectory, domain, nativeRevision)).rejects.toThrow('already sealed')
+    appendFileSync(archive, 'tampered')
+    await expect(verifyCheckpoint(checkpointDirectory)).rejects.toThrow('SHA-256 mismatch')
 
     const retired = 'old@retired.example.test'
     const digest = 'f'.repeat(64)
