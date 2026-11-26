@@ -7,6 +7,7 @@ const pageTitle = 'Email and calendar for your domain'
 const pageDescription = 'Run Mail on your server and read email in webmail or your IMAP client. See the Calendar preview and compare self-hosting with hosted signup.'
 const canonicalPath = process.env.MAIL_PRODUCT_PATH === '/product' ? '/product' : '/'
 const signupEnabled = Boolean(freeSignupConfig())
+const screenshotRevision = '76d2b28'
 </script>
 
 <section class="hero-grid mail-width">
@@ -24,10 +25,10 @@ const signupEnabled = Boolean(freeSignupConfig())
   </div>
   <figure class="product-frame">
     <picture>
-      <source media="(max-width: 560px) and (prefers-color-scheme: dark)" srcset="/assets/mail/inbox-mobile-dark.webp" width="390" height="844">
-      <source media="(max-width: 560px)" srcset="/assets/mail/inbox-mobile.webp" width="390" height="844">
-      <source media="(prefers-color-scheme: dark)" srcset="/assets/mail/inbox-dark.webp" width="1440" height="940">
-      <img src="/assets/mail/inbox.webp" width="1440" height="940" alt="Mail inbox with a list of conversations, including a message about a design handoff" fetchpriority="high">
+      <source media="(max-width: 560px) and (prefers-color-scheme: dark)" srcset="/assets/mail/inbox-mobile-dark.webp?v={{ screenshotRevision }}" width="390" height="844">
+      <source media="(max-width: 560px)" srcset="/assets/mail/inbox-mobile.webp?v={{ screenshotRevision }}" width="390" height="844">
+      <source media="(prefers-color-scheme: dark)" srcset="/assets/mail/inbox-dark.webp?v={{ screenshotRevision }}" width="1440" height="940">
+      <img src="/assets/mail/inbox.webp?v={{ screenshotRevision }}" width="1440" height="940" alt="Mail inbox with a list of conversations, including a message about a design handoff" fetchpriority="high">
     </picture>
     <figcaption>Webmail preview with sample messages</figcaption>
   </figure>
@@ -65,10 +66,10 @@ const signupEnabled = Boolean(freeSignupConfig())
   </div>
   <figure class="product-frame">
     <picture>
-      <source media="(max-width: 560px) and (prefers-color-scheme: dark)" srcset="/assets/mail/calendar-mobile-dark.webp" width="390" height="816">
-      <source media="(max-width: 560px)" srcset="/assets/mail/calendar-mobile.webp" width="390" height="816">
-      <source media="(prefers-color-scheme: dark)" srcset="/assets/mail/calendar-dark.webp" width="1440" height="586">
-      <img src="/assets/mail/calendar.webp" width="1440" height="586" alt="Mail Calendar in week view with sample events" loading="lazy">
+      <source media="(max-width: 560px) and (prefers-color-scheme: dark)" srcset="/assets/mail/calendar-mobile-dark.webp?v={{ screenshotRevision }}" width="390" height="816">
+      <source media="(max-width: 560px)" srcset="/assets/mail/calendar-mobile.webp?v={{ screenshotRevision }}" width="390" height="816">
+      <source media="(prefers-color-scheme: dark)" srcset="/assets/mail/calendar-dark.webp?v={{ screenshotRevision }}" width="1440" height="586">
+      <img src="/assets/mail/calendar.webp?v={{ screenshotRevision }}" width="1440" height="586" alt="Mail Calendar in week view with sample events" loading="lazy">
     </picture>
   </figure>
 </section>
