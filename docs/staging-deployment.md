@@ -265,6 +265,21 @@ Exit 1 means at least one store needs reconciliation. Exit 2 means an input is a
 
 An exit 0 means the local checks found no discrepancies among these four copies. Before reopening, verify the paired Maildir and DAV archive, replay post-checkpoint access changes from the operator record, and reconcile current Stripe and domain ownership state. A report with `stripeReconciliationRequired` includes Stripe customer bindings that must be checked against the provider. See [paired hosted recovery](https://github.com/mail-os/mail-app/issues/7) and [native restore and rollback](https://github.com/mail-os/mail/issues/70).
 
+## Compare hosted authority after a restore
+
+Use a separately retained sealed checkpoint from the same installation as your authority record. Confirm from the operator and backup records that it includes the latest domain and access changes. The candidate is the newly sealed copy of the isolated restore you intend to reopen. Run the comparison before routing traffic to it.
+
+```bash
+umask 077
+bun --config=/dev/null --no-env-file scripts/check-hosted-recovery-authority.ts \
+  /private/checkpoints/RESTORE-CANDIDATE /private/checkpoints/AUTHORITY-REFERENCE \
+  > /private/recovery/authority-check.json
+```
+
+Exit 0 means the checked records agree. The check compares signup receipts, paid assignments, verified ownership, transfer and invitation records, native provisioning receipts, suspension, sending holds, and retirements. Exit 1 lists the mailboxes or domains that need reconciliation. Investigate with the reference checkpoint and approved operator records, apply confirmed changes to the isolated restore using the supported workflow, capture a fresh candidate, and repeat. Exit 2 means the comparison could not complete. Treat the report as private.
+
+If no authority record survived, keep the candidate offline until the post-checkpoint changes can be independently established. Complete the separate Maildir, DAV, account access and Stripe checks before reopening either service.
+
 ## Check Stripe state after a restore
 
 Keep hosted billing writes paused. Load the protected Mail sandbox configuration for the deployment that produced the checkpoint. Run the Stripe check against the sealed directory. Keep the report private because it contains account, customer, and event references.
