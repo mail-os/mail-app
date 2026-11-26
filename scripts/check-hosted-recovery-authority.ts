@@ -100,6 +100,7 @@ export async function checkRecoveryAuthority(candidateDirectory: string, referen
     return {
       version: 1,
       state: discrepancies.length ? 'reconciliation_required' : 'checkpoint_authority_agrees',
+      paidDomain: candidateRecord.paidDomain,
       candidateCapturedAt: candidateRecord.capturedAt,
       referenceCapturedAt: referenceRecord.capturedAt,
       discrepancies,

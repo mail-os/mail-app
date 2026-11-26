@@ -296,6 +296,19 @@ Exit 1 means the report has receipts to replay or cases to reconcile. An existin
 
 After reconciliation, repeat the command with the verified working billing copy as a second argument. Exit 0 verifies the current Stripe checks through the reported timestamp. Repeat the local ledger check and complete the DNS and access review before reopening hosted writes.
 
+## Check a reconciled staging restore before reopening
+
+After the standalone reports have been resolved, keep the writers paused and load the protected sandbox configuration. Give the final check the original restored backup, a newly sealed candidate from the isolated restore, and the independently retained authority reference. The check compares the candidate with the reference first. Stripe reconciliation starts at the original backup timestamp, so sealing a repaired copy keeps the entire recovery interval in scope.
+
+```bash
+umask 077
+bun --config=/dev/null --no-env-file scripts/check-hosted-reopen.ts \
+  /private/checkpoints/ORIGINAL /private/checkpoints/RESTORE-CANDIDATE \
+  /private/checkpoints/AUTHORITY-REFERENCE > /private/recovery/reopen-check.json
+```
+
+Exit 0 means both read-only checks passed. Exit 1 reports remaining reconciliation. Exit 2 means the check could not complete. Keep the report private, repeat the isolated listener and data checks, and use the recorded cutover procedure to reopen after the checks pass. Use this command only for Stripe sandbox staging.
+
 ## Sandbox billing operators
 
 The sandbox billing API grants operator access only to verified Stacks accounts
