@@ -29,7 +29,7 @@ These audiences and objections are working assumptions drawn from the issue brie
 
 ## Claim inventory
 
-The local installation guide pins `@stacksjs/mail@0.3.26`. The preview feature checks below refer to `09679b7`. The screenshots refreshed for the launch handoff use `7ac3098`. Recheck the relevant evidence when either version changes. [Release handoff](release-handoff.md)
+The local installation guide pins `@stacksjs/mail@0.3.26`. The preview feature checks below refer to `09679b7`. The light and dark product screenshots come from native revision `76d2b28`, verified on shared staging. Recheck the relevant evidence when either version changes. [Release handoff](release-handoff.md)
 
 Production serves the product homepage at `/product`. Shared staging serves it at `/`. Both deployments keep free signup closed. Staging also exposes the sandbox billing preview to eligible accounts. [Production product page](https://mail.stacksjs.com/product) · [Shared staging](https://app.mail-qa.stacksjs.com/)
 

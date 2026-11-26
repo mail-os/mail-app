@@ -6,11 +6,12 @@
 
 | Asset | Use | Evidence |
 | --- | --- | --- |
-| Desktop Inbox, 1440 × 940 | Homepage on wide screens and release notes | Webmail signed in to a disposable native HTTPS mailbox, opened “Tuesday design handoff,” and rendered the message. [Desktop asset](../../public/assets/mail/inbox.webp) |
-| Phone Inbox, 390 × 844 | Homepage at 560 px and below | The same disposable mailbox rendered the list at phone width. [Phone asset](../../public/assets/mail/inbox-mobile.webp) |
-| Calendar week, 1440 × 586 | Homepage Calendar preview | The native browser switched to Week and rendered two events created over CalDAV. [Calendar asset](../../public/assets/mail/calendar.webp) |
+| Desktop Inbox, 1440 × 940 | Homepage above 560 px | Chromium opened “Tuesday design handoff” in a disposable native HTTPS mailbox. [Light](../../public/assets/mail/inbox.webp) · [Dark](../../public/assets/mail/inbox-dark.webp) |
+| Phone Inbox, 390 × 844 at 2× | Homepage at 560 px and below | WebKit rendered the same disposable Inbox at phone width. [Light](../../public/assets/mail/inbox-mobile.webp) · [Dark](../../public/assets/mail/inbox-mobile-dark.webp) |
+| Calendar week, 1440 × 586 | Homepage Calendar preview | Chromium opened Week and rendered two events created over CalDAV. [Light](../../public/assets/mail/calendar.webp) · [Dark](../../public/assets/mail/calendar-dark.webp) |
+| Phone Calendar week, 390 × 816 at 2× | Homepage Calendar preview at 560 px and below | WebKit rendered the week as a list of days with timed and all-day events. [Light](../../public/assets/mail/calendar-mobile.webp) · [Dark](../../public/assets/mail/calendar-mobile-dark.webp) |
 
-The captures use synthetic messages, addresses, and appointments from native candidate [7ac3098](https://github.com/mail-os/mail/commit/7ac30982a2db3f5808acae19187fd187c01e84a1). The rendered pages use these assets and identify Calendar as a preview. Match the capture revision to the engine that is ultimately released.
+The homepage selects each preview’s size and color scheme before loading the image. The shots use synthetic messages, addresses, and appointments from native revision `76d2b2851e224a61522264496007a8d74a94964b`, the revision active on shared native staging. The calendar images frame the top of the rendered week. [Original native browser captures](https://github.com/mail-os/mail/actions/runs/45786510870/artifacts/15102177776) · [Native staging evidence](https://github.com/mail-os/mail/issues/145#issuecomment-7187098068)
 
 Use [Help](../../resources/views/help.stx) for the public quick starts and frequently asked questions. The self-host path starts with a loopback mailbox and a self-send. The free-hosted path starts at Signup when enabled and explains the recovery code and mailbox password. The plans page sends a test-mode site to Billing preview. Production billing availability is a separate launch gate. [Offer and claim inventory](product-marketing.md)
 
