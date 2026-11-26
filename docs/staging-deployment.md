@@ -249,3 +249,24 @@ In this sandbox workflow a refund or dispute observation preserves the mailbox
 assignments and the already-verified paid-through date. Refund records and
 read-only dispute inspection are separate from access and cancellation. This
 allows an operator to review the case without automatically disabling mailboxes.
+
+To resolve an eligible dispute, send the payment selection and dispute ID to
+`POST /api/operations/billing/dispute` with a new `operation` UUID, a short
+`reason`, `confirm: true`, and one of these actions:
+
+- `submit_evidence` submits the reviewed plain text in `evidence` to Stripe.
+  Mail records its digest in the audit and excludes the text from inspection.
+  Use synthetic evidence only in staging.
+- `accept` accepts the dispute as lost in Stripe. Submit this decision only
+  after the operator has reviewed the case and chosen to close it.
+
+The payment inspection shows Stripe’s current dispute status and available
+initial actions. Resolve any pre-existing evidence draft in Stripe, where the
+operator can review the full submission. On the Stripe test webhook endpoint, subscribe to
+`charge.dispute.created`, `charge.dispute.updated`, and `charge.dispute.closed`.
+Mail records signed events for disputes with a Mail operator decision, once
+per Stripe event ID. Inspection orders that history by provider time and reads
+current status from Stripe. Keep the operation ID and exact evidence for a retry. Mail
+allows one final decision for each dispute and applies a provider idempotency
+key. If an old operation is unresolved, inspect it in Stripe before further
+action. Existing paid mailbox access is preserved while the case is reviewed.

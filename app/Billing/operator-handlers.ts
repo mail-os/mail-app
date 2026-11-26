@@ -1,14 +1,16 @@
 import type { Stripe } from '@stacksjs/payments'
 import { stripe } from '@stacksjs/payments'
 import { readJsonBody } from '@stacksjs/router'
+import { createHash } from 'node:crypto'
 import type { HostedBillingConfig } from './config'
 import { billingRoute, json, problem } from './handlers'
-import type { BillingStore, RefundOperation } from './store'
+import type { BillingStore, DisputeDecision, RefundOperation } from './store'
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const invoicePattern = /^in_[a-z0-9]{1,96}$/i
 const chargePattern = /^ch_[a-z0-9]{1,96}$/i
-const refundRetrySeconds = 23 * 60 * 60
+const disputePattern = /^(?:du|dp)_[a-z0-9]{1,96}$/i
+const providerRetrySeconds = 23 * 60 * 60
 const definitiveRefusals = new Set(['charge_already_refunded', 'charge_disputed', 'refund_amount_too_large'])
 
 function authorizedOperator(account: string): boolean {
@@ -105,6 +107,15 @@ function remainingAmount(charge: Stripe.Charge, refunds: Stripe.Refund[]): numbe
   return Math.max(0, charge.amount_captured - Math.max(charge.amount_refunded, reserved))
 }
 
+function belongsToCharge(dispute: Stripe.Dispute, charge: Stripe.Charge): boolean {
+  return dispute.livemode === false && id(dispute.charge) === charge.id && dispute.currency === charge.currency
+}
+
+function awaitingDisputeDecision(dispute: Stripe.Dispute, now: number): boolean {
+  return dispute.status === 'needs_response' && !dispute.evidence_details.past_due && !dispute.evidence_details.has_evidence
+    && dispute.evidence_details.submission_count === 0 && (dispute.evidence_details.due_by ?? 0) > now
+}
+
 export const inspectBillingPayment = billingRoute(async (request, config, db, operator) => {
   if (!authorizedOperator(operator))
     return problem(403, 'Billing operator access is required.')
@@ -119,10 +130,17 @@ export const inspectBillingPayment = billingRoute(async (request, config, db, op
   const refunds = await refundsFor(charge)
   const remaining = remainingAmount(charge, refunds)
   const disputes = []
+  const decisions = db.disputeAudit(selected.account, selected.invoice, selected.charge)
+  const now = Math.floor(Date.now() / 1000)
   for await (const dispute of stripe.disputes.list({ charge: charge.id, limit: 100 })) {
-    if (dispute.livemode !== false || id(dispute.charge) !== charge.id || dispute.currency !== charge.currency)
+    if (!belongsToCharge(dispute, charge))
       throw new Error('Stripe returned an unrelated dispute.')
-    disputes.push({ id: dispute.id, amount: dispute.amount, status: dispute.status, reason: dispute.reason, responseDueAt: dispute.evidence_details.due_by || null })
+    const alreadyDecided = decisions.some(decision => decision.dispute === dispute.id)
+    disputes.push({
+      id: dispute.id, amount: dispute.amount, status: dispute.status, reason: dispute.reason,
+      responseDueAt: dispute.evidence_details.due_by || null,
+      actions: !alreadyDecided && awaitingDisputeDecision(dispute, now) ? ['submit_evidence', 'accept'] : [],
+    })
   }
   return json(200, {
     currency: charge.currency,
@@ -130,6 +148,8 @@ export const inspectBillingPayment = billingRoute(async (request, config, db, op
     refundable: charge.disputed ? 0 : remaining,
     status: charge.disputed ? 'disputed' : remaining === 0 ? 'refunded' : 'refundable',
     disputes,
+    disputeHistory: decisions,
+    disputeEvents: db.disputeEvents(selected.account, selected.invoice, selected.charge),
     history: db.refundAudit(selected.account, selected.invoice, selected.charge),
   })
 })
@@ -195,7 +215,7 @@ export const refundBillingPayment = billingRoute(async (request, config, db, ope
     return saveRefund(db, operation, charge, await stripe.refunds.retrieve(operation.refund))
   if (operation.status)
     return refundResponse(operation)
-  if (now - operation.created_at >= refundRetrySeconds)
+  if (now - operation.created_at >= providerRetrySeconds)
     return problem(409, 'Review this pending refund in Stripe before taking another action.')
 
   try {
@@ -209,4 +229,82 @@ export const refundBillingPayment = billingRoute(async (request, config, db, ope
       return refundResponse(db.recordRefund(operation.id, null, 'rejected', now))
     throw error
   }
+})
+
+export const decideBillingDispute = billingRoute(async (request, config, db, operator) => {
+  if (!authorizedOperator(operator))
+    return problem(403, 'Billing operator access is required.')
+  if (request.headers.get('Content-Type')?.split(';')[0]?.trim() !== 'application/json')
+    return problem(415, 'Send the dispute decision as JSON.')
+  const data = await readJsonBody(request.clone(), 16_384)
+  const selected = selectedCharge(data)
+  if (!selected || !data || typeof data !== 'object' || !('operation' in data) || typeof data.operation !== 'string' || !uuid.test(data.operation)
+    || !('dispute' in data) || typeof data.dispute !== 'string' || !disputePattern.test(data.dispute)
+    || !('reason' in data) || typeof data.reason !== 'string' || !data.reason.trim() || data.reason.length > 240 || /[\u0000-\u001F\u007F]/u.test(data.reason)
+    || !('action' in data) || (data.action !== 'submit_evidence' && data.action !== 'accept') || !('confirm' in data) || data.confirm !== true)
+    return problem(400, 'Provide the dispute, request ID, operator reason, and confirmed decision.')
+  const evidence = 'evidence' in data && typeof data.evidence === 'string' ? data.evidence.trim() : undefined
+  if ((data.action === 'submit_evidence' && (!evidence || evidence.length > 8_000 || /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/u.test(evidence)))
+    || (data.action === 'accept' && 'evidence' in data))
+    return problem(400, 'Supply reviewed evidence text when submitting evidence.')
+
+  const reason = data.reason.trim()
+  const evidenceDigest = evidence ? createHash('sha256').update(evidence).digest('hex') : null
+  const matches = (decision: DisputeDecision) => decision.operator === operator && decision.account === selected.account
+    && decision.invoice === selected.invoice && decision.charge === selected.charge && decision.dispute === data.dispute
+    && decision.action === data.action && decision.reason === reason && decision.evidence_digest === evidenceDigest
+  let decision = db.disputeDecision(data.operation)
+  if (decision && !matches(decision))
+    return problem(409, 'This request ID is already assigned to a different dispute decision.')
+
+  const charge = await verifiedCharge(config, db, selected)
+  if (!charge)
+    return problem(404, 'Mail could not verify this payment.')
+  let dispute: Stripe.Dispute
+  try {
+    dispute = await stripe.disputes.retrieve(data.dispute)
+  }
+  catch (error) {
+    if (providerCode(error) === 'resource_missing')
+      return problem(404, 'Mail could not verify this dispute.')
+    throw error
+  }
+  if (dispute.id !== data.dispute || !belongsToCharge(dispute, charge))
+    return problem(404, 'Mail could not verify this dispute.')
+
+  const now = Math.floor(Date.now() / 1000)
+  if (!decision) {
+    if (!awaitingDisputeDecision(dispute, now))
+      return problem(409, 'Stripe is no longer accepting an initial response to this dispute.')
+    decision = db.reserveDisputeDecision({ ...selected, id: data.operation, operator, dispute: dispute.id,
+      action: data.action, reason, evidence_digest: evidenceDigest, created_at: now })
+    if (!decision)
+      return problem(409, 'A decision was already started for this dispute.')
+    if (!matches(decision))
+      return problem(409, 'This request ID is already assigned to a different dispute decision.')
+  }
+  const result = (status: string) => json(200, { operation: data.operation, dispute: data.dispute, action: data.action, status })
+  if (decision.completed_at !== null)
+    return result(dispute.status)
+
+  if (data.action === 'submit_evidence' && dispute.metadata.mail_dispute_operation === decision.id
+    && dispute.evidence_details.submission_count > 0) {
+    db.completeDisputeDecision(decision.id, dispute.status, now)
+    return result(dispute.status)
+  }
+  if (now - decision.created_at >= providerRetrySeconds)
+    return problem(409, 'Review this pending dispute decision in Stripe before taking another action.')
+
+  const options = { idempotencyKey: `mail-dispute:${decision.id}` }
+  const updated = data.action === 'accept'
+    ? await stripe.disputes.close(dispute.id, {}, options)
+    : await stripe.disputes.update(dispute.id, {
+        evidence: { uncategorized_text: evidence! }, submit: true, metadata: { mail_dispute_operation: decision.id },
+      }, options)
+  if (updated.id !== dispute.id || !belongsToCharge(updated, charge)
+    || (data.action === 'accept' ? updated.status !== 'lost'
+      : updated.metadata.mail_dispute_operation !== decision.id || updated.evidence_details.submission_count < 1))
+    throw new Error('Stripe did not confirm the dispute decision.')
+  db.completeDisputeDecision(decision.id, updated.status, now)
+  return result(updated.status)
 })

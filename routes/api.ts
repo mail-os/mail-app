@@ -4,7 +4,7 @@ import { domainRetirement } from '../app/Billing/domain-retirement-handlers'
 import { domainTransfers, manageDomainTransfer } from '../app/Billing/domain-transfer-handlers'
 import { acceptMailboxInvitation, manageMailboxInvitations, receivedMailboxInvitations } from '../app/Billing/mailbox-invitation-handlers'
 import { billingStatus, openBillingPortal, openPaidWebmail, provisionPaidMailbox, startCheckout } from '../app/Billing/handlers'
-import { inspectBillingPayment, refundBillingPayment } from '../app/Billing/operator-handlers'
+import { decideBillingDispute, inspectBillingPayment, refundBillingPayment } from '../app/Billing/operator-handlers'
 import { reconcileStripeBilling } from '../app/Billing/webhook'
 import { recordGuideOpen } from '../app/Measurement/guide'
 import { hostedOperationsHealth } from '../app/Operations/health'
@@ -34,6 +34,7 @@ route.get('/hello', () => response.text('hello world'))
 route.get('/operations/health', hostedOperationsHealth).rateLimit(20, 'minute')
 route.post('/operations/billing/payment', inspectBillingPayment).middleware('auth').middleware('verified').rateLimit(15, 'minute')
 route.post('/operations/billing/refund', refundBillingPayment).middleware('auth').middleware('verified').rateLimit(10, 'minute')
+route.post('/operations/billing/dispute', decideBillingDispute).middleware('auth').middleware('verified').rateLimit(10, 'minute')
 route.post('/measurement/self-host-guide', recordGuideOpen).parseBody(false).skipCsrf().rateLimit(30, 'minute')
 route.get('/signup', () => new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } }))
 route.post('/signup', startFreeSignup).rateLimit(12, 'minute')

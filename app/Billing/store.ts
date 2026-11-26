@@ -51,6 +51,32 @@ export interface RefundOperation {
 
 type NewRefundOperation = Omit<RefundOperation, 'checked_at' | 'refund' | 'status'>
 
+export interface DisputeDecision {
+  id: string
+  account: string
+  operator: string
+  invoice: string
+  charge: string
+  dispute: string
+  action: 'submit_evidence' | 'accept'
+  reason: string
+  evidence_digest: string | null
+  created_at: number
+  completed_at: number | null
+  status: string | null
+}
+
+type NewDisputeDecision = Omit<DisputeDecision, 'completed_at' | 'status'>
+
+export interface DisputeEvent {
+  id: string
+  dispute: string
+  charge: string
+  kind: string
+  status: string
+  occurred_at: number
+}
+
 interface PaidMailbox {
   id: string
   account: string
@@ -219,6 +245,30 @@ export class BillingStore {
       CREATE UNIQUE INDEX IF NOT EXISTS billing_refund_pending_charge ON billing_refund_operation (charge)
         WHERE refund IS NULL AND status IS NULL;
       CREATE INDEX IF NOT EXISTS billing_refund_charge_audit ON billing_refund_operation (account, invoice, charge, created_at);
+      CREATE TABLE IF NOT EXISTS billing_dispute_decision (
+        id TEXT PRIMARY KEY,
+        account TEXT NOT NULL,
+        operator TEXT NOT NULL,
+        invoice TEXT NOT NULL,
+        charge TEXT NOT NULL,
+        dispute TEXT NOT NULL UNIQUE,
+        action TEXT NOT NULL CHECK (action IN ('submit_evidence', 'accept')),
+        reason TEXT NOT NULL,
+        evidence_digest TEXT,
+        created_at INTEGER NOT NULL,
+        completed_at INTEGER,
+        status TEXT
+      );
+      CREATE INDEX IF NOT EXISTS billing_dispute_charge_audit ON billing_dispute_decision (account, invoice, charge, created_at);
+      CREATE TABLE IF NOT EXISTS billing_dispute_event (
+        id TEXT PRIMARY KEY,
+        dispute TEXT NOT NULL,
+        charge TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        occurred_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS billing_dispute_event_case ON billing_dispute_event (dispute, occurred_at);
       CREATE TABLE IF NOT EXISTS billing_product_milestones (
         event TEXT NOT NULL CHECK (event IN ('paid_checkout_verified', 'domain_dns_ready')),
         subject TEXT NOT NULL,
@@ -422,6 +472,51 @@ export class BillingStore {
       WHERE id = ? AND (refund = ? OR (refund IS NULL AND status IS NULL))
     `, [refund, status, now, id, refund])
     return this.refundOperation(id)!
+  }
+
+  disputeDecision(id: string): DisputeDecision | null {
+    return this.db.query<DisputeDecision, [string]>('SELECT * FROM billing_dispute_decision WHERE id = ?').get(id)
+  }
+
+  disputeAudit(account: string, invoice: string, charge: string): DisputeDecision[] {
+    return this.db.query<DisputeDecision, [string, string, string]>(`
+      SELECT * FROM billing_dispute_decision WHERE account = ? AND invoice = ? AND charge = ?
+      ORDER BY created_at DESC, id LIMIT 50
+    `).all(account, invoice, charge)
+  }
+
+  reserveDisputeDecision(decision: NewDisputeDecision): DisputeDecision | null {
+    return this.db.transaction(() => {
+      this.db.run(`
+        INSERT INTO billing_dispute_decision (id, account, operator, invoice, charge, dispute, action, reason, evidence_digest, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+      `, [decision.id, decision.account, decision.operator, decision.invoice, decision.charge, decision.dispute, decision.action,
+        decision.reason, decision.evidence_digest, decision.created_at])
+      return this.disputeDecision(decision.id)
+    }).immediate()
+  }
+
+  completeDisputeDecision(id: string, status: string, now: number): DisputeDecision {
+    this.db.run('UPDATE billing_dispute_decision SET status = ?, completed_at = ? WHERE id = ? AND completed_at IS NULL', [status, now, id])
+    return this.disputeDecision(id)!
+  }
+
+  recordDisputeEvent(event: DisputeEvent): void {
+    this.db.run(`
+      INSERT INTO billing_dispute_event (id, dispute, charge, kind, status, occurred_at)
+      SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (
+        SELECT 1 FROM billing_dispute_decision WHERE dispute = ? AND charge = ?
+      ) ON CONFLICT(id) DO NOTHING
+    `, [event.id, event.dispute, event.charge, event.kind, event.status, event.occurred_at, event.dispute, event.charge])
+  }
+
+  disputeEvents(account: string, invoice: string, charge: string): DisputeEvent[] {
+    return this.db.query<DisputeEvent, [string, string, string]>(`
+      SELECT e.* FROM billing_dispute_event e JOIN billing_dispute_decision d
+        ON d.dispute = e.dispute AND d.charge = e.charge
+      WHERE d.account = ? AND d.invoice = ? AND d.charge = ?
+      ORDER BY e.occurred_at DESC, e.id LIMIT 50
+    `).all(account, invoice, charge)
   }
 
   hasPaidSeats(account: string, now: number): boolean {
