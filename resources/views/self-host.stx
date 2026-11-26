@@ -25,7 +25,7 @@ onMount(() => {
 
   <section class="guide-section" aria-labelledby="try-locally">
     <h2 id="try-locally">Try Mail locally</h2>
-    <p>Install <a class="mail-text-link" href="https://bun.sh/">Bun</a>, then run these commands in Bash on macOS or Linux. The commands choose the Mail binary for your machine and start webmail with a disposable local mailbox.</p>
+    <p>Use macOS 15 or later, or Linux with glibc 2.28 or later, on Arm or x86-64. Install <a class="mail-text-link" href="https://bun.sh/">Bun</a>, then run these commands in Bash to start webmail with a disposable local mailbox.</p>
     <pre tabindex="0" role="region" aria-label="Commands to try Mail locally"><code>(
   set -e
   case "$(uname -s):$(uname -m)" in
