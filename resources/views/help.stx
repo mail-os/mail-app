@@ -45,6 +45,15 @@ const deliveryUrl = inbox ? inbox + '/status' : ''
         </dd>
       </div>
     @endif
+    @if(hostedLinks.support)
+      <div>
+        <dt>Get help with hosted Mail</dt>
+        <dd>
+          <p>Contact the Mail team privately about account access, billing, delivery, or exporting or deleting your account.</p>
+          <a class="mail-text-link" href="{{ hostedLinks.support }}">Contact hosted Mail support <span aria-hidden="true">→</span></a>
+        </dd>
+      </div>
+    @endif
   </dl>
 
   <section class="guide-section" aria-labelledby="questions">

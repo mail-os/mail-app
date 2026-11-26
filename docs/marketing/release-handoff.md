@@ -47,6 +47,8 @@ Try Mail with a team domain in the invited pilot. Bring a domain you can use for
 | Resolve a private hosted account, billing, export, or deletion request | Hosted support destination | Confirm the monitored destination and the owning team. Test a handoff with a disposable hosted account before rollout. [Hosted operations](https://github.com/mail-os/mail/issues/64) · [Support and policy readiness](https://github.com/mail-os/mail/issues/174) |
 | Read the privacy and service policies | Mail-specific policy destinations | Obtain approved pages and check their links from signup, hosting and the site footer. [Policy readiness](https://github.com/mail-os/mail/issues/174) |
 
+Set `MAIL_HOSTED_SUPPORT_URL`, `MAIL_HOSTED_PRIVACY_URL`, and `MAIL_HOSTED_TERMS_URL` to their approved public HTTPS destinations. The support destination should provide a private contact form or sign-in. Each link appears when its destination is configured.
+
 Ask for the environment, affected action, and time of failure when handling a hosted case. Use the hosted operator diagnostics for provisioning, delivery, and recovery. Route duplicate charges or mismatched mailbox capacity to the billing owner. Escalate accepted mail loss, account isolation failures, and sustained delivery alerts through the pilot incident process. [Hosted operator diagnostics](../staging-deployment.md#hosted-mailbox-diagnostics) · [Invited pilot](https://github.com/mail-os/mail/issues/83)
 
 ## Local verification
