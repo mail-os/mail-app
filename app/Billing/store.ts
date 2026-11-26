@@ -77,6 +77,41 @@ export interface DisputeEvent {
   occurred_at: number
 }
 
+export interface SeatRenewalDecision {
+  id: string
+  account: string
+  operator: string
+  review: string
+  renew: string[]
+  reason: string
+}
+
+interface SeatReviewMailbox {
+  id: string
+  mailbox: string
+  provisioned_at: number | null
+  lease_id: string | null
+  service_until: number | null
+  read_until: number | null
+  pending_access_service_until: number | null
+  pending_access_read_until: number | null
+  retirement_locked: number
+}
+
+interface SeatReviewReceipt {
+  id: string
+  account: string
+  operator: string
+  review: string
+  entitlement_revision: number
+  invoice: string
+  seats: number
+  reason: string
+  renew: string
+  mailboxes: string
+  applied_at: number
+}
+
 interface PaidMailbox {
   id: string
   account: string
@@ -111,6 +146,8 @@ interface MailboxAccessUpdate {
   mailbox: string
   account: string
   paid_through: number
+  pending_access_service_until: number | null
+  pending_access_read_until: number | null
 }
 
 type MailboxReservation = { result: 'ready', assignment: PaidMailbox }
@@ -151,6 +188,7 @@ export interface DomainTransfer {
 }
 
 export interface TransferMailbox {
+  renewal_decision: string | null
   id: string
   account: string
   mailbox: string
@@ -223,6 +261,19 @@ export class BillingStore {
         seats INTEGER NOT NULL DEFAULT 0,
         paid_through INTEGER NOT NULL DEFAULT 0,
         review_from INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS billing_seat_review (
+        id TEXT PRIMARY KEY,
+        account TEXT NOT NULL,
+        operator TEXT NOT NULL,
+        review TEXT NOT NULL,
+        entitlement_revision INTEGER NOT NULL,
+        invoice TEXT NOT NULL,
+        seats INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        renew TEXT NOT NULL,
+        mailboxes TEXT NOT NULL,
+        applied_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS billing_paid_subscription (
         account TEXT NOT NULL,
@@ -375,6 +426,7 @@ export class BillingStore {
       }
       const mailboxChanges = {
         retained_access: 'INTEGER NOT NULL DEFAULT 0',
+        renewal_decision: 'TEXT',
         pending_access_service_until: 'INTEGER',
         pending_access_read_until: 'INTEGER',
       }
@@ -439,13 +491,72 @@ export class BillingStore {
     return this.db.query<Entitlement, [string]>(`
       SELECT account, revision, subscription, invoice, seats, paid_through,
         CASE WHEN review_from IS NOT NULL
-          AND (SELECT count(*) FROM billing_mailbox WHERE account = e.account) > e.seats THEN review_from END AS review_from
+          AND (SELECT count(*) FROM billing_mailbox WHERE account = e.account AND renewal_decision IS NULL) > e.seats THEN review_from END AS review_from
       FROM billing_entitlement e WHERE account = ?
     `).get(account)
   }
 
   private assignedMailboxCount(account: string): number {
-    return this.db.query<{ count: number }, [string]>('SELECT count(*) AS count FROM billing_mailbox WHERE account = ?').get(account)!.count
+    return this.db.query<{ count: number }, [string]>('SELECT count(*) AS count FROM billing_mailbox WHERE account = ? AND renewal_decision IS NULL').get(account)!.count
+  }
+
+  seatReview(account: string, now: number) {
+    return this.db.transaction(() => {
+      const entitlement = this.entitlement(account)
+      const customer = this.customer(account)?.customer
+      if (!customer || !entitlement?.invoice || !entitlement.subscription || !entitlement.review_from
+        || entitlement.paid_through <= now || entitlement.seats < 1)
+        return null
+      const roster = this.db.query<SeatReviewMailbox, [string]>(`
+        SELECT id, mailbox, provisioned_at, lease_id, service_until, read_until,
+          pending_access_service_until, pending_access_read_until,
+          EXISTS (SELECT 1 FROM billing_domain_retirement
+            WHERE name = substr(m.mailbox, instr(m.mailbox, '@') + 1) AND locked_at IS NOT NULL AND completed_at IS NULL) AS retirement_locked
+        FROM billing_mailbox m WHERE account = ? AND renewal_decision IS NULL ORDER BY id
+      `).all(account)
+      const unsettledBilling = Boolean(this.db.query(
+        'SELECT 1 FROM billing_event WHERE customer = ? AND processed_at IS NULL LIMIT 1',
+      ).get(customer))
+      const unsettledMailboxes = roster.some(row => row.provisioned_at === null || row.lease_id !== null || row.retirement_locked
+        || row.pending_access_service_until !== null || row.pending_access_read_until !== null
+        || row.service_until === null || row.service_until <= 0 || row.read_until === null || row.read_until < row.service_until)
+      const review = createHash('sha256').update(JSON.stringify([account, customer, entitlement, roster])).digest('hex')
+      return { entitlement, customer, review, blocked: unsettledBilling || unsettledMailboxes,
+        mailboxes: roster.map(({ id, mailbox, service_until, read_until }) => ({ id, mailbox, service_until, read_until })) }
+    })()
+  }
+
+  seatReviewReceipt(id: string): SeatReviewReceipt | null {
+    return this.db.query<SeatReviewReceipt, [string]>('SELECT * FROM billing_seat_review WHERE id = ?').get(id)
+  }
+
+  approveSeatReview(decision: SeatRenewalDecision, now: number): SeatReviewReceipt | null {
+    return this.db.transaction(() => {
+      const renew = JSON.stringify([...decision.renew].sort())
+      const previous = this.seatReviewReceipt(decision.id)
+      if (previous)
+        return previous.account === decision.account && previous.operator === decision.operator && previous.review === decision.review
+          && previous.reason === decision.reason && previous.renew === renew ? previous : null
+      const state = this.seatReview(decision.account, now)
+      if (!state || state.blocked || state.review !== decision.review || decision.renew.length !== state.entitlement.seats)
+        return null
+      const selected = new Set(decision.renew)
+      if (selected.size !== decision.renew.length || state.mailboxes.filter(row => selected.has(row.id)).length !== selected.size)
+        return null
+      const mailboxes = state.mailboxes.map(row => ({ ...row, renew: selected.has(row.id) }))
+      const receipt = this.db.query<SeatReviewReceipt, [string, string, string, string, number, string, number, string, string, string, number]>(`
+        INSERT INTO billing_seat_review
+          (id, account, operator, review, entitlement_revision, invoice, seats, reason, renew, mailboxes, applied_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
+      `).get(decision.id, decision.account, decision.operator, decision.review, state.entitlement.revision, state.entitlement.invoice!,
+        state.entitlement.seats, decision.reason, renew, JSON.stringify(mailboxes), now)!
+      for (const row of mailboxes) {
+        if (!row.renew)
+          this.db.run('UPDATE billing_mailbox SET renewal_decision = ? WHERE id = ? AND account = ?', [decision.id, row.id, decision.account])
+      }
+      this.db.run('UPDATE billing_entitlement SET review_from = NULL WHERE account = ?', [decision.account])
+      return receipt
+    }).immediate()
   }
 
   ownsPaidSubscription(account: string, subscription: string): boolean {
@@ -787,7 +898,7 @@ export class BillingStore {
 
   transferMailboxes(name: string): TransferMailbox[] {
     return this.db.query<TransferMailbox, [string]>(`
-      SELECT id, account, mailbox, provisioned_at, lease_id, pending_access_service_until, service_until, read_until
+      SELECT id, account, mailbox, provisioned_at, lease_id, pending_access_service_until, service_until, read_until, renewal_decision
       FROM billing_mailbox WHERE substr(mailbox, instr(mailbox, '@') + 1) = ? ORDER BY mailbox
     `).all(name)
   }
@@ -821,7 +932,7 @@ export class BillingStore {
         throw new Error('The mailbox inventory changed during preflight.')
       const capacity = this.entitlement(recipient)
       const assigned = this.assignedMailboxCount(recipient)
-      if (!capacity || capacity.paid_through <= now || assigned + assignments.length > capacity.seats)
+      if (!capacity || capacity.paid_through <= now || assigned + assignments.filter(row => row.renewal_decision === null).length > capacity.seats)
         throw new Error('The recipient does not have enough active paid seats.')
       if (capacity.paid_through !== coverage.paidThrough)
         throw new Error('The recipient subscription changed during preflight.')
@@ -840,10 +951,23 @@ export class BillingStore {
     }).immediate()
   }
 
-  mailboxes(account: string): Array<{ mailbox: string, provisioned_at: number | null }> {
-    return this.db.query<{ mailbox: string, provisioned_at: number | null }, [string]>(`
-      SELECT mailbox, provisioned_at FROM billing_mailbox WHERE account = ? ORDER BY mailbox
-    `).all(account)
+  mailboxes(account: string): Array<{
+    mailbox: string
+    provisioned_at: number | null
+    accessEnds?: { service_until: number | null, read_until: number | null }
+  }> {
+    return this.db.query<{
+      mailbox: string
+      provisioned_at: number | null
+      renewal_decision: string | null
+      service_until: number | null
+      read_until: number | null
+    }, [string]>(`
+      SELECT mailbox, provisioned_at, renewal_decision, service_until, read_until
+      FROM billing_mailbox WHERE account = ? ORDER BY mailbox
+    `).all(account).map(({ renewal_decision, service_until, read_until, ...mailbox }) => renewal_decision
+      ? { ...mailbox, accessEnds: { service_until, read_until } }
+      : mailbox)
   }
 
   signInMailbox(account: string, mailbox: string): { id: string } | null {
@@ -975,7 +1099,7 @@ export class BillingStore {
       AND EXISTS (
         SELECT 1 FROM billing_entitlement AS entitlement
         WHERE entitlement.account = target.account AND entitlement.paid_through > ?
-        AND (SELECT count(*) FROM billing_mailbox WHERE account = target.account) <= entitlement.seats
+        AND (SELECT count(*) FROM billing_mailbox WHERE account = target.account AND renewal_decision IS NULL) <= entitlement.seats
       )
       RETURNING (SELECT paid_through FROM billing_entitlement WHERE account = billing_mailbox.account) AS paid_through
     `).get(id, lease, now, now)
@@ -984,13 +1108,18 @@ export class BillingStore {
 
   pendingMailboxAccess(grace: number, exportPeriod: number, retryThrough: number, limit: number): MailboxAccessUpdate[] {
     return this.db.query<MailboxAccessUpdate, [number, number, number, number, number]>(`
-      SELECT target.id, target.mailbox, target.account, entitlement.paid_through
+      SELECT target.id, target.mailbox, target.account, entitlement.paid_through,
+        target.pending_access_service_until, target.pending_access_read_until
       FROM billing_mailbox AS target JOIN billing_entitlement AS entitlement ON entitlement.account = target.account
-      WHERE target.provisioned_at IS NOT NULL AND entitlement.paid_through > 0
+      WHERE target.provisioned_at IS NOT NULL AND target.renewal_decision IS NULL AND entitlement.paid_through > 0
       AND COALESCE(target.last_access_attempt, 0) <= ?
-      AND (COALESCE(target.service_until, 0) < entitlement.paid_through + ?
-        OR COALESCE(target.read_until, 0) < entitlement.paid_through + ? + ? OR target.pending_access_service_until IS NOT NULL)
-      AND (SELECT count(*) FROM billing_mailbox WHERE account = target.account) <= entitlement.seats
+      AND (
+        target.pending_access_service_until IS NOT NULL OR (
+          (COALESCE(target.service_until, 0) < entitlement.paid_through + ?
+            OR COALESCE(target.read_until, 0) < entitlement.paid_through + ? + ?)
+          AND (SELECT count(*) FROM billing_mailbox WHERE account = target.account AND renewal_decision IS NULL) <= entitlement.seats
+        )
+      )
       AND NOT EXISTS (SELECT 1 FROM billing_domain_retirement WHERE name=substr(target.mailbox,instr(target.mailbox,'@')+1) AND locked_at IS NOT NULL AND completed_at IS NULL)
       ORDER BY COALESCE(target.last_access_attempt, 0), target.id LIMIT ?
     `).all(retryThrough, grace, grace, exportPeriod, limit)
@@ -999,23 +1128,25 @@ export class BillingStore {
   claimMailboxAccess(id: string, account: string, retryThrough: number, now: number): boolean {
     return this.db.run(`
       UPDATE billing_mailbox SET last_access_attempt = ?
-      WHERE id = ? AND account = ? AND COALESCE(last_access_attempt, 0) <= ?
+      WHERE id = ? AND account = ? AND renewal_decision IS NULL AND COALESCE(last_access_attempt, 0) <= ?
     `, [now, id, account, retryThrough]).changes > 0
   }
 
-  beginMailboxAccessWrite(id: string, account: string, paidThrough: number, window: MailboxAccessWindow): boolean {
+  beginMailboxAccessWrite(id: string, account: string, paidThrough: number, window: MailboxAccessWindow, pending?: MailboxAccessWindow): boolean {
     // Record the upper bound before the native call. An unknown reply leaves it
     // in the ledger until Mail confirms a window at least as long.
     return this.db.run(`
       UPDATE billing_mailbox AS target
-      SET pending_access_service_until = MAX(COALESCE(pending_access_service_until, 0), ?),
-          pending_access_read_until = MAX(COALESCE(pending_access_read_until, 0), ?)
-      WHERE target.id = ? AND target.account = ? AND EXISTS (
-        SELECT 1 FROM billing_entitlement AS e WHERE e.account = target.account AND e.paid_through = ?
-        AND (SELECT count(*) FROM billing_mailbox WHERE account = e.account) <= e.seats
+      SET pending_access_service_until = MAX(COALESCE(pending_access_service_until, 0), ?1),
+          pending_access_read_until = MAX(COALESCE(pending_access_read_until, 0), ?2)
+      WHERE target.id = ?3 AND target.account = ?4 AND target.renewal_decision IS NULL AND (
+        (target.pending_access_service_until = ?6 AND target.pending_access_read_until = ?7) OR EXISTS (
+          SELECT 1 FROM billing_entitlement AS e WHERE e.account = target.account AND e.paid_through = ?5
+          AND (SELECT count(*) FROM billing_mailbox WHERE account = e.account AND renewal_decision IS NULL) <= e.seats
+        )
       )
       AND NOT EXISTS (SELECT 1 FROM billing_domain_retirement WHERE name=substr(target.mailbox,instr(target.mailbox,'@')+1) AND locked_at IS NOT NULL AND completed_at IS NULL)
-    `, [window.service_until, window.read_until, id, account, paidThrough]).changes > 0
+    `, [window.service_until, window.read_until, id, account, paidThrough, pending?.service_until ?? null, pending?.read_until ?? null]).changes > 0
   }
 
   recordMailboxAccess(id: string, account: string, window: MailboxAccessWindow): void {

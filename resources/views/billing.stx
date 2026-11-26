@@ -48,8 +48,12 @@ const domainSetupEnabled = Boolean(billingConfig && hostedDomainSetupConfig(bill
     const webmailExchange = state('')
     const webmailProof = state('')
     const availableSeats = state(0)
-    const mailboxes = state<Array<{ mailbox: string, status: 'pending' | 'ready' }>>([])
-    const otherMailboxes = derived(() => mailboxes().filter(entry => !webmailMailboxes().includes(entry.mailbox)))
+    const mailboxes = state<Array<{
+      mailbox: string
+      status: 'pending' | 'ready'
+      accessEnds?: { service_until: number, read_until: number }
+    }>>([])
+    const otherMailboxes = derived(() => mailboxes().filter(entry => entry.accessEnds || !webmailMailboxes().includes(entry.mailbox)))
     const mailboxName = state('')
     const mailboxPassword = state('')
     const mailboxBusy = state(false)
@@ -57,6 +61,10 @@ const domainSetupEnabled = Boolean(billingConfig && hostedDomainSetupConfig(bill
     const mailboxNotice = state('')
     const canCreateMailbox = derived(() => availableSeats() > 0 || mailboxes().some(mailbox => mailbox.status === 'pending'))
     const hasReadyMailbox = derived(() => mailboxes().some(mailbox => mailbox.status === 'ready'))
+
+    function accessDeadline(seconds: number) {
+      return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(seconds * 1000)
+    }
 
     async function loadBilling() {
       try {
@@ -244,6 +252,11 @@ const domainSetupEnabled = Boolean(billingConfig && hostedDomainSetupConfig(bill
         <li :for="entry in otherMailboxes" :key="entry.mailbox">
           <span :text="entry.mailbox"></span>
           <span :if="entry.status === 'pending'"> · Setup pending</span>
+          <template :if="entry.accessEnds">
+            <small class="block" :text="'Service ends ' + accessDeadline(entry.accessEnds.service_until)"></small>
+            <small :if="entry.accessEnds.read_until > entry.accessEnds.service_until" class="block"
+              :text="'Read-only access ends ' + accessDeadline(entry.accessEnds.read_until)"></small>
+          </template>
         </li>
       </ul>
       <p :if="mailboxError" class="signup-error" role="alert" :text="mailboxError"></p>

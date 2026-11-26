@@ -31,7 +31,8 @@ export async function synchronizePaidMailboxAccess(): Promise<number> {
     throw new Error('The installed Mail SDK does not support mailbox access deadlines.')
 
   let deferred = 0
-  for (const { id, mailbox, account, paid_through } of updates) {
+  for (const update of updates) {
+    const { id, mailbox, account, paid_through, pending_access_service_until, pending_access_read_until } = update
     if (!db.claimMailboxAccess(id, account, retryThrough, Math.floor(Date.now() / 1000)))
       continue
     try {
@@ -39,14 +40,17 @@ export async function synchronizePaidMailboxAccess(): Promise<number> {
       if (observed.mailbox !== mailbox || !Number.isSafeInteger(observed.revision) || observed.revision < 1)
         throw new Error('The provisioning service returned an incompatible mailbox state.')
 
-      const requested = paidMailboxWindow(billing, paid_through)
+      const pending = pending_access_service_until !== null && pending_access_read_until !== null
+        ? { service_until: pending_access_service_until, read_until: pending_access_read_until }
+        : undefined
+      const requested = pending ?? paidMailboxWindow(billing, paid_through)
       const current = observed.access_window
       const window = {
         service_until: Math.max(requested.service_until, current?.service_until ?? 0),
         read_until: Math.max(requested.read_until, current?.read_until ?? 0),
       }
       if (current?.service_until !== window.service_until || current.read_until !== window.read_until) {
-        if (!db.beginMailboxAccessWrite(id, account, paid_through, window))
+        if (!db.beginMailboxAccessWrite(id, account, paid_through, window, pending))
           continue
         const revision = observed.revision + 1
         const updated = await client.applyAccess({ mailbox, actor: id, operation_id: randomUUID(), revision, access_window: window })

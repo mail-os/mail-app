@@ -41,6 +41,20 @@ export function checkHostedRecovery(snapshots: RecoverySnapshots, paidDomain: st
       throw new Error(`SQLite verification failed for ${store}.`)
   }
 
+  const hasRenewalDecisions = db.query<{ name: string }, []>('PRAGMA billing.table_info(billing_mailbox)').all()
+    .some(column => column.name === 'renewal_decision')
+  const renewalSeat = hasRenewalDecisions ? 'AND renewal_decision IS NULL' : ''
+  const renewalReceiptCheck = hasRenewalDecisions ? `
+    UNION ALL
+    SELECT 'paid_renewal_decision_missing_or_changed', b.mailbox FROM billing.billing_mailbox b
+    WHERE b.renewal_decision IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM billing.billing_seat_review r, json_each(r.mailboxes) m
+      WHERE r.id = b.renewal_decision AND json_extract(m.value, '$.id') = b.id
+        AND json_extract(m.value, '$.mailbox') = b.mailbox AND json_extract(m.value, '$.renew') = 0
+        AND json_extract(m.value, '$.service_until') = b.service_until
+        AND json_extract(m.value, '$.read_until') = b.read_until
+    )
+  ` : ''
   const discrepancies = db.query<Discrepancy, [string]>(`
     WITH expected AS (
       SELECT mailbox, id AS actor FROM signup.free_signups WHERE state = 'active'
@@ -130,7 +144,7 @@ export function checkHostedRecovery(snapshots: RecoverySnapshots, paidDomain: st
     )
     UNION ALL
     SELECT 'billing_entitlement_needs_review', e.account FROM billing.billing_entitlement e WHERE e.review_from IS NOT NULL
-      AND (SELECT count(*) FROM billing.billing_mailbox WHERE account = e.account) > e.seats
+      AND (SELECT count(*) FROM billing.billing_mailbox WHERE account = e.account ${renewalSeat}) > e.seats
     UNION ALL
     SELECT 'paid_custom_domain_owner_mismatch', b.mailbox FROM billing.billing_mailbox b
     WHERE substr(b.mailbox, instr(b.mailbox, '@') + 1) <> ?
@@ -139,6 +153,7 @@ export function checkHostedRecovery(snapshots: RecoverySnapshots, paidDomain: st
         WHERE c.name = substr(b.mailbox, instr(b.mailbox, '@') + 1)
           AND c.account = b.account AND c.verified_at IS NOT NULL
       )
+    ${renewalReceiptCheck}
     ORDER BY "check", subject
   `).all(paidDomain)
 

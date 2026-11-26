@@ -12,7 +12,12 @@ const comparisons = [
   },
   {
     check: 'paid_mailbox_assignment', store: 'billing',
-    select: (db: string) => `SELECT mailbox AS subject, id, account, provisioned_at FROM ${db}.billing_mailbox`,
+    select: (db: string) => `SELECT mailbox AS subject, id, account, provisioned_at, renewal_decision FROM ${db}_assignments`,
+  },
+  {
+    check: 'paid_seat_review_receipt', store: 'billing',
+    select: (db: string) => `SELECT id AS subject, account, operator, review, entitlement_revision, invoice, seats,
+      reason, renew, mailboxes, applied_at FROM ${db}_seat_reviews`,
   },
   {
     check: 'verified_domain_owner', store: 'billing',
@@ -86,6 +91,15 @@ export async function checkRecoveryAuthority(candidateDirectory: string, referen
         const uri = pathToFileURL(files[store]).href + '?mode=ro&immutable=1'
         db.run(`ATTACH DATABASE ? AS ${prefix}_${store}`, [uri])
       }
+      const billing = `${prefix}_billing`
+      const hasRenewalDecisions = db.query<{ name: string }, []>(`PRAGMA ${billing}.table_info(billing_mailbox)`).all()
+        .some(column => column.name === 'renewal_decision')
+      db.exec(`CREATE TEMP VIEW ${billing}_assignments AS SELECT mailbox, id, account, provisioned_at,
+        ${hasRenewalDecisions ? 'renewal_decision' : 'NULL AS renewal_decision'} FROM ${billing}.billing_mailbox`)
+      db.exec(`CREATE TEMP VIEW ${billing}_seat_reviews AS ${hasRenewalDecisions
+        ? `SELECT * FROM ${billing}.billing_seat_review`
+        : `SELECT NULL AS id, NULL AS account, NULL AS operator, NULL AS review, NULL AS entitlement_revision,
+          NULL AS invoice, NULL AS seats, NULL AS reason, NULL AS renew, NULL AS mailboxes, NULL AS applied_at WHERE 0`}`)
     }
 
     const discrepancies = comparisons.flatMap(({ check, store, select }) => {

@@ -359,3 +359,14 @@ current status from Stripe. Keep the operation ID and exact evidence for a retry
 allows one final decision for each dispute and applies a provider idempotency
 key. If an old operation is unresolved, inspect it in Stripe before further
 action. Existing paid mailbox access is preserved while the case is reviewed.
+
+
+### Approve a paid seat reduction
+
+Use an allowlisted billing operator account and obtain approval for the renewed mailbox roster from the account owner. Send `{ "account": "ACCOUNT_UUID" }` to `POST /api/operations/billing/seat-review`. The reply lists the current paid capacity, review fingerprint, mailbox assignment IDs, and each mailbox’s service and read-only deadlines. Resolve unsettled provider events and pending mailbox changes before approving a blocked review.
+
+Send the same `account`, returned `review` fingerprint, a new `operation` UUID, the exact assignment IDs to keep in `renew`, a short `reason`, and `confirm: true` to `POST /api/operations/billing/seat-review/apply`. Select one mailbox per paid seat. Mail checks the Stripe sandbox invoice and current native mailbox bindings before committing the review. A changed invoice, roster, or access window returns 409. Inspect again before sending a new decision.
+
+Keep the response and request ID in the private operator record. The original operator can repeat the same request after a lost reply. The audit records the operator, invoice, reviewed revision, disposition and earned deadlines for each mailbox. Mail continues renewing the approved mailboxes. The other mailboxes keep their current access through their recorded deadlines, and the addresses remain reserved. Later invoices can provide additional available seats. Previously reviewed mailboxes retain their recorded end dates.
+
+Seal a fresh paired checkpoint and compare a restored copy with a separately retained reference. The authority comparison includes the renewal decisions and their audit receipts.
