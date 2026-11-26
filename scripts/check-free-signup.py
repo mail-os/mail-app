@@ -148,7 +148,14 @@ def fixture_proxy(port, upstream_port, *, tls=None, drop_reply=None):
             thread.join()
 
 
-def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None):
+def copy_signup_database(source, destination):
+    with (closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as original,
+          closing(sqlite3.connect(destination)) as restored):
+        original.backup(restored)
+        assert restored.execute("PRAGMA quick_check").fetchone() == ("ok",)
+
+
+def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None, restore_signup=False):
     mail_smtp, inbox_port, private_port, submission, catch_smtp, catch_submission, front_port, api_port, backend_port, proxy_port, smtps_port, private_proxy_port = ports(12)
     front = f"http://127.0.0.1:{front_port}"
     inbox = f"https://localhost:{inbox_port}" if handoff else f"http://127.0.0.1:{inbox_port}"
@@ -185,6 +192,8 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None)
     catch_env = dict(common, SMTP_HOSTNAME="localhost", SMTP_CATCH_ALL="true", SMTP_CATCH_ALL_MAILBOX="dev",
                      SMTP_ENABLE_WEBMAIL="false", SUBMISSION_PORT=catch_submission)
     lost_reply = sandbox / "lost-provisioning-reply"
+    signup_database = sandbox / "signups.db"
+    signup_checkpoint = sandbox / "signup-checkpoint.db"
     private_proxy = fixture_proxy(private_proxy_port, private_port, drop_reply=lost_reply)
     app_env = dict(os.environ, APP_ENV="development", APP_URL=origin, APP_KEY=secrets.token_hex(32),
                    PORT=front_port, PORT_API=api_port, PORT_BACKEND=backend_port,
@@ -193,7 +202,7 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None)
                    STACKS_DEFAULT_ROUTES="none", MAIL_FREE_SIGNUP_ENABLED="true",
                    MAIL_PRODUCT_PATH="/",
                    MAIL_FREE_SIGNUP_DOMAIN=domain, MAIL_FREE_SIGNUP_ORIGIN=origin,
-                   MAIL_FREE_SIGNUP_DB=str(sandbox / "signups.db"), MAIL_FREE_SIGNUP_QUOTA_BYTES="10485760",
+                   MAIL_FREE_SIGNUP_DB=str(signup_database), MAIL_FREE_SIGNUP_QUOTA_BYTES="10485760",
                    MAIL_FREE_SIGNUP_SEND_RECIPIENTS_PER_DAY="1",
                    MAIL_PROVISIONING_URL=f"http://127.0.0.1:{private_proxy_port}", MAIL_PROVISIONING_TOKEN=token,
                    MAIL_WEBMAIL_ORIGIN=inbox,
@@ -342,6 +351,13 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None)
                 messages = sorted(path.glob("*"))
                 assert len(messages) == 1, messages
                 code = verification_code(recovery)
+                if restore_signup:
+                    copy_signup_database(signup_database, signup_checkpoint)
+                    with closing(sqlite3.connect(signup_checkpoint)) as restored:
+                        signup_operation, state = restored.execute(
+                            "SELECT id, state FROM free_signups WHERE mailbox=?", (mailbox,),
+                        ).fetchone()
+                    assert state == "pending"
                 assert call(origin + "/api/signup", signup, app_headers)[0] == 202
                 assert call(origin + "/api/signup", {"name": "another", "recovery": recovery}, app_headers)[0] == 202
                 assert len(list(path.glob("*"))) == 1
@@ -372,6 +388,10 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None)
         # private API and complete activation without starting a second operation.
         activate = origin + "/api/signup/activate"
         app_env["MAIL_PRODUCT_PATH"] = "/product"
+        if restore_signup:
+            restored_signup = sandbox / "restored-signup.db"
+            copy_signup_database(signup_checkpoint, restored_signup)
+            app_env["MAIL_FREE_SIGNUP_DB"] = str(restored_signup)
         with (process(serve + ["--disable-tls", "--port", catch_smtp, "--disable-auth"], catch_work, catch_env, sandbox / "catcher-restarted.log"),
               process(app_command, ROOT, app_env, sandbox / "app-restarted.log") as app):
             ready(app, front + "/api/hello")
@@ -454,6 +474,16 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None)
         with sqlite3.connect(mail_work / "smtp.db") as db:
             assert db.execute("SELECT count(*) FROM users").fetchone() == (2 if handoff else 1,)
             actor, = db.execute("SELECT actor FROM provisioned_mailboxes WHERE mailbox=?", (mailbox,)).fetchone()
+            if restore_signup:
+                assert actor == signup_operation
+                assert db.execute(
+                    "SELECT operation_id, revision FROM provisioning_operations WHERE mailbox=?", (mailbox,),
+                ).fetchall() == [(signup_operation, 1)]
+        if restore_signup:
+            with closing(sqlite3.connect(restored_signup)) as ledger:
+                assert ledger.execute(
+                    "SELECT state FROM free_signups WHERE id=?", (signup_operation,),
+                ).fetchone() == ("active",)
         status, _, seen = call(private + f"/provisioning/v1/mailbox?mailbox={mailbox}&actor={actor}", headers=private_headers)
         assert status == 200 and json.loads(seen).get("quota_bytes") == 10485760
         assert json.loads(seen)["send_recipients_per_day"] == 1
@@ -470,6 +500,20 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None)
         assert call(private + "/provisioning/v1/mailbox", suspend, private_headers)[0] == 200
         assert call(inbox + "/webmail/auth/me", headers=session)[0] == 401
         assert call(inbox + "/webmail/auth/login", {"username": mailbox, "password": password}, {"Origin": inbox})[0] == 401
+        if restore_signup:
+            suspended_signup = sandbox / "restored-after-suspension.db"
+            copy_signup_database(signup_checkpoint, suspended_signup)
+            app_env["MAIL_FREE_SIGNUP_DB"] = str(suspended_signup)
+            with process(app_command, ROOT, app_env, sandbox / "app-suspended-restore.log") as app:
+                ready(app, front + "/api/hello")
+                status, _, result = call(activate, {"code": code, "password": password}, signup_headers())
+                assert status == 409 and b"This mailbox is paused." in result, (status, result)
+            assert call(inbox + "/webmail/auth/login", {"username": mailbox, "password": password}, {"Origin": inbox})[0] == 401
+            with closing(sqlite3.connect(mail_work / "smtp.db")) as db:
+                assert db.execute(
+                    "SELECT operation_id, revision FROM provisioning_operations WHERE mailbox=? ORDER BY revision", (mailbox,),
+                ).fetchall() == [(signup_operation, 1), (suspend["operation_id"], 2)]
+            print("Verified older signup checkpoint replay kept one native assignment and respected a later suspension.")
         if handoff:
             print("Verified single-use HTTPS signup handoff, concurrent activation recovery, and password fallback.")
         print("Verified email delivery, code validation, signup limits, lost provisioning reply, restart recovery and mailbox send/receive.")
@@ -492,11 +536,12 @@ def main():
     parser.add_argument("--handoff", action="store_true", help="Exercise the HTTPS webmail sign-in handoff")
     parser.add_argument("--measure", action="store_true", help="Verify first-party activation")
     parser.add_argument("--ops-watchdog", type=Path, help="Path to native Mail scripts/test-mail-delivery-alerts.py")
+    parser.add_argument("--restore-signup", action="store_true", help="Replay a signup checkpoint against newer native state")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True) if args.binary else installed_binary()
     with tempfile.TemporaryDirectory(prefix="mail-free-signup-") as directory:
         verify(binary, args.sdk.resolve(strict=True) if args.sdk else None, Path(directory),
-               handoff=args.handoff, measure=args.measure, watchdog=args.ops_watchdog)
+               handoff=args.handoff, measure=args.measure, watchdog=args.ops_watchdog, restore_signup=args.restore_signup)
 
 
 if __name__ == "__main__":

@@ -171,7 +171,7 @@ jobs:
         working-directory: ${{ runner.temp }}/mail-app-staging-source
         run: |
           bun install --frozen-lockfile
-          python3 scripts/check-free-signup.py --handoff --measure
+          python3 scripts/check-free-signup.py --handoff --measure --restore-signup
           python3 scripts/check-paid-native.py
 
       - name: Retain the verified staging bundle
