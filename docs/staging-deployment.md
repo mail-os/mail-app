@@ -220,6 +220,23 @@ Back on the Stacks host, release the domain with the original request ID. Stacks
 bun scripts/retire-hosted-domain.ts release request-id --apply
 ```
 
+## Compare restored hosted ledgers
+
+Keep signup, billing writes, the scheduler, and native Mail listeners paused while examining a restored pair. Work in a private directory from completed SQLite copies of the Stacks account database, the free-signup store, the hosted billing store, and native Mail's `smtp.db`. Capture or restore SQLite with its backup API. An input with an accompanying WAL, shared memory, or rollback journal needs a fresh offline copy.
+
+Use the canonical default paid mailbox domain from the deployment configuration. Run the command from the app directory with framework preloads disabled. Keep the report private because it contains mailbox addresses and account references.
+
+```sh
+umask 077
+bun --config=/dev/null --no-env-file scripts/check-hosted-recovery.ts \
+  hosted.example.test /private/recovery/accounts.sqlite /private/recovery/signup.sqlite \
+  /private/recovery/billing.sqlite /private/recovery/smtp.db > /private/recovery/ledger-check.json
+```
+
+Exit 1 means at least one store needs reconciliation. Exit 2 means an input is absent, incomplete, incompatible, or fails SQLite verification. Replace the incorrect copy and repeat the check after investigating the discrepancy. Preserve the original snapshots and avoid rerunning provisioning on an assignment with a missing receipt.
+
+An exit 0 means the local checks found no discrepancies among these four copies. Before reopening, verify the paired Maildir and DAV archive, replay post-checkpoint access changes from the operator record, and reconcile current Stripe and domain ownership state. A report with `stripeReconciliationRequired` includes Stripe customer bindings that must be checked against the provider. See [paired hosted recovery](https://github.com/mail-os/mail-app/issues/7) and [native restore and rollback](https://github.com/mail-os/mail/issues/70).
+
 ## Sandbox billing operators
 
 The sandbox billing API grants operator access only to verified Stacks accounts
