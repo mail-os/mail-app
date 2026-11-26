@@ -436,7 +436,16 @@ export class BillingStore {
   }
 
   entitlement(account: string): Entitlement | null {
-    return this.db.query<Entitlement, [string]>('SELECT * FROM billing_entitlement WHERE account = ?').get(account)
+    return this.db.query<Entitlement, [string]>(`
+      SELECT account, revision, subscription, invoice, seats, paid_through,
+        CASE WHEN review_from IS NOT NULL
+          AND (SELECT count(*) FROM billing_mailbox WHERE account = e.account) > e.seats THEN review_from END AS review_from
+      FROM billing_entitlement e WHERE account = ?
+    `).get(account)
+  }
+
+  private assignedMailboxCount(account: string): number {
+    return this.db.query<{ count: number }, [string]>('SELECT count(*) AS count FROM billing_mailbox WHERE account = ?').get(account)!.count
   }
 
   ownsPaidSubscription(account: string, subscription: string): boolean {
@@ -811,7 +820,7 @@ export class BillingStore {
       if (JSON.stringify(assignments) !== JSON.stringify(inspected))
         throw new Error('The mailbox inventory changed during preflight.')
       const capacity = this.entitlement(recipient)
-      const assigned = this.db.query<{ count: number }, [string]>('SELECT count(*) AS count FROM billing_mailbox WHERE account = ?').get(recipient)!.count
+      const assigned = this.assignedMailboxCount(recipient)
       if (!capacity || capacity.paid_through <= now || assigned + assignments.length > capacity.seats)
         throw new Error('The recipient does not have enough active paid seats.')
       if (capacity.paid_through !== coverage.paidThrough)
@@ -924,7 +933,7 @@ export class BillingStore {
       if (existing?.provisioned_at != null)
         return { result: 'ready', assignment: existing }
       const entitlement = this.entitlement(account)
-      const assigned = this.db.query<{ count: number }, [string]>('SELECT count(*) AS count FROM billing_mailbox WHERE account = ?').get(account)!.count
+      const assigned = this.assignedMailboxCount(account)
       if (!entitlement || entitlement.paid_through <= now || assigned + (existing ? 0 : 1) > entitlement.seats)
         return { result: 'no_capacity' }
       if (existing && existing.lease_until > now)
@@ -1114,9 +1123,9 @@ export class BillingStore {
         return false
 
       if (capacity) {
-        // Paid capacity can fall, but deciding which assigned mailboxes to
-        // keep is a separate action. Retain the review across event replays.
+        // Count reservations too, since an in-flight mailbox may already exist in Mail.
         const reviewFrom = Math.max(previous.seats, previous.review_from ?? 0)
+        const needsReview = reviewFrom > capacity.seats && this.assignedMailboxCount(account) > capacity.seats
         for (const subscription of new Set([previous.subscription, capacity.subscription])) {
           if (subscription) {
             this.db.run('INSERT OR IGNORE INTO billing_paid_subscription (account, subscription) VALUES (?, ?)', [account, subscription])
@@ -1127,7 +1136,7 @@ export class BillingStore {
           SET subscription = ?, invoice = ?, seats = ?, paid_through = ?, review_from = ?
           WHERE account = ?
         `, [capacity.subscription, capacity.invoice, capacity.seats, capacity.paid_through,
-          reviewFrom > capacity.seats ? reviewFrom : null, account])
+          needsReview ? reviewFrom : null, account])
         // The initial invoice carries the attempt metadata from Mail's
         // Checkout reservation, even if its webhook wins the session write.
         if (capacity.checkout_attempt && this.attempt(account)?.id === capacity.checkout_attempt)
