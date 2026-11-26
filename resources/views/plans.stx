@@ -1,7 +1,7 @@
 @extends('default')
 @section('content')
 <script server>
-import { hostedBillingConfig, hostedPaidMailboxConfig } from '../../app/Billing/config'
+import { hostedBillingConfig, hostedDomainSetupConfig, hostedPaidMailboxConfig } from '../../app/Billing/config'
 import { mailboxLimitsText } from '../../app/Provisioning/plans'
 import { freeSignupConfig } from '../../app/Signup/config'
 
@@ -14,6 +14,7 @@ const pageDescription = 'See what it takes to run Mail on your own domain and ch
 const canonicalPath = '/plans'
 const billing = hostedBillingConfig()
 const billingEnabled = Boolean(billing)
+const domainSetupEnabled = Boolean(billing && hostedDomainSetupConfig(billing))
 const paidMailbox = billing ? hostedPaidMailboxConfig() : undefined
 const paidLimits = paidMailbox ? mailboxLimitsText(paidMailbox) : ''
 const paidSeats = billing ? `${billing.maxSeats.toLocaleString('en-US')} ${billing.maxSeats === 1 ? 'mailbox' : 'mailboxes'}` : ''
@@ -47,17 +48,21 @@ const hostedLimits = signup ? mailboxLimitsText(signup) : ''
       </dd>
     </div>
     <div>
-      <dt>Paid hosted <span>In development</span></dt>
+      <dt>Paid hosted @if(billingEnabled)<span>Billing preview</span>@else<span>In development</span>@endif</dt>
       <dd>
-        <p>Planned for teams that want to bring their own domain and have Mail run the server.</p>
         @if(billingEnabled)
+          <p>Mail runs the server. The preview bills per mailbox, monthly or annually. Review your price in Stripe test mode before submitting payment.</p>
           <p>Up to {{ paidSeats }} per subscription in the billing preview.</p>
           @if(paidLimits)
             <p>Each mailbox includes {{ paidLimits }}</p>
           @endif
+          @if(domainSetupEnabled)
+            <p>Bring a domain you control. Add the DNS records Mail gives you and test delivery with one mailbox before moving your existing mail.</p>
+          @endif
+          <p>Use the billing portal to view invoices, update your payment method, or cancel renewal.</p>
           <a class="mail-text-link" href="/billing">Open billing preview</a>
         @else
-          <p>Pricing and checkout are still in development.</p>
+          <p>Planned for teams that want to use their own domain and have Mail run the server. Pricing and checkout are still in development.</p>
         @endif
       </dd>
     </div>

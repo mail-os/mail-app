@@ -1,6 +1,7 @@
 @extends('default')
 @section('content')
 <script server>
+import { hostedBillingConfig, hostedDomainSetupConfig } from '../../app/Billing/config'
 import { hostedOrigin } from '../../app/Provisioning/address'
 import { freeSignupConfig } from '../../app/Signup/config'
 
@@ -12,6 +13,8 @@ const pageTitle = 'Mail setup and help'
 const pageDescription = 'Try Mail locally, set up a free hosted mailbox when signup is open, or find help signing in.'
 const canonicalPath = '/help'
 const signup = freeSignupConfig()
+const billing = hostedBillingConfig()
+const domainSetupEnabled = Boolean(billing && hostedDomainSetupConfig(billing))
 const inbox = hostedOrigin(process.env.MAIL_WEBMAIL_ORIGIN ?? '')
 const recoveryUrl = inbox ? inbox + '/forgot' : ''
 const deliveryUrl = inbox ? inbox + '/status' : ''
@@ -65,7 +68,14 @@ const deliveryUrl = inbox ? inbox + '/status' : ''
     <dl class="feature-list">
       <div>
         <dt>Can I use my own domain?</dt>
-        <dd>Use your own domain when you run Mail. Free hosting uses a Mail service domain. Managed hosting for a team’s domain is planned.</dd>
+        <dd>
+          <p>Use your own domain when you run Mail. Free hosting uses a Mail service domain.</p>
+          @if(domainSetupEnabled)
+            <p>In the paid hosted preview, bring a domain whose DNS records you can edit. <a class="mail-text-link" href="/plans">See what setup involves</a>.</p>
+          @else
+            <p>Managed hosting for a team’s domain is planned.</p>
+          @endif
+        </dd>
       </div>
       @if(signup)
         <div>

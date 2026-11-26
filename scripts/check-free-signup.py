@@ -252,7 +252,7 @@ def verify_in_browser(origin, inbox, domain, verification_code, output, axe_scri
                 if axe_script:
                     page.goto(origin + "/help")
                     expect(main.get_by_role("heading", level=1)).to_be_visible()
-                    scan("help")
+                    scan("help", screenshot="help")
 
                 page.goto(origin + "/plans")
                 expect(main.get_by_role("heading", level=1)).to_have_text("Hosting options")
@@ -260,7 +260,9 @@ def verify_in_browser(origin, inbox, domain, verification_code, output, axe_scri
                     expect(main.locator("dt").filter(has_text=re.compile(f"^{offer}"))).to_be_visible()
                 expect(main.get_by_text(f"@{domain}", exact=True)).to_be_visible()
                 expect(main.get_by_text("Up to 7 mailboxes per subscription in the billing preview.")).to_be_visible()
-                scan("plans")
+                expect(main.get_by_text("The preview bills per mailbox, monthly or annually.", exact=False)).to_be_visible()
+                expect(main.get_by_text("or cancel renewal.", exact=False)).to_be_visible()
+                scan("plans", screenshot="plans" if axe_script else None)
                 activate(main.get_by_role("link", name="Open billing preview"))
                 expect(main.get_by_role("link", name="Sign in to manage billing")).to_be_visible()
                 scan("billing-sign-in-gate")
