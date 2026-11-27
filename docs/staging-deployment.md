@@ -104,12 +104,13 @@ unrelated customer session and an unapproved origin. Reopen the conversation
 in the same tab and check the responder's reply. Remove the disposable account
 after the check. [Shared staging rehearsal](https://github.com/mail-os/mail/issues/174#issuecomment-7208316426)
 
-To withdraw Mail's intake, set `MAIL_HOSTED_SUPPORT_INTAKE_ENABLED=false`
+To withdraw Mail's intake page, set `MAIL_HOSTED_SUPPORT_INTAKE_ENABLED=false`
 in the protected app environment and reload the app services. Verify Help
-and the direct contact page. An open browser tab can still hold an HQ
-Support session. Use the project operator controls to handle session
-revocation if the incident requires it. Keep existing cases in HQ Support
-for the owning team.
+and the direct contact page. For a session incident, set
+`SUPPORTHQ_ENABLED=false` to withdraw the Stacks session endpoint on
+restart. In HQ Support, disable guest sessions to stop new guest intake.
+Remove the affected origin or revoke individual customer sessions if the
+incident requires it. Keep existing cases in HQ Support for the owning team.
 
 Use the release rollback command above for a Mail app regression. If the
 loader or native widget is at fault, restore the reviewed HQ Support site
