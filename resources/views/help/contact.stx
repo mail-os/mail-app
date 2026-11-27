@@ -1,0 +1,90 @@
+@extends('default')
+@section('content')
+<script server>
+import { hostedSupportProject } from '../../../app/Support/config'
+
+const pageTitle = 'Contact Mail support'
+const pageDescription = 'Ask the Mail team for private help with your hosted mailbox.'
+const canonicalPath = '/help/contact'
+const noindex = true
+const project = hostedSupportProject()
+defineClientPayload({ project })
+</script>
+
+<section class="inner-page mail-width">
+  <a class="mail-text-link" href="/help">Mail setup and help</a>
+  <h1>Contact Mail support</h1>
+  @if(project)
+    <p class="page-intro">Ask the Mail team about signing in, billing, delivery, or exporting or deleting your mailbox.</p>
+
+    <script client>
+    import type { NativeSupportMount } from '@stacksjs/support/browser'
+    import { openAccountSupport, openGuestSupport } from '../../support/client'
+
+    const supportHost = useRef('supportHost')
+    const busy = state(false)
+    const error = state('')
+    const needsAccount = state(false)
+    let active: NativeSupportMount | undefined
+    let pending: AbortController | undefined
+
+    function clearSupport() {
+      pending?.abort()
+      pending = undefined
+      active?.shutdown()
+      active = undefined
+    }
+
+    async function startSupport(event: MouseEvent, guest: boolean) {
+      if (busy() || !project || !supportHost.current || !event.currentTarget) return
+      clearSupport()
+      const controller = new AbortController()
+      pending = controller
+      const launcher = event.currentTarget as HTMLElement
+      const container = supportHost.current as HTMLElement
+      error.set('')
+      needsAccount.set(false)
+      busy.set(true)
+      try {
+        if (guest) {
+          await openGuestSupport(project, container, launcher, controller.signal)
+        }
+        else {
+          active = openAccountSupport(project, container, launcher, {
+            async fetch(path, init) {
+              const response = await fetch(path, init)
+              if (!init?.signal?.aborted && path === '/api/support/session' && (response.status === 401 || response.status === 403))
+                needsAccount.set(true)
+              return response
+            },
+          }, () => error.set('Mail support could not connect. Try again in a moment.'))
+          await active.refresh()
+        }
+      }
+      catch {
+        if (!controller.signal.aborted)
+          error.set('Mail support could not connect. Try again in a moment.')
+      }
+      finally {
+        if (!controller.signal.aborted) busy.set(false)
+      }
+    }
+
+    onDestroy(clearSupport)
+    </script>
+
+    <p>Keep this tab available for replies if you continue as a guest. Keep passwords, recovery codes, and message contents out of your request.</p>
+    <div class="flex flex-wrap gap-3 items-center mt-5">
+      <button type="button" class="mail-button" :disabled="busy" @click="startSupport($event, false)">Use my Stacks account</button>
+      <button type="button" class="mail-text-link" :disabled="busy" @click="startSupport($event, true)">Continue as a guest</button>
+    </div>
+    <p :if="busy" role="status" class="mt-4">Connecting to Mail support…</p>
+    <p :if="needsAccount" class="mt-4"><a class="mail-text-link" href="/login?redirect=%2Fhelp%2Fcontact">Sign in to Stacks</a> or continue as a guest.</p>
+    <p :if="error" role="alert" class="mt-4">{{ error }}</p>
+    <div ref="supportHost" class="mt-5"></div>
+  @else
+    <p class="page-intro">Private hosted support is currently unavailable.</p>
+    <a class="mail-text-link" href="/help">See mailbox recovery options</a>
+  @endif
+</section>
+@endsection

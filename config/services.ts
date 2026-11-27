@@ -1,5 +1,8 @@
 import type { ServicesConfig } from '@stacksjs/types'
 import { env } from '@stacksjs/env'
+import { hostedSupportProject } from '../app/Support/config'
+
+const mailSupport = hostedSupportProject()
 
 /**
  * **Services**
@@ -249,7 +252,7 @@ export default {
     project: env.SUPPORTHQ_PROJECT_ID || undefined,
     enabled: String(env.SUPPORTHQ_ENABLED) === 'true',
     expose: [],
-    messenger: { enabled: String(env.SUPPORTHQ_MESSENGER) === 'true', loaderUrl: 'https://hq.support/support.js', locale: 'en' },
+    messenger: { enabled: Boolean(mailSupport) || String(env.SUPPORTHQ_MESSENGER) === 'true', loaderUrl: mailSupport?.loaderUrl || 'https://hq.support/support.js', locale: 'en' },
   },
 
   commshq: {

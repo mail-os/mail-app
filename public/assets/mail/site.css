@@ -86,12 +86,14 @@ a:focus-visible,
   left: 1rem;
   z-index: 2;
   translate: 0 calc(-100% - 1rem);
+  clip-path: inset(50%);
   background: var(--surface);
   padding: .75rem 1rem;
 }
 
 .mail-skip:focus {
   translate: 0;
+  clip-path: none;
 }
 
 .hero-grid {
