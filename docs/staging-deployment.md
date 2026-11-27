@@ -79,6 +79,45 @@ release with compatible persistent state when rolling back. Record the
 digests and the activation and rollback checks in
 [#151](https://github.com/mail-os/mail/issues/151).
 
+### Private hosted support
+
+Use the dedicated Mail project on HQ Support staging. Allow the exact
+`https://app.mail-qa.stacksjs.com` origin, enable guest sessions for account
+recovery, and set the Mail team's inbox as the default. Keep the export and
+deletion escalation inbox available for private handoffs.
+
+Keep the tested Support SDK pin in the app release. Set
+`SUPPORTHQ_URL=https://staging.hq.support` and `SUPPORTHQ_PROJECT_ID` for the
+dedicated project. Store `SUPPORTHQ_KEY` and `SUPPORTHQ_READ_KEY` in the
+protected staging environment. Keep `auth` in `STACKS_DEFAULT_ROUTES`, and
+enable `SUPPORTHQ_ENABLED` and `MAIL_HOSTED_SUPPORT_INTAKE_ENABLED` with the
+value `true`. Leave `MAIL_HOSTED_SUPPORT_URL` empty to use `/help/contact`
+from the Help page. Run `./buddy support:doctor` against the staged settings
+to check the project connection.
+
+Verify both sides of the release. The Mail app must serve the expected
+commit, and the HQ Support loader and immutable asset URLs must match their
+reviewed artifact digests. From the real Mail staging origin, send a
+disposable guest request and a signed-in request. Verify inbox receipt,
+handoff, a customer-visible reply, private-note exclusion, and refusal from an
+unrelated customer session and an unapproved origin. Reopen the conversation
+in the same tab and check the responder's reply. Remove the disposable account
+after the check. [Shared staging rehearsal](https://github.com/mail-os/mail/issues/174#issuecomment-7208316426)
+
+To withdraw Mail's intake page, set `MAIL_HOSTED_SUPPORT_INTAKE_ENABLED=false`
+in the protected app environment and reload the app services. Verify Help
+and the direct contact page. For a session incident, set
+`SUPPORTHQ_ENABLED=false` to withdraw the Stacks session endpoint on
+restart. In HQ Support, disable guest sessions to stop new guest intake.
+Remove the affected origin or revoke individual customer sessions if the
+incident requires it. Keep existing cases in HQ Support for the owning team.
+
+Use the release rollback command above for a Mail app regression. If the
+loader or native widget is at fault, restore the reviewed HQ Support site
+release through Buddy and verify its asset digests again. Record both
+release IDs, the active and retained digests, and the outcome in
+[#174](https://github.com/mail-os/mail/issues/174).
+
 ## Hetzner staging
 
 The Deploy workflow targets the `staging` GitHub environment when dispatched with that choice. Staging uses a dedicated Hetzner project, SSH key, hostname, and DNS credentials.
