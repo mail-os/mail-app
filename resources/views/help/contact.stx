@@ -19,6 +19,7 @@ defineClientPayload({ project })
 
     <script client>
     import type { NativeSupportMount } from '@stacksjs/support/browser'
+    import { readCsrfToken } from '@stacksjs/browser/composables/csrf'
     import { openAccountSupport, openGuestSupport } from '../../support/client'
 
     const supportHost = useRef('supportHost')
@@ -51,6 +52,7 @@ defineClientPayload({ project })
         }
         else {
           active = openAccountSupport(project, container, launcher, {
+            getCsrfToken: readCsrfToken,
             async fetch(path, init) {
               const response = await fetch(path, init)
               if (!init?.signal?.aborted && path === '/api/support/session' && (response.status === 401 || response.status === 403))

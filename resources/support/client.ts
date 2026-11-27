@@ -37,7 +37,7 @@ export async function openGuestSupport(project: SupportProject, container: HTMLE
 }
 
 export function openAccountSupport(project: SupportProject, container: HTMLElement, launcher: HTMLElement,
-  auth: Pick<NativeSupportMountOptions, 'getToken' | 'fetch'>, unavailable: () => void) {
+  auth: Pick<NativeSupportMountOptions, 'getToken' | 'getCsrfToken' | 'fetch'>, unavailable: () => void) {
   return mountNativeSupport(container, {
     ...auth,
     onError: unavailable,
