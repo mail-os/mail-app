@@ -37,10 +37,22 @@ export async function openGuestSupport(project: SupportProject, container: HTMLE
 }
 
 export function openAccountSupport(project: SupportProject, container: HTMLElement, launcher: HTMLElement,
-  auth: Pick<NativeSupportMountOptions, 'getToken' | 'getCsrfToken' | 'fetch'>, unavailable: () => void) {
+  options: Pick<NativeSupportMountOptions, 'getToken' | 'getCsrfToken' | 'fetch'> & {
+    unavailable: () => void
+    signInRequired: () => void
+  }) {
+  const { fetch: request = globalThis.fetch, unavailable, signInRequired, ...auth } = options
   return mountNativeSupport(container, {
     ...auth,
     onError: unavailable,
+    async fetch(path, init) {
+      const response = await request(path, init)
+      if (path === '/api/support/config' && (!response.ok || (await response.clone().json())?.enabled !== true))
+        throw new Error('Account support configuration is unavailable.')
+      if (!init?.signal?.aborted && path === '/api/support/session' && (response.status === 401 || response.status === 403))
+        signInRequired()
+      return response
+    },
     async load() {
       const module = await loadSupport(project)
       return {

@@ -53,13 +53,9 @@ defineClientPayload({ project })
         else {
           active = openAccountSupport(project, container, launcher, {
             getCsrfToken: readCsrfToken,
-            async fetch(path, init) {
-              const response = await fetch(path, init)
-              if (!init?.signal?.aborted && path === '/api/support/session' && (response.status === 401 || response.status === 403))
-                needsAccount.set(true)
-              return response
-            },
-          }, () => error.set('Mail support could not connect. Try again in a moment.'))
+            unavailable: () => error.set('Mail support could not connect. Try again in a moment.'),
+            signInRequired: () => needsAccount.set(true),
+          })
           await active.refresh()
         }
       }
