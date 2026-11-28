@@ -22,6 +22,7 @@ const previewPages = ['/plans', '/self-host', '/help']
 const otherPreviewRoutes = ['/login', '/healthz']
 const noHostedRoutes = ['/signup', '/billing']
 const flightPort = '18339'
+const flightColdStartTimeout = 20_000
 const flightReadyTimeout = 55_000
 const flightRuntimeSeconds = 85
 
@@ -102,6 +103,15 @@ function probeFlight(route: string): string {
   }
 }
 
+export async function confirmPreviewListener(wait: (timeoutMs: number) => Promise<boolean>, restart: () => void): Promise<void> {
+  if (await wait(flightColdStartTimeout))
+    return
+
+  restart()
+  if (!await wait(flightReadyTimeout - flightColdStartTimeout))
+    throw new PreviewCheckError('runtime', 'The isolated preview listener did not become ready after restarting.', '/help')
+}
+
 export function checkPreviewPages(request: (route: string) => string, layer: 'direct' | 'gateway'): void {
   for (const path of [publicHome, ...previewPages]) {
     const route = layer === 'direct' && path === publicHome ? '/' : path
@@ -146,8 +156,21 @@ async function prepare(candidate: PreviewRelease, archive: string, incumbent: Pr
 
   const work = mkdtempSync(join(releases, '.preview-preflight-'))
   const directory = join(work, 'site')
-  const service = 'mail-app-preview-preflight-' + id + '.service'
-  let startRequested = false
+  let service: string | undefined
+  const startFlight = (attempt: number) => {
+    if (command(['ss', '-H', '-ltn', 'sport', '=', ':' + flightPort]).trim())
+      throw new Error('The preview preflight port is already in use.')
+    service = `mail-app-preview-preflight-${id}-${attempt}.service`
+    command(['systemd-run', '--quiet', '--collect', '--unit=' + service,
+      '-p', 'User=mail-app-production', '-p', 'Group=mail-app-production', '-p', 'WorkingDirectory=' + directory,
+      '-p', 'EnvironmentFile=/etc/mail-app-production/environment', '-p', 'RuntimeMaxSec=' + flightRuntimeSeconds,
+      '-p', 'IPAddressDeny=any', '-p', 'IPAddressAllow=127.0.0.0/8 ::1/128',
+      '/usr/bin/env', 'PORT=' + flightPort, bun, '--no-env-file', 'node_modules/@stacksjs/buddy/dist/serve-entry.js'])
+  }
+  const stopFlight = () => {
+    if (service) command(['systemctl', 'stop', service])
+    service = undefined
+  }
   try {
     command(['mkdir', '-m', '0700', directory])
     // The upload is root-controlled. Reject archive entries that could
@@ -189,32 +212,34 @@ with tarfile.open(sys.argv[1], 'r:gz') as bundle:
     chmodSync(work, 0o711)
     command(['chown', '-hR', 'mail-app-production:mail-app-production', directory], 35_000)
 
-    startRequested = true
-    command(['systemd-run', '--quiet', '--collect', '--unit=' + service,
-      '-p', 'User=mail-app-production', '-p', 'Group=mail-app-production', '-p', 'WorkingDirectory=' + directory,
-      '-p', 'EnvironmentFile=/etc/mail-app-production/environment', '-p', 'RuntimeMaxSec=' + flightRuntimeSeconds,
-      '-p', 'IPAddressDeny=any', '-p', 'IPAddressAllow=127.0.0.0/8 ::1/128',
-      '/usr/bin/env', 'PORT=' + flightPort, bun, '--no-env-file', 'node_modules/@stacksjs/buddy/dist/serve-entry.js'])
-    let ready = false
-    const readyDeadline = performance.now() + flightReadyTimeout
-    while (!ready && performance.now() < readyDeadline) {
-      try { ready = Boolean(probeFlight('/help')) }
-      catch { await Bun.sleep(800) }
-    }
-    if (!ready)
-      throw new PreviewCheckError('runtime', 'The isolated preview listener did not become ready.', '/help')
+    startFlight(1)
+    await confirmPreviewListener(async (timeoutMs) => {
+      const deadline = performance.now() + timeoutMs
+      while (performance.now() < deadline) {
+        try {
+          if (probeFlight('/help')) return true
+        }
+        catch { /* Retry the loopback request until the deadline. */ }
+        await Bun.sleep(800)
+      }
+      return false
+    }, () => {
+      // A fresh runtime may stall on its first boot. Retain only the isolated
+      // release files and stop its first process before starting another.
+      stopFlight()
+      startFlight(2)
+    })
     checkPreviewPages(probeFlight, 'direct')
     if (!probeFlight('/signup').includes('Free hosted signup is currently unavailable.')
       || !probeFlight('/billing').includes('Hosted billing is currently unavailable.'))
       throw new Error('Production runtime flags must keep hosted signup and billing closed.')
     checkStylesheet(probeFlight('/assets/mail/site.css'), directory)
-    command(['systemctl', 'stop', service])
-    startRequested = false
+    stopFlight()
     renameSync(directory, target)
     syncPreviewDirectory(releases)
   }
   finally {
-    if (startRequested) Bun.spawnSync(['systemctl', 'stop', service], { env, stdout: 'ignore', stderr: 'ignore', timeout: 10_000 })
+    if (service) Bun.spawnSync(['systemctl', 'stop', service], { env, stdout: 'ignore', stderr: 'ignore', timeout: 10_000 })
     rmSync(work, { recursive: true, force: true })
   }
 }

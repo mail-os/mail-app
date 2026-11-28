@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { PreviewCheckError, PreviewDeployment, previewFileDigest } from '../../scripts/preview-deployment-receipts'
-import { checkPreviewPages } from '../../scripts/production-preview-release'
+import { checkPreviewPages, confirmPreviewListener } from '../../scripts/production-preview-release'
 
 const firstId = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'
 const secondId = 'bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb'
@@ -17,6 +17,29 @@ const previewOrigin = 'https://mail.stacksjs.com'
 function previewPage(canonical: string): string {
   return `<html><head><link href="${canonical}" rel="canonical"></head><body><main>Mail preview</main></body></html>`
 }
+
+test('the isolated preview retries one stopped startup and keeps the readiness budget', async () => {
+  const events: Array<string | number> = []
+  await confirmPreviewListener(async (timeoutMs) => {
+    events.push(timeoutMs)
+    return events.includes('restart')
+  }, () => { events.push('restart') })
+  expect(events).toEqual([20_000, 'restart', 35_000])
+})
+
+test('the preview skips the restart when ready and refuses two failed starts', async () => {
+  let restarts = 0
+  const restart = () => { restarts++ }
+
+  await confirmPreviewListener(async () => true, restart)
+  expect(restarts).toBe(0)
+
+  await expect(confirmPreviewListener(async () => false, restart)).rejects.toMatchObject({
+    check: 'runtime',
+    route: '/help',
+  })
+  expect(restarts).toBe(1)
+})
 
 test('preview verifies the four route identities and keeps the homepage public canonical through each layer', () => {
   for (const [layer, home] of [['direct', '/'], ['gateway', '/product']] as const) {
