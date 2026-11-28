@@ -523,7 +523,7 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None,
                 check_crawl_metadata("/")
                 status, _, home = call(origin + "/")
                 assert status == 200 and b'href="/self-host"' in home
-                assert b'href="/signup">Create a free mailbox' in home
+                assert re.search(rb'<a\b[^>]*\shref="/signup"[^>]*>\s*Create a free mailbox\s*</a>', home)
                 status, _, help_page = call(origin + "/help")
                 assert status == 200 and domain.encode() in help_page
                 assert token.encode() not in help_page
