@@ -22,6 +22,8 @@ const previewPages = ['/plans', '/self-host', '/help']
 const otherPreviewRoutes = ['/login', '/healthz']
 const noHostedRoutes = ['/signup', '/billing']
 const flightPort = '18339'
+const flightReadyTimeout = 55_000
+const flightRuntimeSeconds = 85
 
 function command(args: string[], timeout = 12_000): string {
   const result = Bun.spawnSync(args, { env, stdout: 'pipe', stderr: 'pipe', timeout })
@@ -190,16 +192,17 @@ with tarfile.open(sys.argv[1], 'r:gz') as bundle:
     startRequested = true
     command(['systemd-run', '--quiet', '--collect', '--unit=' + service,
       '-p', 'User=mail-app-production', '-p', 'Group=mail-app-production', '-p', 'WorkingDirectory=' + directory,
-      '-p', 'EnvironmentFile=/etc/mail-app-production/environment', '-p', 'RuntimeMaxSec=65',
+      '-p', 'EnvironmentFile=/etc/mail-app-production/environment', '-p', 'RuntimeMaxSec=' + flightRuntimeSeconds,
       '-p', 'IPAddressDeny=any', '-p', 'IPAddressAllow=127.0.0.0/8 ::1/128',
       '/usr/bin/env', 'PORT=' + flightPort, bun, '--no-env-file', 'node_modules/@stacksjs/buddy/dist/serve-entry.js'])
     let ready = false
-    for (let attempt = 0; attempt < 25 && !ready; attempt++) {
+    const readyDeadline = performance.now() + flightReadyTimeout
+    while (!ready && performance.now() < readyDeadline) {
       try { ready = Boolean(probeFlight('/help')) }
       catch { await Bun.sleep(800) }
     }
     if (!ready)
-      throw new PreviewCheckError('runtime', 'The isolated preview listener did not become ready.')
+      throw new PreviewCheckError('runtime', 'The isolated preview listener did not become ready.', '/help')
     checkPreviewPages(probeFlight, 'direct')
     if (!probeFlight('/signup').includes('Free hosted signup is currently unavailable.')
       || !probeFlight('/billing').includes('Hosted billing is currently unavailable.'))
