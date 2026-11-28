@@ -90,10 +90,21 @@ function probeFlight(route: string): string {
 }
 
 export function checkPreviewPages(request: (route: string) => string, layer: 'direct' | 'gateway'): void {
-  const home = request(layer === 'direct' ? '/' : publicHome)
-  if (!home.includes(`rel="canonical" href="${origin}${publicHome}"`))
-    throw new Error('The preview homepage does not declare its public canonical URL.')
-  for (const route of previewPages) request(route)
+  for (const path of [publicHome, ...previewPages]) {
+    const route = layer === 'direct' && path === publicHome ? '/' : path
+    let headCount = 0
+    let bodyStarted = false
+    const canonicals: Array<string | null> = []
+    new HTMLRewriter()
+      .on('body', { element() { bodyStarted = true } })
+      .on('html > head', { element() { if (!bodyStarted) headCount++ } })
+      .on('html > head > link[rel~=canonical i]', {
+        element(link) { if (!bodyStarted) canonicals.push(link.getAttribute('href')) },
+      })
+      .transform(request(route))
+    if (headCount !== 1 || canonicals.length !== 1 || canonicals[0] !== origin + path)
+      throw new Error(`The preview page ${route} does not declare exactly one expected public canonical URL.`)
+  }
 }
 
 function checkStylesheet(page: string, directory: string): void {
