@@ -11,7 +11,7 @@
         "@stacksjs/path": "^0.75.643",
         "@stacksjs/payments": "0.75.693",
         "@stacksjs/stx": "0.2.908",
-        "@stacksjs/support": "0.75.711",
+        "@stacksjs/support": "0.75.712",
         "dns2": "3.1.1",
         "stacks": "^0.75.643",
       },
@@ -253,7 +253,7 @@
 
     "@stacksjs/stx": ["@stacksjs/stx@0.2.908", "", { "dependencies": { "@stacksjs/clapp": "^0.2.17", "@stacksjs/desktop": "0.2.908", "@stacksjs/sanitizer": "0.2.908", "@stacksjs/ts-css": "^0.3.21", "@stacksjs/ts-i18n": "^0.1.11", "@types/dom-speech-recognition": "^0.0.12", "bun-plugin-stx": "0.2.908", "bunfig": "^0.15.21", "stx-router": "0.2.908", "ts-broadcasting": "^0.0.13", "ts-images": "^0.2.22", "ts-syntax-highlighter": "^0.2.1" }, "bin": { "stx": "./dist/cli.js" } }, "sha512-Gxcq/UCCbOCCV3swT9PXZuRuSiQqLGPUX2AvlDoHYg6LQhrbDTa7YsCKoOsWE0jsxEOcesiwdFL4wme1P4XnwA=="],
 
-    "@stacksjs/support": ["@stacksjs/support@0.75.711", "", {}, "sha512-jynvgSHIy5EHnt/BwdfPWgvY9JJAM2KG6R8KXnMG6jF5yixcbRR0ooxRtHv9Own4BooaWOR5zUarSQdpftWllA=="],
+    "@stacksjs/support": ["@stacksjs/support@0.75.712", "", {}, "sha512-V4TLLaB4s19PGAkr4dKgwpKo+5eYlR0i7Hhc7T5UqrHfQCjiVZoLVvuHkUkDowMkhLlnNR2bSXEjzjmKyhLqEQ=="],
 
     "@stacksjs/telephony": ["@stacksjs/telephony@0.75.643", "", {}, "sha512-JA5I3faxP7zvI/xxDcl/TU7em5nkSC9/CdRuFFxBa6rF/wgvKwGe/mp2/J+W1kv08rc1vI9tVvlbnMkdFt4shA=="],
 
