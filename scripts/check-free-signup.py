@@ -217,6 +217,9 @@ def verify_in_browser(origin, inbox, domain, verification_code, output, axe_scri
                         assert page.evaluate("document.documentElement.scrollWidth") <= width, (label, appearance, state)
                         if inspect:
                             inspect(appearance)
+                        page.evaluate("""() => Promise.allSettled(document.getAnimations()
+                            .filter(animation => animation.playState === 'running' && Number.isFinite(animation.effect?.getTiming().iterations))
+                            .map(animation => animation.finished))""")
                         if state in ("signup-code", "signup-invalid-code"):
                             kind = "status" if state == "signup-code" else "alert"
                             notice = main.get_by_role(kind).locator("p")
