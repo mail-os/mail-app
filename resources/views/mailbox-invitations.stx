@@ -96,8 +96,8 @@ const noindex = true
   <p :if="loading" class="page-intro" role="status">Loading invitations…</p>
   <div :if="needsLogin" class="signup-form">
     <p>Use the email address your teammate invited.</p>
-    <a class="mail-button" href="/login?redirect=%2Fmailbox-invitations">Sign in</a>
-    <a class="mail-text-link" href="/register?redirect=%2Fmailbox-invitations">Create a Mail account</a>
+    <a class="mail-button" href="/login?redirect=%2Fmailbox-invitations" data-no-router>Sign in</a>
+    <a class="mail-text-link" href="/register?redirect=%2Fmailbox-invitations" data-no-router>Create a Mail account</a>
   </div>
   <p :if="error" class="signup-error" role="alert" :text="error"></p>
   <p :if="notice" class="signup-notice" role="status" :text="notice"></p>
@@ -105,7 +105,7 @@ const noindex = true
   <ul :if="ready && invitations.length" class="mailbox-invitation-list" aria-label="Your mailbox invitations">
     <li :for="entry in invitations" :key="entry.id">
       <div><strong :text="entry.teamName"></strong><span :text="entry.mailbox"></span></div>
-      <a :if="entry.accepted && signIn" class="mail-text-link" :href="signIn">Sign in to webmail</a>
+      <a :if="entry.accepted && signIn" class="mail-text-link" :href="signIn" data-no-router>Sign in to webmail</a>
       <span :if="entry.accepted && !signIn">Accepted</span>
       <button :if="!entry.accepted" class="mail-button" type="button" @click="choose(entry.id)" :disabled="busy">Set up mailbox</button>
     </li>

@@ -17,12 +17,12 @@
     <a href="#main" class="mail-skip">Skip to content</a>
     <header class="mail-header">
       <div class="flex flex-wrap gap-4 items-center justify-between mail-width">
-        <a class="mail-logo" href="{{ productPath }}">Mail<span aria-hidden="true">.</span></a>
+        <a class="mail-logo" href="{{ productPath }}" data-stx-link>Mail<span aria-hidden="true">.</span></a>
         <nav class="flex flex-wrap gap-5 items-center" aria-label="Main navigation">
-          <a href="/plans">Hosting</a>
-          <a href="/self-host">Self-host</a>
+          <a href="/plans" data-stx-link>Hosting</a>
+          <a href="/self-host" data-stx-link>Self-host</a>
           @if(inboxSignIn)
-            <a href="{{ inboxSignIn }}">Sign in</a>
+            <a href="{{ inboxSignIn }}" data-no-router>Sign in</a>
           @endif
         </nav>
       </div>
@@ -32,11 +32,11 @@
     </main>
     <footer class="mail-footer">
       <div class="flex flex-wrap gap-4 items-center justify-between mail-width">
-        <a class="mail-logo" href="{{ productPath }}">Mail<span aria-hidden="true">.</span></a>
+        <a class="mail-logo" href="{{ productPath }}" data-stx-link>Mail<span aria-hidden="true">.</span></a>
         <nav class="flex flex-wrap gap-5" aria-label="Footer navigation">
           <a href="https://github.com/mail-os/mail">Source code</a>
           <a href="https://github.com/mail-os/mail/issues/26">Roadmap</a>
-          <a href="/help">Help</a>
+          <a href="/help" data-stx-link>Help</a>
           @include('hosted-policy-links', { policyLinkClass: '' })
         </nav>
       </div>

@@ -1,3 +1,4 @@
+@nolayout
 <script server>
 const appName = props.appName || 'Stacks'
 const customerName = props.customerName || 'there'

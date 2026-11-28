@@ -14,11 +14,14 @@ import type { LintConfig } from '@stacksjs/types'
  */
 const config: LintConfig = {
   stx: {
+    // The shared web layout supplies the document shell for its pages.
+    doctypeExempt: ['resources/views/layouts/default.stx'],
     baselines: {
       'comment-landmine': 0,
       'dist-component-error': 0,
       'dist-layout-published': 0,
       'dist-path-leak': 0,
+      'doctype-no-nolayout': 0,
       'script-tag-balance': 0,
       'strict-lint': 0,
       'unmanaged-timer': 0,
@@ -31,10 +34,6 @@ const config: LintConfig = {
       // changes how stx resolves topology, so it wants its own dev+build pass
       // rather than being swept in with a lint change.
       'stx-config-keys': 2,
-
-      // resources/emails/order-confirmation.stx is a whole email document, so
-      // it owns its DOCTYPE.
-      'doctype-no-nolayout': 1,
     },
   },
 }

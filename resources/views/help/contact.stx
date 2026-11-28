@@ -12,7 +12,7 @@ defineClientPayload({ project })
 </script>
 
 <section class="inner-page mail-support-page mail-width">
-  <a class="mail-text-link" href="/help">Mail setup and help</a>
+  <a class="mail-text-link" href="/help" data-stx-link>Mail setup and help</a>
   <h1>Contact Mail support</h1>
   @if(project)
     <p class="page-intro">Get private help with sign-in, billing, delivery, or exporting or deleting your mailbox.</p>
@@ -77,12 +77,12 @@ defineClientPayload({ project })
     </div>
     <p class="mail-support-advice">Keep this tab open for guest replies. Leave passwords, recovery codes, and email contents out of your request.</p>
     <p :if="busy" role="status" class="mt-4">Connecting to Mail support…</p>
-    <p :if="needsAccount" class="mt-4"><a class="mail-text-link" href="/login?redirect=%2Fhelp%2Fcontact">Sign in to Stacks</a> or continue as a guest.</p>
+    <p :if="needsAccount" class="mt-4"><a class="mail-text-link" href="/login?redirect=%2Fhelp%2Fcontact" data-no-router>Sign in to Stacks</a> or continue as a guest.</p>
     <p :if="error" role="alert" class="mt-4">{{ error }}</p>
     <div ref="supportHost" class="mail-support-host"></div>
   @else
     <p class="page-intro">Private hosted support is currently unavailable.</p>
-    <a class="mail-text-link" href="/help">See mailbox recovery options</a>
+    <a class="mail-text-link" href="/help" data-stx-link>See mailbox recovery options</a>
   @endif
 </section>
 @endsection

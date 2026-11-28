@@ -21,7 +21,7 @@ const hostedLimits = signup ? mailboxLimitsText(signup) : ''
   <h1>Create a free mailbox</h1>
   @if(!serviceDomain)
     <p class="page-intro">Free hosted signup is currently unavailable.</p>
-    <a class="mail-text-link" href="/self-host">Read the self-hosting guide</a>
+    <a class="mail-text-link" href="/self-host" data-stx-link>Read the self-hosting guide</a>
   @else
     <p class="page-intro">Choose an address on {{ serviceDomain }} and confirm a recovery email you can already open.</p>
     <p>{{ hostedLimits }}</p>
@@ -129,8 +129,8 @@ const hostedLimits = signup ? mailboxLimitsText(signup) : ''
         <input type="hidden" name="proof" :value="handoff?.proof">
         <button class="mail-button" type="submit">Open webmail</button>
       </form>
-      <a :if="handoff" class="mail-text-link" :href="signIn">Sign in with a mailbox password</a>
-      <a :if="!handoff" class="mail-button" :href="signIn">Open webmail</a>
+      <a :if="handoff" class="mail-text-link" :href="signIn" data-no-router>Sign in with a mailbox password</a>
+      <a :if="!handoff" class="mail-button" :href="signIn" data-no-router>Open webmail</a>
       <p>Send yourself a message, then look for it in Inbox and Sent.</p>
     </section>
   @endif

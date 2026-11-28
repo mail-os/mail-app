@@ -32,7 +32,7 @@ const hostedLimits = signup ? mailboxLimitsText(signup) : ''
       <dt>Self-hosted</dt>
       <dd>
         <p>Use your own domain and run Mail on your server. You handle DNS, TLS certificates, delivery, backups, and updates.</p>
-        <a class="mail-text-link" href="/self-host">Read the self-hosting guide <span aria-hidden="true">→</span></a>
+        <a class="mail-text-link" href="/self-host" data-stx-link>Read the self-hosting guide <span aria-hidden="true">→</span></a>
       </dd>
     </div>
     <div>
@@ -41,7 +41,7 @@ const hostedLimits = signup ? mailboxLimitsText(signup) : ''
         @if(signupEnabled)
           <p>One personal mailbox with an address ending in <strong>{{ hostedAddress }}</strong>. You’ll need another email address to verify the signup.</p>
           <p>{{ hostedLimits }}</p>
-          <a class="mail-text-link" href="/signup">Create a free mailbox</a>
+          <a class="mail-text-link" href="/signup" data-stx-link>Create a free mailbox</a>
         @else
           <p>One personal mailbox on a Mail service domain. Storage and daily sending limits will be shown when signup opens.</p>
         @endif
@@ -60,7 +60,7 @@ const hostedLimits = signup ? mailboxLimitsText(signup) : ''
             <p>Bring a domain you control. Add the DNS records Mail gives you and test delivery with one mailbox before moving your existing mail.</p>
           @endif
           <p>Use the billing portal to view invoices, update your payment method, or cancel renewal.</p>
-          <a class="mail-text-link" href="/billing">Open billing preview</a>
+          <a class="mail-text-link" href="/billing" data-stx-link>Open billing preview</a>
         @else
           <p>Planned for teams that want to use their own domain and have Mail run the server. Pricing and checkout are still in development.</p>
         @endif
@@ -72,6 +72,6 @@ const hostedLimits = signup ? mailboxLimitsText(signup) : ''
       @include('hosted-policy-links', { hostedLinks: hostedLinks, policyLinkClass: 'mail-text-link' })
     </nav>
   @endif
-  <p class="mt-6"><a class="mail-text-link" href="/help">Get help with setup or sign-in <span aria-hidden="true">→</span></a></p>
+  <p class="mt-6"><a class="mail-text-link" href="/help" data-stx-link>Get help with setup or sign-in <span aria-hidden="true">→</span></a></p>
 </section>
 @endsection

@@ -28,7 +28,7 @@ const deliveryUrl = inbox ? inbox + '/status' : ''
       <dt>Run Mail yourself</dt>
       <dd>
         <p>Try a mailbox on your machine. Sign in, send yourself a message, and check Inbox and Sent before you change your domain’s mail records.</p>
-        <a class="mail-text-link" href="/self-host#try-locally" data-stx-no-router>Try Mail locally <span aria-hidden="true">→</span></a>
+        <a class="mail-text-link" href="/self-host#try-locally" data-no-router>Try Mail locally <span aria-hidden="true">→</span></a>
       </dd>
     </div>
     <div>
@@ -36,10 +36,10 @@ const deliveryUrl = inbox ? inbox + '/status' : ''
       <dd>
         @if(signup)
           <p>Choose an address on <strong class="[overflow-wrap:anywhere]">{{ signup.domain }}</strong>. Enter the code sent to your recovery email, set a mailbox password, and open webmail.</p>
-          <a class="mail-text-link" href="/signup">Create a free mailbox <span aria-hidden="true">→</span></a>
+          <a class="mail-text-link" href="/signup" data-stx-link>Create a free mailbox <span aria-hidden="true">→</span></a>
         @else
           <p>Free hosted signup is closed. Check Hosting for availability.</p>
-          <a class="mail-text-link" href="/plans">See hosting options <span aria-hidden="true">→</span></a>
+          <a class="mail-text-link" href="/plans" data-stx-link>See hosting options <span aria-hidden="true">→</span></a>
         @endif
       </dd>
     </div>
@@ -48,7 +48,7 @@ const deliveryUrl = inbox ? inbox + '/status' : ''
         <dt>Reset a mailbox password</dt>
         <dd>
           <p>Enter your full Mail address on the reset page. If you set a recovery address, look there for the reset link.</p>
-          <a class="mail-text-link" href="{{ recoveryUrl }}">Reset my mailbox password <span aria-hidden="true">→</span></a>
+          <a class="mail-text-link" href="{{ recoveryUrl }}" data-no-router>Reset my mailbox password <span aria-hidden="true">→</span></a>
         </dd>
       </div>
     @endif
@@ -57,7 +57,7 @@ const deliveryUrl = inbox ? inbox + '/status' : ''
         <dt>Get help with hosted Mail</dt>
         <dd>
           <p>Contact the Mail team privately about account access, billing, delivery, or exporting or deleting your account.</p>
-          <a class="mail-text-link" href="{{ hostedLinks.support }}">Contact hosted Mail support <span aria-hidden="true">→</span></a>
+          <a class="mail-text-link" href="{{ hostedLinks.support }}" data-no-router>Contact hosted Mail support <span aria-hidden="true">→</span></a>
         </dd>
       </div>
     @endif
@@ -71,7 +71,7 @@ const deliveryUrl = inbox ? inbox + '/status' : ''
         <dd>
           <p>Use your own domain when you run Mail. Free hosting uses a Mail service domain.</p>
           @if(domainSetupEnabled)
-            <p>In the paid hosted preview, bring a domain whose DNS records you can edit. <a class="mail-text-link" href="/plans">See what setup involves</a>.</p>
+            <p>In the paid hosted preview, bring a domain whose DNS records you can edit. <a class="mail-text-link" href="/plans" data-stx-link>See what setup involves</a>.</p>
           @else
             <p>Managed hosting for a team’s domain is planned.</p>
           @endif
@@ -84,17 +84,17 @@ const deliveryUrl = inbox ? inbox + '/status' : ''
         </div>
         <div>
           <dt>Where can I check the free mailbox limits?</dt>
-          <dd><a class="mail-text-link" href="/plans">Hosting options</a> shows the configured domain, mailbox storage, and daily recipient allowance.</dd>
+          <dd><a class="mail-text-link" href="/plans" data-stx-link>Hosting options</a> shows the configured domain, mailbox storage, and daily recipient allowance.</dd>
         </div>
       @endif
       <div>
         <dt>Can I move existing mail?</dt>
-        <dd>Start with a test mailbox and keep the original account available. The release preview includes an IMAP importer and an operator export for mail, calendars, and contacts. <a class="mail-text-link" href="/self-host#moving-mail" data-stx-no-router>Read about moving a mailbox</a>.</dd>
+        <dd>Start with a test mailbox and keep the original account available. The release preview includes an IMAP importer and an operator export for mail, calendars, and contacts. <a class="mail-text-link" href="/self-host#moving-mail" data-no-router>Read about moving a mailbox</a>.</dd>
       </div>
       @if(deliveryUrl)
         <div>
           <dt>Where can I check Mail delivery?</dt>
-          <dd><a class="mail-text-link" href="{{ inbox }}/login">Sign in to webmail</a>, then open <a class="mail-text-link" href="{{ deliveryUrl }}">Mail delivery status</a> to see available service checks and recorded incidents.</dd>
+          <dd><a class="mail-text-link" href="{{ inbox }}/login" data-no-router>Sign in to webmail</a>, then open <a class="mail-text-link" href="{{ deliveryUrl }}" data-no-router>Mail delivery status</a> to see available service checks and recorded incidents.</dd>
         </div>
       @endif
       <div>

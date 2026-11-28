@@ -16,7 +16,7 @@ const domainSetupEnabled = Boolean(billingConfig && hostedDomainSetupConfig(bill
   <h1>Mailbox billing</h1>
   @if(!billingEnabled)
     <p class="page-intro">Hosted billing is currently unavailable.</p>
-    <a class="mail-text-link" href="/plans">See hosting options</a>
+    <a class="mail-text-link" href="/plans" data-stx-link>See hosting options</a>
   @else
     <p class="page-intro">Choose how many mailboxes you need and review the price in Stripe test mode.</p>
 
@@ -217,7 +217,7 @@ const domainSetupEnabled = Boolean(billingConfig && hostedDomainSetupConfig(bill
     </script>
 
     <p :if="loading" role="status">Loading billing…</p>
-    <p :if="needsLogin"><a class="mail-text-link" href="/login?redirect=%2Fbilling">Sign in to manage billing</a></p>
+    <p :if="needsLogin"><a class="mail-text-link" href="/login?redirect=%2Fbilling" data-no-router>Sign in to manage billing</a></p>
     <p :if="error" class="signup-error" role="alert" :text="error"></p>
     <p :if="ready && checkoutReturned" class="signup-notice" role="status">You can review the payment in your billing portal.</p>
 
@@ -240,10 +240,10 @@ const domainSetupEnabled = Boolean(billingConfig && hostedDomainSetupConfig(bill
       <button type="button" class="mail-button" @click="startBilling(true)" :disabled="busy">Prepare billing portal</button>
     </div>
     @if(domainSetupEnabled)
-      <p class="mt-4" :if="ready"><a class="mail-text-link" href="/domains">Set up a custom domain</a></p>
+      <p class="mt-4" :if="ready"><a class="mail-text-link" href="/domains" data-stx-link>Set up a custom domain</a></p>
     @endif
     <p :if="paymentUrl" class="signup-notice" aria-live="polite">
-      <a class="mail-text-link" :href="paymentUrl" :text="linkLabel"></a>
+      <a class="mail-text-link" :href="paymentUrl" data-no-router :text="linkLabel"></a>
     </p>
     <section :if="ready && (mailboxes.length || mailboxError || (mailboxDomain && canCreateMailbox))" class="signup-form" aria-labelledby="paid-mailboxes-heading">
       <h2 id="paid-mailboxes-heading">Paid mailboxes</h2>
@@ -272,7 +272,7 @@ const domainSetupEnabled = Boolean(billingConfig && hostedDomainSetupConfig(bill
         <button class="justify-self-start mail-button" type="submit" :disabled="webmailOpening">Open webmail</button>
         <p :if="webmailError" class="sm:col-span-2 signup-error" role="alert" :text="webmailError"></p>
       </form>
-      <a :if="hasReadyMailbox && webmailSignIn" class="mail-text-link" :href="webmailSignIn">Sign in with a mailbox password</a>
+      <a :if="hasReadyMailbox && webmailSignIn" class="mail-text-link" :href="webmailSignIn" data-no-router>Sign in with a mailbox password</a>
       <form :if="mailboxDomain && canCreateMailbox" class="grid gap-4 w-full" @submit.prevent="createMailbox()">
         <div :if="mailboxDomains.length > 1">
           <label for="paid-mailbox-domain-picker">Mailbox domain</label>

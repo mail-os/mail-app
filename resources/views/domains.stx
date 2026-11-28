@@ -13,7 +13,7 @@ const mailboxSetupEnabled = Boolean(hostedPaidMailboxConfig())
 </script>
 
 <section class="inner-page mail-width">
-  <a class="mail-text-link" href="/billing">Mailbox billing</a>
+  <a class="mail-text-link" href="/billing" data-stx-link>Mailbox billing</a>
   <h1>Custom domain setup</h1>
   @if(!enabled)
     <p class="page-intro">Custom domain setup is currently unavailable.</p>
@@ -271,7 +271,7 @@ const mailboxSetupEnabled = Boolean(hostedPaidMailboxConfig())
     </script>
 
     <p :if="pending === 'loading'" role="status">Loading domains…</p>
-    <p :if="needsLogin"><a class="mail-text-link" href="/login?redirect=%2Fdomains">Sign in to manage domains</a></p>
+    <p :if="needsLogin"><a class="mail-text-link" href="/login?redirect=%2Fdomains" data-no-router>Sign in to manage domains</a></p>
     <p :if="ready && !canStart">A verified paid subscription is required to add a domain.</p>
     <form :if="ready && canStart" class="domain-entry signup-form" @submit.prevent="updateDomain('add')">
       <div>
@@ -316,18 +316,18 @@ const mailboxSetupEnabled = Boolean(hostedPaidMailboxConfig())
       </dl>
       <p :if="selected?.verifiedAt">Ownership has been verified. Delivery setup is pending.</p>
       @if(mailboxSetupEnabled)
-        <a :if="selected?.verifiedAt && canStart" class="mail-text-link" href="/billing">Set up a paid mailbox</a>
+        <a :if="selected?.verifiedAt && canStart" class="mail-text-link" href="/billing" data-stx-link>Set up a paid mailbox</a>
         <button :if="selected?.verifiedAt && canStart && !teamSetup" type="button" class="mail-button" @click="updateTeam()" :disabled="pending !== ''">Team setup</button>
         <section :if="teamSetup" class="w-full domain-team-panel" aria-labelledby="domain-team-heading">
           <h2 id="domain-team-heading">Team</h2>
           <div :if="teamSetup?.team" class="domain-team-status">
             <p :text="teamSetup?.team?.name"></p>
-            <a :if="teamSetup?.sharedInboxes" class="mail-text-link" :href="teamSetup?.sharedInboxes">Open shared inboxes</a>
+            <a :if="teamSetup?.sharedInboxes" class="mail-text-link" :href="teamSetup?.sharedInboxes" data-no-router>Open shared inboxes</a>
           </div>
           <button :if="teamSetup?.team && sentInvitations === null && canStart" class="mail-button" type="button" @click="updateInvitations('load')" :disabled="pending !== ''">Mailbox invitations</button>
           <section :if="sentInvitations !== null" class="domain-mailbox-invite-panel" aria-labelledby="domain-mailbox-invite-heading">
             <h2 id="domain-mailbox-invite-heading">Invite someone who needs a mailbox</h2>
-            <p>Share the <a class="mail-text-link" href="/mailbox-invitations">mailbox invitations page</a> with your teammate. They’ll sign in with their verified email and choose a password. A seat is used when they accept.</p>
+            <p>Share the <a class="mail-text-link" href="/mailbox-invitations" data-stx-link>mailbox invitations page</a> with your teammate. They’ll sign in with their verified email and choose a password. A seat is used when they accept.</p>
             <form class="domain-mailbox-invite-form" @submit.prevent="updateInvitations('create')">
               <div><label for="mailbox-invite-owner">Team owner mailbox</label>
                 <select id="mailbox-invite-owner" :value="teamOwner" @change="teamOwner.set($event.target.value)" :disabled="pending !== ''">

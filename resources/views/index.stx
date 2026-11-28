@@ -16,11 +16,11 @@ const mobileScreenshotSizes = 'calc(100vw - 3.2rem - 2px)'
     <h1>Email &amp; calendar for your domain</h1>
     <p>Run Mail on your server. Use webmail or your IMAP client. Calendar is in preview.</p>
     <div class="flex flex-wrap gap-4 items-center">
-      <a class="mail-button" href="/self-host">Read the self-hosting guide <span aria-hidden="true">→</span></a>
+      <a class="mail-button" href="/self-host" data-stx-link>Read the self-hosting guide <span aria-hidden="true">→</span></a>
       @if(signupEnabled)
-        <a class="mail-text-link" href="/signup">Create a free mailbox</a>
+        <a class="mail-text-link" href="/signup" data-stx-link>Create a free mailbox</a>
       @else
-        <a class="mail-text-link" href="/plans">See hosting options</a>
+        <a class="mail-text-link" href="/plans" data-stx-link>See hosting options</a>
       @endif
     </div>
   </div>
@@ -82,7 +82,7 @@ const mobileScreenshotSizes = 'calc(100vw - 3.2rem - 2px)'
       <p>Free signup gives you one personal address on the Mail service domain. See the storage and sending limits before you sign up.</p>
     </div>
     <div>
-      <a class="mail-text-link" href="/plans">Check hosting options <span aria-hidden="true">→</span></a>
+      <a class="mail-text-link" href="/plans" data-stx-link>Check hosting options <span aria-hidden="true">→</span></a>
     </div>
   @else
     <div>
