@@ -295,7 +295,7 @@ main form button[type="submit"]:enabled:hover {
   color: var(--ink);
 }
 
-.mail-support-secondary:hover {
+.mail-support-secondary:not(:disabled):hover {
   background: var(--paper);
   border-color: var(--control-border);
 }
