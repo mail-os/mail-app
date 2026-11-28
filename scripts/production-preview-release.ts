@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, readlinkSy
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { PreviewRelease } from './preview-deployment-receipts'
-import { attemptIdPattern, digestPattern, PreviewDeployment, previewFileDigest, revisionPattern, syncPreviewDirectory } from './preview-deployment-receipts'
+import { attemptIdPattern, digestPattern, PreviewCheckError, PreviewDeployment, previewFileDigest, revisionPattern, syncPreviewDirectory } from './preview-deployment-receipts'
 
 const base = '/var/lib/stacks-deployments/mail-app-production'
 const volume = dirname(base)
@@ -77,16 +77,27 @@ function workerRunning(id: string): boolean {
 }
 
 function probe(route: string, want = '200'): string {
-  const reply = command(['curl', '--silent', '--show-error', '--max-time', '5', '--write-out', '\n%{http_code}',
-    '--resolve', `${host}:443:127.0.0.1`, origin + route])
+  let reply: string
+  try {
+    reply = command(['curl', '--silent', '--show-error', '--max-time', '5', '--write-out', '\n%{http_code}',
+      '--resolve', `${host}:443:127.0.0.1`, origin + route])
+  }
+  catch {
+    throw new PreviewCheckError('http_response', `The production preview route ${route} could not be read.`, route)
+  }
   const boundary = reply.lastIndexOf('\n')
   if (reply.slice(boundary + 1) !== want)
-    throw new Error(`The production preview route ${route} did not return HTTP ${want}.`)
+    throw new PreviewCheckError('http_response', `The production preview route ${route} did not return HTTP ${want}.`, route)
   return reply.slice(0, boundary)
 }
 
 function probeFlight(route: string): string {
-  return command(['curl', '--fail', '--silent', '--show-error', '--max-time', '3', `http://127.0.0.1:${flightPort}${route}`])
+  try {
+    return command(['curl', '--fail', '--silent', '--show-error', '--max-time', '3', `http://127.0.0.1:${flightPort}${route}`])
+  }
+  catch {
+    throw new PreviewCheckError('http_response', `The preflight route ${route} could not be read.`, route)
+  }
 }
 
 export function checkPreviewPages(request: (route: string) => string, layer: 'direct' | 'gateway'): void {
@@ -103,7 +114,7 @@ export function checkPreviewPages(request: (route: string) => string, layer: 'di
       })
       .transform(request(route))
     if (headCount !== 1 || canonicals.length !== 1 || canonicals[0] !== origin + path)
-      throw new Error(`The preview page ${route} does not declare exactly one expected public canonical URL.`)
+      throw new PreviewCheckError('page_canonical', `The preview page ${route} does not declare exactly one expected public canonical URL.`, route)
   }
 }
 
@@ -166,7 +177,12 @@ with tarfile.open(sys.argv[1], 'r:gz') as bundle:
       || previewFileDigest(join(prior, 'package.json')) !== previewFileDigest(join(directory, 'package.json'))
       || previewFileDigest(join(prior, 'bun.lock')) !== previewFileDigest(join(directory, 'bun.lock')))
       throw new Error('The preview must use the incumbent frozen dependencies and stable Mail SDK.')
-    command(['cp', '-a', '--reflink=auto', '--', join(prior, 'node_modules'), join(directory, 'node_modules')], 75_000)
+    try {
+      command(['cp', '-a', '--reflink=auto', '--', join(prior, 'node_modules'), join(directory, 'node_modules')], 180_000)
+    }
+    catch {
+      throw new PreviewCheckError('dependency_copy', 'The preview could not copy its frozen dependencies within the release window.')
+    }
     writeFileSync(join(directory, '.archive.sha256'), candidate.digest + '\n', { flag: 'wx' })
     chmodSync(work, 0o711)
     command(['chown', '-hR', 'mail-app-production:mail-app-production', directory], 35_000)
@@ -183,7 +199,7 @@ with tarfile.open(sys.argv[1], 'r:gz') as bundle:
       catch { await Bun.sleep(800) }
     }
     if (!ready)
-      throw new Error('The isolated preview listener did not become ready.')
+      throw new PreviewCheckError('runtime', 'The isolated preview listener did not become ready.')
     checkPreviewPages(probeFlight, 'direct')
     if (!probeFlight('/signup').includes('Free hosted signup is currently unavailable.')
       || !probeFlight('/billing').includes('Hosted billing is currently unavailable.'))
@@ -234,8 +250,11 @@ async function verify(release: PreviewRelease): Promise<string[]> {
       checkStylesheet(probe('/assets/mail/site.css'), target)
       return [publicHome, ...previewPages, ...otherPreviewRoutes, '/assets/mail/site.css', ...noHostedRoutes.map(route => route + ' (404)')]
     }
-    catch {
-      if (attempt === 24) break
+    catch (error) {
+      if (attempt === 24) {
+        if (error instanceof PreviewCheckError) throw error
+        break
+      }
       await Bun.sleep(800)
     }
   }

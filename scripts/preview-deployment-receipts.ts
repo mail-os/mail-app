@@ -13,6 +13,24 @@ export interface PreviewRelease {
 
 type Phase = 'queued' | 'preflight' | 'switching' | 'rollback'
 type Outcome = 'active' | 'rolled_back' | 'failed'
+const checks = ['dependency_copy', 'page_canonical', 'http_response', 'runtime', 'operation'] as const
+const reportedRoutes = ['/', '/product', '/plans', '/self-host', '/help', '/signup', '/billing', '/login', '/healthz', '/assets/mail/site.css']
+type Check = typeof checks[number]
+interface Failure { check: Check, route?: string }
+
+export class PreviewCheckError extends Error {
+  constructor(readonly check: Check, message: string, readonly route?: string) {
+    super(message)
+  }
+}
+
+function failureDetail(error: unknown): Failure {
+  if (!(error instanceof PreviewCheckError) || !checks.includes(error.check))
+    return { check: 'operation' }
+  if (error.route && reportedRoutes.includes(error.route))
+    return { check: error.check, route: error.route }
+  return { check: error.check }
+}
 
 interface Receipt {
   version: 1
@@ -26,6 +44,8 @@ interface Receipt {
   finishedAt: string | null
   verifiedRoutes: string[]
   result?: string
+  candidateFailure?: Failure
+  rollbackFailure?: Failure
 }
 
 interface PreviewHost {
@@ -189,7 +209,8 @@ export class PreviewDeployment {
       this.host.select(receipt.candidate)
       return this.finish(receipt, 'active', 'verified', await this.host.verify(receipt.candidate))
     }
-    catch {
+    catch (error) {
+      receipt = this.save({ ...receipt, candidateFailure: failureDetail(error) })
       return this.settle(receipt)
     }
   }
@@ -219,25 +240,31 @@ export class PreviewDeployment {
       try {
         return this.finish(receipt, 'active', 'verified_after_interruption', await this.host.verify(receipt.candidate))
       }
-      catch {
-        receipt = this.save({ ...receipt, phase: 'rollback' })
+      catch (error) {
+        receipt = this.save({ ...receipt, phase: 'rollback', candidateFailure: receipt.candidateFailure ?? failureDetail(error) })
       }
     }
-    if (sameRelease(this.host.current(), receipt.candidate)) {
-      if (receipt.phase !== 'rollback')
+    try {
+      if (sameRelease(this.host.current(), receipt.candidate)) {
+        if (receipt.phase !== 'rollback')
+          receipt = this.save({ ...receipt, phase: 'rollback' })
+        this.host.select(receipt.incumbent)
+      }
+      let verifiedRoutes: string[]
+      try { verifiedRoutes = await this.host.verify(receipt.incumbent) }
+      catch {
+        // A process may have stopped after atomically restoring the symlink.
+        if (!sameRelease(this.host.current(), receipt.incumbent))
+          throw new Error('The retained preview could not be verified.')
         receipt = this.save({ ...receipt, phase: 'rollback' })
-      this.host.select(receipt.incumbent)
+        this.host.select(receipt.incumbent)
+        verifiedRoutes = await this.host.verify(receipt.incumbent)
+      }
+      return this.finish(receipt, 'rolled_back', 'incumbent_verified', verifiedRoutes)
     }
-    let verifiedRoutes: string[]
-    try { verifiedRoutes = await this.host.verify(receipt.incumbent) }
-    catch {
-      // A process may have stopped after atomically restoring the symlink.
-      if (!sameRelease(this.host.current(), receipt.incumbent))
-        throw new Error('The retained preview could not be verified.')
-      receipt = this.save({ ...receipt, phase: 'rollback' })
-      this.host.select(receipt.incumbent)
-      verifiedRoutes = await this.host.verify(receipt.incumbent)
+    catch (error) {
+      this.save({ ...receipt, phase: 'rollback', rollbackFailure: failureDetail(error) })
+      throw error
     }
-    return this.finish(receipt, 'rolled_back', 'incumbent_verified', verifiedRoutes)
   }
 }

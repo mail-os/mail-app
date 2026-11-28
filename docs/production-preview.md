@@ -31,6 +31,8 @@ The command retains the archive and queues a systemd worker. Repeating the same 
 
 The status reads the server receipt and compares its two revisions and digests with the selected release. For a successful current deployment, expect `state: active` and `currentMatches: candidate`. A historical successful attempt may now show `currentMatches: other` after a later release. Keep the previous release directory for rollback.
 
+When a check fails, inspect `receipt.candidateFailure` for the check name and public route, if available. `receipt.rollbackFailure` records an independent failure to restore or verify the retained release. Older receipts can omit these fields.
+
 If status reports `running`, observe the same attempt. If it reports `recovery_required`, run `recover ATTEMPT_UUID` with the same script. Recovery verifies the current selection and settles the interrupted record. It retains a verified candidate, restores the incumbent when the candidate fails its checks, or records a failure before the switch. If the current release matches neither recorded revision and digest, inspect the later release before making another change.
 
 The worker logs are available with `journalctl -u mail-app-production-preview-ATTEMPT_UUID.service`. Receipts and the submitted archives are stored under the private `attempts/` directory on the production preview deployment volume.

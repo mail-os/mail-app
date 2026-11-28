@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { PreviewDeployment, previewFileDigest } from '../../scripts/preview-deployment-receipts'
+import { PreviewCheckError, PreviewDeployment, previewFileDigest } from '../../scripts/preview-deployment-receipts'
 import { checkPreviewPages } from '../../scripts/production-preview-release'
 
 const firstId = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'
@@ -69,6 +69,7 @@ function fixture() {
   const candidate = { revision: '2'.repeat(40), digest: previewFileDigest(archive) }
   let running = false
   let wrongPageLayer: 'direct' | 'gateway' | undefined
+  let failRollback = false
   const selections: string[] = []
   const app = new PreviewDeployment(attempts, {
     current: () => JSON.parse(readFileSync(pointer, 'utf8')),
@@ -86,6 +87,8 @@ function fixture() {
       writeFileSync(pointer, JSON.stringify(release))
     },
     verify: async (release) => {
+      if (failRollback && release.revision === incumbent.revision)
+        throw new PreviewCheckError('http_response', 'raw response at a private fixture path', '/help')
       const wrongPage = wrongPageLayer === 'gateway' && release.revision === candidate.revision
       checkPreviewPages(route => previewPage(previewOrigin + (wrongPage ? '/product' : route)), 'gateway')
       return verified
@@ -95,6 +98,7 @@ function fixture() {
     root, archive, attempts, candidate, pointer, app, selections,
     workerStopped: () => { running = false },
     failCandidate: (layer: 'direct' | 'gateway') => { wrongPageLayer = layer },
+    setRollbackUnavailable: (value: boolean) => { failRollback = value },
     close: () => rmSync(root, { recursive: true, force: true }),
   }
 }
@@ -132,7 +136,9 @@ test('a wrong page from the direct listener stops the candidate before selection
   try {
     run.failCandidate('direct')
     run.app.start(firstId, run.candidate, incumbent, run.archive)
-    expect(await run.app.work(firstId)).toMatchObject({ state: 'failed', result: 'ended_before_switch', verifiedRoutes: [] })
+    expect(await run.app.work(firstId)).toMatchObject({
+      state: 'failed', result: 'ended_before_switch', verifiedRoutes: [], candidateFailure: { check: 'page_canonical', route: '/plans' },
+    })
     run.workerStopped()
     expect(run.selections).toEqual([])
     expect(run.app.status(firstId)).toMatchObject({ currentMatches: 'incumbent', state: 'failed' })
@@ -145,10 +151,32 @@ test('a wrong page from the gateway rolls back and verifies the retained preview
   try {
     run.failCandidate('gateway')
     run.app.start(firstId, run.candidate, incumbent, run.archive)
-    expect(await run.app.work(firstId)).toMatchObject({ state: 'rolled_back', result: 'incumbent_verified', verifiedRoutes: verified })
+    expect(await run.app.work(firstId)).toMatchObject({
+      state: 'rolled_back', result: 'incumbent_verified', verifiedRoutes: verified, candidateFailure: { check: 'page_canonical', route: '/plans' },
+    })
     run.workerStopped()
     expect(run.selections).toEqual([run.candidate.revision, incumbent.revision])
     expect(run.app.status(firstId)).toMatchObject({ currentMatches: 'incumbent', state: 'rolled_back' })
+  }
+  finally { run.close() }
+})
+
+test('a retained preview transport failure persists separately and survives recovery', async () => {
+  const run = fixture()
+  try {
+    run.failCandidate('gateway')
+    run.setRollbackUnavailable(true)
+    run.app.start(firstId, run.candidate, incumbent, run.archive)
+    await expect(run.app.work(firstId)).rejects.toThrow()
+    run.workerStopped()
+    const details = {
+      candidateFailure: { check: 'page_canonical', route: '/plans' },
+      rollbackFailure: { check: 'http_response', route: '/help' },
+    }
+    expect(run.app.status(firstId)).toMatchObject({ state: 'recovery_required', currentMatches: 'incumbent', receipt: details })
+    expect(readFileSync(join(run.attempts, firstId + '.json'), 'utf8')).not.toContain('private fixture')
+    run.setRollbackUnavailable(false)
+    expect(await run.app.recover(firstId)).toMatchObject({ state: 'rolled_back', ...details })
   }
   finally { run.close() }
 })
