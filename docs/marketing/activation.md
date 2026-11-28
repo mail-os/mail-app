@@ -9,7 +9,17 @@
 
 The free mailbox scheduler polls up to 25 active signups every five minutes, waiting a day before checking an incomplete result again. A draft, an IMAP import, and an allowance rejection do not qualify. SMTP acceptance can precede external delivery. The timestamp is preserved if files later move or disappear. Native activity starts with the upgraded binary.
 
-Set `MAIL_PRODUCT_METRICS_ORIGIN` to the app origin and `MAIL_PRODUCT_METRICS_DB` to a persistent SQLite file to collect guide opens. Use separate stores for preview and production. From the app directory, run `bun scripts/report-product-activation.ts 2026-11-01 2026-12-01` with the guide, signup, and billing database paths for one environment. The end date is exclusive. The output contains UTC daily counts and totals. An unconfigured source, a new database, and a source with no observations all yield an empty series.
+Set `MAIL_PRODUCT_METRICS_ORIGIN` to the app origin and `MAIL_PRODUCT_METRICS_DB` to a persistent SQLite file to collect guide opens. Use separate stores for preview and production. From the app directory, run `bun scripts/report-product-activation.ts 2026-11-01 2026-12-01` with the guide, signup, and billing database paths for one environment. The end date is exclusive. The report gives UTC daily counts, totals, and a `sources` status for each event.
+
+| Source status | Meaning |
+| --- | --- |
+| `unconfigured` | The report has no database path for this event. |
+| `missing_database` | The supplied path does not exist. |
+| `missing_table` | The database opens, but its measurement table is absent. |
+| `unreadable` | The path or query failed, or the returned observations contain an invalid UTC day, event, or count. Other sources are still reported. |
+| `readable` | The measurement table was queried for this window. |
+
+Use a zero from a `readable` source as zero stored observations for that window. Check that collection was enabled and that the database retains data for the full window before using the total as launch evidence. Treat the other states as missing evidence even though their totals remain zero for existing report consumers. Both billing events use the same source.
 
 ## Five first-click sessions
 
