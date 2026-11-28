@@ -37,6 +37,35 @@ body {
   font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
 }
 
+/* The built-in Stacks auth pages use neutral utility text over Mail surfaces. */
+main p.text-neutral-500,
+main :is(input, textarea)[placeholder]::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+main form :is(input[type="email"], input[type="password"], input[type="text"], input:not([type]), textarea, select):not([aria-invalid="true"]):not(:disabled) {
+  border-color: var(--control-border);
+}
+
+main form button[type="submit"] {
+  /* Clear disabled opacity before the enabled button receives keyboard focus. */
+  transition-property: background-color, border-color, box-shadow, color, transform;
+}
+
+main form :is(
+  input[type="email"], input[type="password"], input[type="text"], input[type="checkbox"],
+  input:not([type]), textarea, select, button[type="submit"]
+):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+main form div:has(> a[href="/forgot-password"]) {
+  flex-wrap: wrap;
+  gap: .65rem .85rem;
+}
+
 a:focus-visible,
 .signup-ready-title:focus-visible,
 .guide-section pre:focus-visible {
@@ -141,13 +170,18 @@ a:focus-visible,
   gap: .65rem;
   min-height: var(--control-height);
   padding: .65rem 1rem;
-  background: var(--button);
-  border: 1px solid var(--button);
-  color: white;
   border-radius: .6rem;
 }
 
-.mail-button:hover {
+.mail-button,
+main form button[type="submit"] {
+  background: var(--button);
+  border: 1px solid var(--button);
+  color: white;
+}
+
+.mail-button:not(:disabled):hover,
+main form button[type="submit"]:enabled:hover {
   background: var(--button-hover);
   border-color: var(--button-hover);
 }

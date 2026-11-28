@@ -204,10 +204,10 @@ def verify_in_browser(origin, inbox, domain, verification_code, output, axe_scri
                 page.on("pageerror", lambda error: errors.append(str(error)))
 
                 def capture(name):
-                    page.screenshot(path=output / f"{name}.png", full_page=True)
+                    page.screenshot(path=output / f"{name}.png", full_page=True, animations="disabled")
                     (output / f"{name}.yml").write_text(main.aria_snapshot())
 
-                def scan(state, screenshot=None):
+                def scan(state, screenshot=None, inspect=None):
                     if not axe_script:
                         if screenshot:
                             capture(f"{label}-{screenshot}")
@@ -215,6 +215,8 @@ def verify_in_browser(origin, inbox, domain, verification_code, output, axe_scri
                     for appearance, states in scans.items():
                         page.emulate_media(color_scheme=appearance)
                         assert page.evaluate("document.documentElement.scrollWidth") <= width, (label, appearance, state)
+                        if inspect:
+                            inspect(appearance)
                         if state in ("signup-code", "signup-invalid-code"):
                             kind = "status" if state == "signup-code" else "alert"
                             notice = main.get_by_role(kind).locator("p")
@@ -232,6 +234,22 @@ def verify_in_browser(origin, inbox, domain, verification_code, output, axe_scri
 
                 def activate(control):
                     control.tap() if touch else control.press("Enter")
+
+                def inspect_sign_in(appearance):
+                    submit.focus()
+                    page.keyboard.press("Shift+Tab")
+                    page.keyboard.press("Tab")
+                    expect(submit).to_be_focused()
+                    styles = submit.evaluate("""button => {
+                        const style = getComputedStyle(button)
+                        return { opacity: style.opacity, transition: style.transitionProperty,
+                                 fill: style.backgroundColor, border: style.borderTopColor,
+                                 outline: style.outlineStyle, outlineWidth: style.outlineWidth }
+                    }""")
+                    assert styles["opacity"] == "1", (label, appearance, styles)
+                    assert not {"all", "opacity"}.intersection(styles["transition"].replace(" ", "").split(",")), (label, appearance, styles)
+                    assert styles["fill"] == styles["border"], (label, appearance, styles)
+                    assert (styles["outline"], styles["outlineWidth"]) == ("solid", "2px"), (label, appearance, styles)
 
                 page.goto(origin + "/")
                 expect(page.locator("script[data-stx-hmr]")).to_have_count(0)
@@ -264,8 +282,28 @@ def verify_in_browser(origin, inbox, domain, verification_code, output, axe_scri
                 expect(main.get_by_text("or cancel renewal.", exact=False)).to_be_visible()
                 scan("plans", screenshot="plans" if axe_script else None)
                 activate(main.get_by_role("link", name="Open billing preview"))
-                expect(main.get_by_role("link", name="Sign in to manage billing")).to_be_visible()
+                sign_in = main.get_by_role("link", name="Sign in to manage billing")
+                expect(sign_in).to_be_visible()
                 scan("billing-sign-in-gate")
+
+                if axe_script:
+                    activate(sign_in)
+                    submit = main.get_by_role("button", name="Sign in", exact=True)
+                    expect(submit).to_be_disabled()
+                    main.get_by_role("textbox", name="Email address").fill(recovery)
+                    main.get_by_label("Password", exact=True).fill(secrets.token_hex(18))
+                    expect(submit).to_be_enabled()
+                    scan("hosted-sign-in", screenshot="sign-in", inspect=inspect_sign_in)
+
+                    activate(main.get_by_role("link", name="Sign up"))
+                    expect(main.get_by_role("button", name="Create account")).to_be_visible()
+                    scan("hosted-registration", screenshot="register")
+
+                    page.goto(origin + "/forgot-password")
+                    expect(main.get_by_role("button", name="Send reset link")).to_be_visible()
+                    expect(main.locator('a[href="/login"]')).to_have_count(1)
+                    expect(main.get_by_role("link", name="Back to sign in")).to_be_visible()
+                    scan("hosted-password-recovery", screenshot="forgot-password")
 
                 page.goto(origin + "/plans")
                 activate(main.get_by_role("link", name="Create a free mailbox"))
@@ -404,6 +442,8 @@ def verify(binary, sdk, sandbox, *, handoff=False, measure=False, watchdog=None,
     if browser_output:
         # Match the packaged staging renderer behind the fixture's HTTPS proxy.
         app_env.update(APP_ENV="staging", NODE_ENV="production", BUN_ENV="production")
+        if axe_script:
+            app_env["STACKS_DEFAULT_ROUTES"] = "auth"
     app_env["MAIL_PROVISIONING_SDK_CANDIDATE"] = str(sdk) if sdk else ""
     if not watchdog:
         app_env.update(MAIL_HOSTED_BILLING_ENABLED="true", STRIPE_SECRET_KEY="sk_test_mailfixture",

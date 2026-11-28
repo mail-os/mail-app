@@ -27,6 +27,9 @@
       "version": "0.75.643",
     },
   },
+  "patchedDependencies": {
+    "@stacksjs/defaults@0.75.643": "patches/@stacksjs%2Fdefaults@0.75.643.patch",
+  },
   "overrides": {
     "@stacksjs/ts-svg": "0.1.8",
     "ts-images": "https://registry.pantry.dev/ts-images@dccb1f5",

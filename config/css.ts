@@ -11,6 +11,7 @@ import type { CssOptions } from '@stacksjs/ts-css/engine'
  * @see https://github.com/stacksjs/ts-css
  */
 export default {
+  darkMode: 'media',
   content: [
     './resources/views/**/*.{stx,html}',
     './resources/**/*.{stx,html}',

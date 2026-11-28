@@ -1,0 +1,13 @@
+diff --git a/resources/components/Dashboard/Auth/ForgotPassword.stx b/resources/components/Dashboard/Auth/ForgotPassword.stx
+index d3cb2d663f1df7dab6632e09db63b08ae92afca9..c9e9a03a52136576438b7429491f497fe6303343 100644
+--- a/resources/components/Dashboard/Auth/ForgotPassword.stx
++++ b/resources/components/Dashboard/Auth/ForgotPassword.stx
+@@ -90,7 +90,7 @@ function retry(): void {
+   <!-- Back to Login -->
+   <p class="mt-6 text-center text-neutral-500 text-sm dark:text-neutral-400">
+     <a href="/login" class="inline-flex gap-1 items-center font-medium text-blue-600 dark:text-blue-400 hover:text-blue-500 dark:hover:text-blue-300">
+-      <div class="h-4 w-4 i-hugeicons-arrow-left-01"></div>
++      <span aria-hidden="true" class="h-4 w-4 i-hugeicons-arrow-left-01"></span>
+       Back to sign in
+     </a>
+   </p>
