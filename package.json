@@ -88,7 +88,7 @@
     "bun-plugin-stx": "0.2.908"
   },
   "overrides": {
-    "ts-images": "0.2.35",
+    "ts-images": "https://registry.pantry.dev/ts-images@dccb1f5",
     "@stacksjs/ts-svg": "0.1.8"
   }
 }

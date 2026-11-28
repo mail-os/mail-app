@@ -49,6 +49,14 @@ jobs:
       - name: Lint
         run: bun buddy lint
 
+      - name: Check authored and built stx pages
+        timeout-minutes: 8
+        env:
+          SITE_URL: https://mail.stacksjs.com
+        run: |
+          bun buddy build:views
+          bun buddy lint --stx
+
   typecheck:
     name: Typecheck
     runs-on: ubuntu-latest
