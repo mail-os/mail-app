@@ -12,16 +12,51 @@ const incumbent = { revision: '1'.repeat(40), digest: 'a'.repeat(64) }
 const verified = ['/product', '/login', '/healthz', '/billing (404)']
 const stateModule = fileURLToPath(new URL('../../scripts/preview-deployment-receipts.ts', import.meta.url))
 
-test('preview checks the homepage through each layer and keeps the public canonical URL', () => {
+const previewOrigin = 'https://mail.stacksjs.com'
+
+function previewPage(canonical: string): string {
+  return `<html><head><link href="${canonical}" rel="canonical"></head><body><main>Mail preview</main></body></html>`
+}
+
+test('preview verifies the four route identities and keeps the homepage public canonical through each layer', () => {
   for (const [layer, home] of [['direct', '/'], ['gateway', '/product']] as const) {
     const requests: string[] = []
     checkPreviewPages((route) => {
       requests.push(route)
-      return route === home ? '<link rel="canonical" href="https://mail.stacksjs.com/product">' : ''
+      return previewPage(previewOrigin + (route === home ? '/product' : route))
     }, layer)
     expect(requests).toEqual([home, '/plans', '/self-host', '/help'])
   }
-  expect(() => checkPreviewPages(() => '<link rel="canonical" href="http://127.0.0.1:18339/">', 'direct')).toThrow('public canonical URL')
+  expect(() => checkPreviewPages(() => previewPage('http://127.0.0.1:18339/'), 'direct')).toThrow('public canonical URL')
+})
+
+test('preview rejects a successful HTTP response that carries the wrong or ambiguous page identity', () => {
+  const wrongPage = previewPage(previewOrigin + '/product')
+  expect(() => checkPreviewPages(() => wrongPage, 'gateway')).toThrow('/plans')
+
+  const plan = previewPage(previewOrigin + '/plans')
+  const withoutCanonical = plan.replace('<link', '<!-- <link').replace('</head>', '--></head>')
+  expect(() => checkPreviewPages(route => route === '/plans' ? withoutCanonical : wrongPage, 'gateway')).toThrow('/plans')
+
+  const twoCanonicals = plan.replace('</head>', `<link rel="canonical" href="${previewOrigin}/product"></head>`)
+  expect(() => checkPreviewPages(route => route === '/plans' ? twoCanonicals : wrongPage, 'gateway')).toThrow('/plans')
+})
+
+test('preview reads its canonical only from the document head', () => {
+  const url = previewOrigin + '/plans'
+  const link = `<link rel="alternate CANONICAL" href="${url}">`
+  const response = (plans: string) => (route: string) => route === '/plans' ? plans : previewPage(previewOrigin + route)
+
+  const validHead = `<html><head><template><link rel="canonical" href="/unused"></template>${link}</head><body></body></html>`
+  expect(() => checkPreviewPages(response(validHead), 'gateway')).not.toThrow()
+
+  for (const invalid of [
+    `<html><head><template>${link}</template></head><body></body></html>`,
+    `<html><head></head><body><head>${link}</head></body></html>`,
+    `<html><body></body><head>${link}</head></html>`,
+  ]) {
+    expect(() => checkPreviewPages(response(invalid), 'gateway')).toThrow('/plans')
+  }
 })
 
 function fixture() {
@@ -33,26 +68,33 @@ function fixture() {
   writeFileSync(pointer, JSON.stringify(incumbent))
   const candidate = { revision: '2'.repeat(40), digest: previewFileDigest(archive) }
   let running = false
-  let failVerification = false
+  let wrongPageLayer: 'direct' | 'gateway' | undefined
   const selections: string[] = []
   const app = new PreviewDeployment(attempts, {
     current: () => JSON.parse(readFileSync(pointer, 'utf8')),
     workerRunning: () => running,
     enqueue: () => { running = true },
-    prepare: async (_candidate, retained) => expect(previewFileDigest(retained)).toBe(candidate.digest),
+    prepare: async (_candidate, retained) => {
+      expect(previewFileDigest(retained)).toBe(candidate.digest)
+      checkPreviewPages((route) => {
+        const page = wrongPageLayer === 'direct' || route === '/' ? '/product' : route
+        return previewPage(previewOrigin + page)
+      }, 'direct')
+    },
     select: (release) => {
       selections.push(release.revision)
       writeFileSync(pointer, JSON.stringify(release))
     },
     verify: async (release) => {
-      if (failVerification && release.revision === candidate.revision) throw new Error('fixture route failure')
+      const wrongPage = wrongPageLayer === 'gateway' && release.revision === candidate.revision
+      checkPreviewPages(route => previewPage(previewOrigin + (wrongPage ? '/product' : route)), 'gateway')
       return verified
     },
   })
   return {
     root, archive, attempts, candidate, pointer, app, selections,
     workerStopped: () => { running = false },
-    failCandidate: () => { failVerification = true },
+    failCandidate: (layer: 'direct' | 'gateway') => { wrongPageLayer = layer },
     close: () => rmSync(root, { recursive: true, force: true }),
   }
 }
@@ -85,10 +127,23 @@ test('the preview archives and reserves one stable attempt, then reports the act
   finally { run.close() }
 })
 
-test('a failed candidate check rolls back and verifies the retained preview', async () => {
+test('a wrong page from the direct listener stops the candidate before selection', async () => {
   const run = fixture()
   try {
-    run.failCandidate()
+    run.failCandidate('direct')
+    run.app.start(firstId, run.candidate, incumbent, run.archive)
+    expect(await run.app.work(firstId)).toMatchObject({ state: 'failed', result: 'ended_before_switch', verifiedRoutes: [] })
+    run.workerStopped()
+    expect(run.selections).toEqual([])
+    expect(run.app.status(firstId)).toMatchObject({ currentMatches: 'incumbent', state: 'failed' })
+  }
+  finally { run.close() }
+})
+
+test('a wrong page from the gateway rolls back and verifies the retained preview', async () => {
+  const run = fixture()
+  try {
+    run.failCandidate('gateway')
     run.app.start(firstId, run.candidate, incumbent, run.archive)
     expect(await run.app.work(firstId)).toMatchObject({ state: 'rolled_back', result: 'incumbent_verified', verifiedRoutes: verified })
     run.workerStopped()
@@ -164,7 +219,7 @@ test('interrupted recovery restores an unhealthy switched candidate', async () =
   try {
     run.app.start(firstId, run.candidate, incumbent, run.archive)
     await stopWorker(run, 'switching')
-    run.failCandidate()
+    run.failCandidate('gateway')
     expect(await run.app.recover(firstId)).toMatchObject({ state: 'rolled_back', verifiedRoutes: verified })
     expect(run.app.status(firstId)).toMatchObject({ currentMatches: 'incumbent' })
   }
