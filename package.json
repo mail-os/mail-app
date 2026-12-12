@@ -58,15 +58,15 @@
     "probe:integrations": "./buddy integrations:probe"
   },
   "dependencies": {
-    "@stacksjs/actions": "^0.75.643",
+    "@stacksjs/actions": "^0.75.829",
     "@stacksjs/env": "^0.75.643",
     "@stacksjs/mail": "0.3.26",
     "@stacksjs/path": "^0.75.643",
-    "@stacksjs/payments": "0.75.693",
-    "@stacksjs/stx": "0.2.908",
-    "@stacksjs/support": "0.75.712",
+    "@stacksjs/payments": "0.75.829",
+    "@stacksjs/stx": "0.2.1030",
+    "@stacksjs/support": "0.75.829",
     "dns2": "3.1.1",
-    "stacks": "^0.75.643"
+    "stacks": "^0.75.829"
   },
   "workspaces": [
     "storage/framework",
@@ -82,10 +82,10 @@
     "commit-msg": "bun x gitlint --edit \"$1\""
   },
   "devDependencies": {
-    "@actions/expressions": "0.3.61",
-    "@stacksjs/components": "0.2.908",
+    "@actions/expressions": "0.3.62",
+    "@stacksjs/components": "0.2.1030",
     "better-dx": "^0.2.39",
-    "bun-plugin-stx": "0.2.908"
+    "bun-plugin-stx": "0.2.1030"
   },
   "overrides": {
     "ts-images": "https://registry.pantry.dev/ts-images@dccb1f5",
