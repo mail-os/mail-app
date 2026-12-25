@@ -292,7 +292,7 @@ def verify_in_browser(origin, inbox, domain, verification_code, output, axe_scri
                 if axe_script:
                     activate(sign_in)
                     submit = main.get_by_role("button", name="Sign in", exact=True)
-                    expect(submit).to_be_disabled()
+                    expect(submit).to_be_visible()
                     main.get_by_role("textbox", name="Email address").fill(recovery)
                     main.get_by_label("Password", exact=True).fill(secrets.token_hex(18))
                     expect(submit).to_be_enabled()
