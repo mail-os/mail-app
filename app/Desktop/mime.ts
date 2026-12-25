@@ -16,9 +16,28 @@ export interface ExtractedAttachment extends ParsedAttachment {
   content: Buffer
 }
 
+export interface OutgoingAttachment {
+  filename: string
+  contentType: string
+  content: Buffer
+}
+
 export interface ParsedLink {
   label: string
   url: string
+}
+
+export type AuthVerdict = 'pass' | 'fail' | 'softfail' | 'neutral' | 'none'
+
+export interface MessageAuthStatus {
+  spf: AuthVerdict
+  dkim: AuthVerdict
+  dmarc: AuthVerdict
+}
+
+export interface UnsubscribeInfo {
+  url?: string
+  mailto?: string
 }
 
 export interface ParsedMimeMessage {
@@ -33,11 +52,46 @@ export interface ParsedMimeMessage {
   inReplyTo: string
   references: string
   rawHeaders: string
+  authStatus: MessageAuthStatus
+  unsubscribe: UnsubscribeInfo | null
   text: string
   html: string
   snippet: string
   links: ParsedLink[]
   attachments: ParsedAttachment[]
+}
+
+const MIME_BY_EXT: Readonly<Record<string, string>> = {
+  '.pdf': 'application/pdf',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.json': 'application/json',
+  '.zip': 'application/zip',
+  '.gz': 'application/gzip',
+  '.tar': 'application/x-tar',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.ics': 'text/calendar',
+  '.eml': 'message/rfc822',
+}
+
+export function guessContentType(filename: string): string {
+  const dot = filename.lastIndexOf('.')
+  if (dot >= 0) {
+    const ext = filename.slice(dot).toLowerCase()
+    if (MIME_BY_EXT[ext])
+      return MIME_BY_EXT[ext]!
+  }
+  return 'application/octet-stream'
 }
 
 function decodeCharset(bytes: Buffer, charset: string): string {
@@ -116,6 +170,49 @@ export function computeThreadKey(input: {
   if (input.messageId)
     return `id:${input.messageId.trim().toLowerCase()}`
   return 'misc:untitled'
+}
+
+function normalizeVerdict(raw?: string): AuthVerdict {
+  const value = (raw || '').trim().toLowerCase()
+  if (value === 'pass' || value === 'bestguesspass')
+    return 'pass'
+  if (value === 'fail' || value === 'hardfail' || value === 'permerror')
+    return 'fail'
+  if (value === 'softfail' || value === 'temperror')
+    return 'softfail'
+  if (value === 'neutral')
+    return 'neutral'
+  return 'none'
+}
+
+export function parseAuthenticationResults(headerValue: string): MessageAuthStatus {
+  const text = headerValue || ''
+  const spfMatch = text.match(/\bspf=([a-z]+)/i)
+  const dkimMatch = text.match(/\bdkim=([a-z]+)/i)
+  const dmarcMatch = text.match(/\bdmarc=([a-z]+)/i)
+  return {
+    spf: normalizeVerdict(spfMatch?.[1]),
+    dkim: normalizeVerdict(dkimMatch?.[1]),
+    dmarc: normalizeVerdict(dmarcMatch?.[1]),
+  }
+}
+
+export function parseListUnsubscribe(headerValue: string): UnsubscribeInfo | null {
+  if (!headerValue || !headerValue.trim())
+    return null
+  const matches = headerValue.match(/<([^>]+)>/g) ?? []
+  let url: string | undefined
+  let mailto: string | undefined
+  for (const raw of matches) {
+    const inner = raw.slice(1, -1).trim()
+    if (!url && /^https?:\/\//i.test(inner))
+      url = inner
+    else if (!mailto && /^mailto:/i.test(inner))
+      mailto = inner.slice(7).split('?', 1)[0]!.trim()
+  }
+  if (!url && !mailto)
+    return null
+  return { ...(url ? { url } : {}), ...(mailto ? { mailto } : {}) }
 }
 
 export function parseAddressList(raw: string): ParsedAddress[] {
@@ -364,15 +461,11 @@ export function buildSnippet(text: string, maxLen = 160): string {
   return `${compact.slice(0, maxLen - 1).trimEnd()}…`
 }
 
-/**
- * Clean a partial IMAP `BODY.PEEK[TEXT]<0.768>` chunk into a crisp 1-2 line preview.
- */
 export function buildPreviewFromImapBodyChunk(rawChunk: string): string {
   if (!rawChunk || !rawChunk.trim())
     return ''
   let text = rawChunk
 
-  // Strip leading MIME boundary & part headers if this is a multipart body preview.
   if (/^\s*--[^\r\n]+\r?\n/.test(text)) {
     const sections = text.split(/--[^\r\n]+\r?\n/).slice(1)
     const firstReadable = sections.find(section => !/content-disposition:\s*attachment/i.test(section)) ?? sections[0] ?? ''
@@ -396,7 +489,6 @@ export function buildPreviewFromImapBodyChunk(rawChunk: string): string {
   if (/<[a-z][\s\S]*>/i.test(text))
     text = htmlToReadableText(text)
 
-  // Drop dangling MIME boundary tokens or long base64 noise.
   const cleaned = text
     .replace(/--[A-Za-z0-9_=-]{8,}/g, ' ')
     .replace(/[A-Za-z0-9+/]{64,}={0,2}/g, ' ')
@@ -439,6 +531,10 @@ export function parseMimeMessage(raw: string): ParsedMimeMessage {
   const dateMs = Number.isFinite(parsedMs) ? parsedMs : Date.now()
   const date = new Date(dateMs).toISOString()
 
+  const authHeader = headers['authentication-results'] || headers['arc-authentication-results'] || ''
+  const authStatus = parseAuthenticationResults(authHeader)
+  const unsubscribe = parseListUnsubscribe(headers['list-unsubscribe'] || '')
+
   const acc = { textParts: [] as string[], htmlParts: [] as string[], attachments: [] as ParsedAttachment[] }
   walkMimeEntity(raw, acc)
 
@@ -458,6 +554,8 @@ export function parseMimeMessage(raw: string): ParsedMimeMessage {
     inReplyTo: (headers['in-reply-to'] || '').trim(),
     references: (headers.references || '').trim(),
     rawHeaders: rawHeaderBlock.trim(),
+    authStatus,
+    unsubscribe,
     text,
     html,
     snippet: buildSnippet(text),
@@ -479,6 +577,13 @@ function formatMailboxHeader(name: string, email: string): string {
   return `"${encodeHeaderIfNeeded(cleanName)}" <${email}>`
 }
 
+function wrapBase64(b64: string): string {
+  const lines: string[] = []
+  for (let i = 0; i < b64.length; i += 76)
+    lines.push(b64.slice(i, i + 76))
+  return lines.join('\r\n')
+}
+
 export function buildRfc5322Message(input: {
   fromName: string
   fromEmail: string
@@ -488,6 +593,7 @@ export function buildRfc5322Message(input: {
   text: string
   inReplyTo?: string
   references?: string
+  attachments?: OutgoingAttachment[]
 }): { messageId: string, raw: string } {
   const domain = input.fromEmail.split('@')[1] || 'mail.stacksjs.com'
   const messageId = `<${Date.now()}.${randomBytes(8).toString('hex')}@${domain}>`
@@ -506,13 +612,41 @@ export function buildRfc5322Message(input: {
     lines.push(`In-Reply-To: ${input.inReplyTo.replace(/[\r\n]+/g, '')}`)
   if (input.references)
     lines.push(`References: ${input.references.replace(/[\r\n]+/g, ' ')}`)
+  lines.push('MIME-Version: 1.0', 'X-Mailer: Mail (Stacks + Craft)')
+
+  const attachments = input.attachments ?? []
+  if (attachments.length === 0) {
+    lines.push(
+      'Content-Type: text/plain; charset=UTF-8',
+      'Content-Transfer-Encoding: 8bit',
+      '',
+      input.text.replace(/\r?\n/g, '\r\n'),
+    )
+    return { messageId, raw: `${lines.join('\r\n')}\r\n` }
+  }
+
+  const boundary = `MailOS_${randomBytes(12).toString('hex')}`
+  lines.push(`Content-Type: multipart/mixed; boundary="${boundary}"`, '')
   lines.push(
-    'MIME-Version: 1.0',
+    `--${boundary}`,
     'Content-Type: text/plain; charset=UTF-8',
     'Content-Transfer-Encoding: 8bit',
-    'X-Mailer: Mail (Stacks + Craft)',
     '',
     input.text.replace(/\r?\n/g, '\r\n'),
   )
+
+  for (const att of attachments) {
+    const safeName = sanitizeDownloadFilename(att.filename).replace(/"/g, '')
+    const ctype = att.contentType || guessContentType(safeName)
+    lines.push(
+      `--${boundary}`,
+      `Content-Type: ${ctype}; name="${encodeHeaderIfNeeded(safeName)}"`,
+      `Content-Disposition: attachment; filename="${encodeHeaderIfNeeded(safeName)}"`,
+      'Content-Transfer-Encoding: base64',
+      '',
+      wrapBase64(att.content.toString('base64')),
+    )
+  }
+  lines.push(`--${boundary}--`)
   return { messageId, raw: `${lines.join('\r\n')}\r\n` }
 }

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { FolderRole, ImapFolder, ImapFullMessage, ImapMessageSummary } from './imap-client'
-import type { ParsedLink } from './mime'
+import type { MessageAuthStatus, ParsedLink, UnsubscribeInfo } from './mime'
 import { computeThreadKey } from './mime'
 
 export interface CachedFolder {
@@ -36,6 +36,9 @@ export interface CachedMessage {
   size: number
   snippet: string
   rawHeaders: string | null
+  authStatus: MessageAuthStatus | null
+  unsubscribe: UnsubscribeInfo | null
+  snoozedUntilMs: number | null
   bodyText: string | null
   links: ParsedLink[]
   attachments: Array<{ filename: string, contentType: string, size: number }>
@@ -51,6 +54,26 @@ export interface LocalDraft {
   inReplyTo: string
   references: string
   updatedAt: string
+}
+
+export interface ScheduledEmail {
+  id: string
+  accountId: string
+  toText: string
+  ccText: string
+  subject: string
+  body: string
+  inReplyTo: string
+  references: string
+  attachmentPaths: string[]
+  sendAtMs: number
+  createdAt: string
+}
+
+export interface ContactSuggestion {
+  name: string
+  email: string
+  count: number
 }
 
 export interface AccountSyncStatus {
@@ -128,6 +151,18 @@ function parseJsonArray<T>(raw: string | null): T[] {
   }
 }
 
+function parseJsonObject<T>(raw: string | null): T | null {
+  if (!raw)
+    return null
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed as T : null
+  }
+  catch {
+    return null
+  }
+}
+
 export class MailCacheStore {
   private db: Database
 
@@ -178,6 +213,9 @@ export class MailCacheStore {
         size INTEGER NOT NULL DEFAULT 0,
         snippet TEXT NOT NULL DEFAULT '',
         raw_headers TEXT,
+        auth_json TEXT,
+        unsubscribe_json TEXT,
+        snoozed_until_ms INTEGER,
         body_text TEXT,
         links_json TEXT NOT NULL DEFAULT '[]',
         attachments_json TEXT NOT NULL DEFAULT '[]',
@@ -196,6 +234,26 @@ export class MailCacheStore {
         updated_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS scheduled_sends (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        to_text TEXT NOT NULL,
+        cc_text TEXT NOT NULL DEFAULT '',
+        subject TEXT NOT NULL DEFAULT '',
+        body TEXT NOT NULL DEFAULT '',
+        in_reply_to TEXT NOT NULL DEFAULT '',
+        references_hdr TEXT NOT NULL DEFAULT '',
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        send_at_ms INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS account_prefs (
+        account_id TEXT PRIMARY KEY,
+        signature TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS sync_status (
         account_id TEXT PRIMARY KEY,
         ok INTEGER NOT NULL DEFAULT 1,
@@ -204,9 +262,11 @@ export class MailCacheStore {
       );
     `)
 
-    // Smoothly upgrade pre-existing local mail-cache.db files on Chris's machine.
     this.ensureColumn('messages', 'thread_key', `TEXT NOT NULL DEFAULT ''`)
     this.ensureColumn('messages', 'raw_headers', 'TEXT')
+    this.ensureColumn('messages', 'auth_json', 'TEXT')
+    this.ensureColumn('messages', 'unsubscribe_json', 'TEXT')
+    this.ensureColumn('messages', 'snoozed_until_ms', 'INTEGER')
     this.ensureColumn('messages', 'links_json', `TEXT NOT NULL DEFAULT '[]'`)
 
     this.db.exec(`
@@ -214,6 +274,8 @@ export class MailCacheStore {
       CREATE INDEX IF NOT EXISTS idx_messages_account_role_date ON messages (account_id, role, date_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_starred ON messages (is_starred, date_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages (account_id, thread_key, date_ms ASC);
+      CREATE INDEX IF NOT EXISTS idx_messages_snoozed ON messages (snoozed_until_ms);
+      CREATE INDEX IF NOT EXISTS idx_scheduled_due ON scheduled_sends (send_at_ms ASC);
     `)
   }
 
@@ -342,8 +404,9 @@ export class MailCacheStore {
       INSERT INTO messages (
         account_id, folder, role, uid, subject, from_name, from_email,
         to_json, cc_json, date_iso, date_ms, message_id, in_reply_to, references_hdr, thread_key,
-        is_read, is_starred, has_attachments, size, snippet, raw_headers, body_text, links_json, attachments_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        is_read, is_starred, has_attachments, size, snippet, raw_headers, auth_json, unsubscribe_json,
+        body_text, links_json, attachments_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(account_id, folder, uid) DO UPDATE SET
         thread_key = excluded.thread_key,
         is_read = excluded.is_read,
@@ -351,6 +414,8 @@ export class MailCacheStore {
         has_attachments = excluded.has_attachments,
         snippet = excluded.snippet,
         raw_headers = excluded.raw_headers,
+        auth_json = excluded.auth_json,
+        unsubscribe_json = excluded.unsubscribe_json,
         body_text = excluded.body_text,
         links_json = excluded.links_json,
         attachments_json = excluded.attachments_json
@@ -376,6 +441,8 @@ export class MailCacheStore {
       msg.size,
       msg.snippet,
       msg.rawHeaders || '',
+      JSON.stringify(msg.authStatus ?? null),
+      JSON.stringify(msg.unsubscribe ?? null),
       msg.text,
       JSON.stringify(msg.links ?? []),
       JSON.stringify(msg.attachments),
@@ -413,6 +480,9 @@ export class MailCacheStore {
       size: Number(row.size || 0),
       snippet: String(row.snippet || ''),
       rawHeaders: row.raw_headers === null || row.raw_headers === undefined ? null : String(row.raw_headers),
+      authStatus: parseJsonObject<MessageAuthStatus>(row.auth_json),
+      unsubscribe: parseJsonObject<UnsubscribeInfo>(row.unsubscribe_json),
+      snoozedUntilMs: row.snoozed_until_ms === null || row.snoozed_until_ms === undefined ? null : Number(row.snoozed_until_ms),
       bodyText: row.body_text === null || row.body_text === undefined ? null : String(row.body_text),
       links: parseJsonArray<ParsedLink>(row.links_json),
       attachments: parseJsonArray<{ filename: string, contentType: string, size: number }>(row.attachments_json),
@@ -421,7 +491,7 @@ export class MailCacheStore {
 
   listMessages(query: {
     accountId?: string
-    role?: FolderRole | 'all'
+    role?: FolderRole | 'snoozed' | 'all'
     search?: string
     unreadOnly?: boolean
     starredOnly?: boolean
@@ -430,6 +500,7 @@ export class MailCacheStore {
     const clauses: string[] = []
     const params: Array<string | number> = []
     const parsedSearch = parseSearchQuery(query.search || '')
+    const now = Date.now()
 
     if (query.accountId && query.accountId !== 'all') {
       clauses.push('m.account_id = ?')
@@ -439,12 +510,20 @@ export class MailCacheStore {
       clauses.push('LOWER(m.account_id) LIKE ?')
       params.push(`%${parsedSearch.account}%`)
     }
-    if (query.starredOnly || query.role === 'starred' || parsedSearch.isStarred) {
+    if (query.role === 'snoozed') {
+      clauses.push('m.snoozed_until_ms IS NOT NULL AND m.snoozed_until_ms > ?')
+      params.push(now)
+    }
+    else if (query.starredOnly || query.role === 'starred' || parsedSearch.isStarred) {
       clauses.push('m.is_starred = 1')
     }
     else if (query.role && query.role !== 'all') {
       clauses.push('m.role = ?')
       params.push(query.role)
+      if (query.role === 'inbox') {
+        clauses.push('(m.snoozed_until_ms IS NULL OR m.snoozed_until_ms <= ?)')
+        params.push(now)
+      }
     }
     if (query.unreadOnly || parsedSearch.isUnread)
       clauses.push('m.is_read = 0')
@@ -473,6 +552,7 @@ export class MailCacheStore {
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
     const limit = Math.min(Math.max(query.limit ?? 100, 1), 300)
+    const orderBy = query.role === 'snoozed' ? 'ORDER BY m.snoozed_until_ms ASC' : 'ORDER BY m.date_ms DESC'
     const rows = this.db.prepare(`
       SELECT
         m.*,
@@ -485,7 +565,7 @@ export class MailCacheStore {
         END AS thread_count
       FROM messages m
       ${where}
-      ORDER BY m.date_ms DESC
+      ${orderBy}
       LIMIT ?
     `).all(...params, limit) as Array<Record<string, any>>
     return rows.map(row => this.mapRow(row))
@@ -505,6 +585,31 @@ export class MailCacheStore {
       'SELECT * FROM messages WHERE account_id = ? AND thread_key = ? ORDER BY date_ms ASC LIMIT 30',
     ).all(accountId, threadKey) as Array<Record<string, any>>
     return rows.map(row => this.mapRow(row))
+  }
+
+  setSnooze(accountId: string, folder: string, uid: number, untilMs: number | null): void {
+    this.db.prepare(
+      'UPDATE messages SET snoozed_until_ms = ? WHERE account_id = ? AND folder = ? AND uid = ?',
+    ).run(untilMs, accountId, folder, uid)
+  }
+
+  wakeDueSnoozed(now = Date.now()): CachedMessage[] {
+    const dueRows = this.db.prepare(
+      'SELECT * FROM messages WHERE snoozed_until_ms IS NOT NULL AND snoozed_until_ms <= ?',
+    ).all(now) as Array<Record<string, any>>
+    if (dueRows.length === 0)
+      return []
+    this.db.prepare(
+      'UPDATE messages SET snoozed_until_ms = NULL, is_read = 0 WHERE snoozed_until_ms IS NOT NULL AND snoozed_until_ms <= ?',
+    ).run(now)
+    return dueRows.map(row => this.mapRow({ ...row, snoozed_until_ms: null, is_read: 0 }))
+  }
+
+  snoozedCount(now = Date.now()): number {
+    const row = this.db.prepare(
+      'SELECT COUNT(*) AS c FROM messages WHERE snoozed_until_ms IS NOT NULL AND snoozed_until_ms > ?',
+    ).get(now) as { c?: number } | null
+    return Number(row?.c || 0)
   }
 
   getUnreadMessagesByAccount(accountId: string, role: FolderRole = 'inbox'): Array<{ folder: string, uid: number }> {
@@ -548,7 +653,7 @@ export class MailCacheStore {
 
   moveCachedMessage(accountId: string, fromFolder: string, uid: number, targetFolder: string, targetRole: FolderRole): void {
     this.db.prepare(
-      'UPDATE messages SET folder = ?, role = ? WHERE account_id = ? AND folder = ? AND uid = ?',
+      'UPDATE messages SET folder = ?, role = ?, snoozed_until_ms = NULL WHERE account_id = ? AND folder = ? AND uid = ?',
     ).run(targetFolder, targetRole, accountId, fromFolder, uid)
   }
 
@@ -556,6 +661,135 @@ export class MailCacheStore {
     this.db.prepare(
       'DELETE FROM messages WHERE account_id = ? AND folder = ? AND uid = ?',
     ).run(accountId, folder, uid)
+  }
+
+  // Contacts autocomplete from synced history
+  searchContacts(query = '', limit = 12): ContactSuggestion[] {
+    const q = query.trim().toLowerCase()
+    const rows = this.db.prepare(`
+      SELECT from_name, from_email, COUNT(*) AS freq
+      FROM messages
+      WHERE from_email != ''
+      GROUP BY LOWER(from_email)
+      ORDER BY freq DESC
+      LIMIT 250
+    `).all() as Array<{ from_name: string, from_email: string, freq: number }>
+
+    const seen = new Map<string, ContactSuggestion>()
+    for (const row of rows) {
+      const email = String(row.from_email || '').trim()
+      if (!email || !email.includes('@'))
+        continue
+      const key = email.toLowerCase()
+      const name = String(row.from_name || email).trim()
+      if (q && !key.includes(q) && !name.toLowerCase().includes(q))
+        continue
+      seen.set(key, { name, email, count: Number(row.freq || 1) })
+    }
+    return [...seen.values()].slice(0, limit)
+  }
+
+  // Per-account signatures
+  getAccountPrefs(): Record<string, { signature: string }> {
+    const rows = this.db.prepare('SELECT account_id, signature FROM account_prefs').all() as Array<{ account_id: string, signature: string }>
+    const out: Record<string, { signature: string }> = {}
+    for (const row of rows)
+      out[String(row.account_id)] = { signature: String(row.signature || '') }
+    return out
+  }
+
+  saveAccountSignature(accountId: string, signature: string): void {
+    this.db.prepare(`
+      INSERT INTO account_prefs (account_id, signature, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(account_id) DO UPDATE SET
+        signature = excluded.signature,
+        updated_at = excluded.updated_at
+    `).run(accountId, signature, new Date().toISOString())
+  }
+
+  // Scheduled Sends
+  listScheduled(): ScheduledEmail[] {
+    const rows = this.db.prepare(
+      'SELECT * FROM scheduled_sends ORDER BY send_at_ms ASC LIMIT 50',
+    ).all() as Array<Record<string, any>>
+    return rows.map(row => ({
+      id: String(row.id),
+      accountId: String(row.account_id),
+      toText: String(row.to_text),
+      ccText: String(row.cc_text || ''),
+      subject: String(row.subject || ''),
+      body: String(row.body || ''),
+      inReplyTo: String(row.in_reply_to || ''),
+      references: String(row.references_hdr || ''),
+      attachmentPaths: parseJsonArray<string>(row.attachments_json),
+      sendAtMs: Number(row.send_at_ms),
+      createdAt: String(row.created_at),
+    }))
+  }
+
+  queueScheduled(input: {
+    accountId: string
+    toText: string
+    ccText?: string
+    subject: string
+    body: string
+    inReplyTo?: string
+    references?: string
+    attachmentPaths?: string[]
+    sendAtMs: number
+  }): ScheduledEmail {
+    const id = randomUUID()
+    const createdAt = new Date().toISOString()
+    const attachmentPaths = input.attachmentPaths ?? []
+    this.db.prepare(`
+      INSERT INTO scheduled_sends (
+        id, account_id, to_text, cc_text, subject, body, in_reply_to, references_hdr,
+        attachments_json, send_at_ms, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      input.accountId,
+      input.toText,
+      input.ccText || '',
+      input.subject,
+      input.body,
+      input.inReplyTo || '',
+      input.references || '',
+      JSON.stringify(attachmentPaths),
+      input.sendAtMs,
+      createdAt,
+    )
+    return {
+      id,
+      accountId: input.accountId,
+      toText: input.toText,
+      ccText: input.ccText || '',
+      subject: input.subject,
+      body: input.body,
+      inReplyTo: input.inReplyTo || '',
+      references: input.references || '',
+      attachmentPaths,
+      sendAtMs: input.sendAtMs,
+      createdAt,
+    }
+  }
+
+  takeDueScheduled(now = Date.now()): ScheduledEmail[] {
+    const due = this.listScheduled().filter(item => item.sendAtMs <= now)
+    for (const item of due)
+      this.db.prepare('DELETE FROM scheduled_sends WHERE id = ?').run(item.id)
+    return due
+  }
+
+  deleteScheduled(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM scheduled_sends WHERE id = ?').run(id)
+    return Number(res.changes || 0) > 0
+  }
+
+  scheduledCount(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS c FROM scheduled_sends').get() as { c?: number } | null
+    return Number(row?.c || 0)
   }
 
   // Local Drafts CRUD
@@ -634,7 +868,7 @@ export class MailCacheStore {
     return Number(row?.c || 0)
   }
 
-  countsByAccount(): Record<string, {
+  countsByAccount(now = Date.now()): Record<string, {
     inboxUnread: number
     inboxTotal: number
     starred: number
@@ -645,15 +879,15 @@ export class MailCacheStore {
     const rows = this.db.prepare(`
       SELECT
         account_id,
-        SUM(CASE WHEN role = 'inbox' AND is_read = 0 THEN 1 ELSE 0 END) AS inbox_unread,
-        SUM(CASE WHEN role = 'inbox' THEN 1 ELSE 0 END) AS inbox_total,
+        SUM(CASE WHEN role = 'inbox' AND is_read = 0 AND (snoozed_until_ms IS NULL OR snoozed_until_ms <= ?) THEN 1 ELSE 0 END) AS inbox_unread,
+        SUM(CASE WHEN role = 'inbox' AND (snoozed_until_ms IS NULL OR snoozed_until_ms <= ?) THEN 1 ELSE 0 END) AS inbox_total,
         SUM(CASE WHEN is_starred = 1 THEN 1 ELSE 0 END) AS starred,
         SUM(CASE WHEN role = 'sent' THEN 1 ELSE 0 END) AS sent_total,
         SUM(CASE WHEN role = 'junk' THEN 1 ELSE 0 END) AS junk_total,
         SUM(CASE WHEN role = 'trash' THEN 1 ELSE 0 END) AS trash_total
       FROM messages
       GROUP BY account_id
-    `).all() as Array<Record<string, any>>
+    `).all(now, now) as Array<Record<string, any>>
 
     const out: Record<string, {
       inboxUnread: number

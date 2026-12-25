@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer'
 import * as tls from 'node:tls'
 import type { MailAccountConfig } from './accounts'
-import type { ParsedLink } from './mime'
+import type { MessageAuthStatus, ParsedLink, UnsubscribeInfo } from './mime'
 import {
   buildPreviewFromImapBodyChunk,
   computeThreadKey,
@@ -42,6 +42,8 @@ export interface ImapMessageSummary {
 
 export interface ImapFullMessage extends ImapMessageSummary {
   rawHeaders: string
+  authStatus: MessageAuthStatus
+  unsubscribe: UnsubscribeInfo | null
   text: string
   html: string
   links: ParsedLink[]
@@ -392,6 +394,8 @@ export class ImapClient {
       }),
       hasAttachments: parsed.attachments.length > 0,
       rawHeaders: parsed.rawHeaders,
+      authStatus: parsed.authStatus,
+      unsubscribe: parsed.unsubscribe,
       text: parsed.text,
       html: parsed.html,
       snippet: parsed.snippet,

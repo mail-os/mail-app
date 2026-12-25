@@ -5,7 +5,8 @@ export const DEFAULT_DESKTOP_AGENT_URL = 'http://127.0.0.1:47911'
 const ORIGIN_STORAGE_KEY = 'mail.native.origin.v1'
 const WEBMAIL_STORAGE_KEY = 'mail.native.webmail.v1'
 
-export type MailboxFolder = 'inbox' | 'starred' | 'sent' | 'archive' | 'junk' | 'trash'
+export type MailboxFolder = 'inbox' | 'starred' | 'snoozed' | 'sent' | 'archive' | 'junk' | 'trash'
+export type BatchAction = 'markRead' | 'markUnread' | 'star' | 'unstar' | 'archive' | 'trash'
 
 export interface MailHealthSnapshot {
   ok: boolean
@@ -40,6 +41,7 @@ export interface DesktopMailAccount {
   sentTotal: number
   junkTotal: number
   trashTotal: number
+  signature: string
   syncOk: boolean
   lastSyncedAt: string | null
   syncError: string | null
@@ -51,9 +53,24 @@ export interface DesktopMailAttachment {
   size: number
 }
 
+export interface DesktopPickedFile extends DesktopMailAttachment {
+  path: string
+}
+
 export interface DesktopMailLink {
   label: string
   url: string
+}
+
+export interface DesktopAuthStatus {
+  spf: string
+  dkim: string
+  dmarc: string
+}
+
+export interface DesktopUnsubscribe {
+  url?: string
+  mailto?: string
 }
 
 export interface DesktopMailMessage {
@@ -82,6 +99,9 @@ export interface DesktopMailMessage {
   size: number
   snippet: string
   rawHeaders: string | null
+  authStatus: DesktopAuthStatus | null
+  unsubscribe: DesktopUnsubscribe | null
+  snoozedUntilMs: number | null
   bodyText: string | null
   links: DesktopMailLink[]
   attachments: DesktopMailAttachment[]
@@ -97,6 +117,26 @@ export interface DesktopMailDraft {
   inReplyTo: string
   references: string
   updatedAt: string
+}
+
+export interface DesktopScheduledEmail {
+  id: string
+  accountId: string
+  toText: string
+  ccText: string
+  subject: string
+  body: string
+  inReplyTo: string
+  references: string
+  attachmentPaths: string[]
+  sendAtMs: number
+  createdAt: string
+}
+
+export interface DesktopContact {
+  name: string
+  email: string
+  count: number
 }
 
 export function readEventText(event: unknown): string {
@@ -119,8 +159,6 @@ export function readEventText(event: unknown): string {
 export function desktopAgentBaseUrl(): string {
   try {
     const g = globalThis as Record<string, any>
-    // Inside Craft AppKit, relative `/api/...` URLs resolve automatically against
-    // the bound loopback `--api-url` with the authenticated `stacks_desktop` cookie.
     if (g.__stxNativeBridge && typeof g.__stxNativeBridge === 'object')
       return ''
     const fromCraft = String(g.craft?.config?.apiUrl ?? '').trim()
@@ -171,12 +209,41 @@ export function saveWebmailOrigin(origin: string): string {
   return normalized
 }
 
+export function computeSnoozePresetMs(preset: 'later' | 'tomorrow' | 'next_week'): number {
+  const now = new Date()
+  if (preset === 'later')
+    return now.getTime() + 3 * 3_600_000
+  if (preset === 'tomorrow') {
+    const d = new Date(now)
+    d.setDate(d.getDate() + 1)
+    d.setHours(9, 0, 0, 0)
+    return d.getTime()
+  }
+  const d = new Date(now)
+  const daysToMonday = ((8 - d.getDay()) % 7) || 7
+  d.setDate(d.getDate() + daysToMonday)
+  d.setHours(9, 0, 0, 0)
+  return d.getTime()
+}
+
+export function computeSchedulePresetMs(preset: 'hour' | 'tomorrow_morning'): number {
+  const now = new Date()
+  if (preset === 'hour')
+    return now.getTime() + 3_600_000
+  const d = new Date(now)
+  d.setDate(d.getDate() + 1)
+  d.setHours(9, 0, 0, 0)
+  return d.getTime()
+}
+
 export function formatRelativeDate(dateMs: number): string {
   if (!dateMs || !Number.isFinite(dateMs))
     return ''
   const now = new Date()
   const target = new Date(dateMs)
   const diffMs = now.getTime() - target.getTime()
+  if (diffMs < 0)
+    return target.toLocaleDateString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
   if (diffMs < 60_000)
     return 'Now'
   if (diffMs < 3_600_000)
@@ -242,9 +309,32 @@ export async function fetchDesktopAccounts(): Promise<{
   totalUnread: number
   totalStarred: number
   draftCount: number
+  snoozedCount: number
+  scheduledCount: number
   syncing: boolean
 }> {
   return agentRequest('/api/desktop/accounts')
+}
+
+export async function saveAccountSignature(accountId: string, signature: string): Promise<{
+  ok: boolean
+  accounts: DesktopMailAccount[]
+}> {
+  return agentRequest('/api/desktop/account-prefs', {
+    method: 'POST',
+    body: JSON.stringify({ accountId, signature }),
+  })
+}
+
+export async function fetchContacts(q = ''): Promise<{ ok: boolean, contacts: DesktopContact[] }> {
+  const qs = new URLSearchParams()
+  if (q.trim())
+    qs.set('q', q.trim())
+  return agentRequest(`/api/desktop/contacts?${qs.toString()}`)
+}
+
+export async function pickAttachmentFiles(): Promise<{ ok: boolean, files: DesktopPickedFile[] }> {
+  return agentRequest('/api/desktop/pick-files', { method: 'POST' })
 }
 
 export async function syncDesktopAccounts(accountId = 'all', limit = 40): Promise<{
@@ -252,6 +342,8 @@ export async function syncDesktopAccounts(accountId = 'all', limit = 40): Promis
   results: Array<{ accountId: string, ok: boolean, synced: number, newUnread?: number, error?: string }>
   accounts: DesktopMailAccount[]
   draftCount: number
+  snoozedCount: number
+  scheduledCount: number
 }> {
   return agentRequest('/api/desktop/accounts/sync', {
     method: 'POST',
@@ -321,6 +413,34 @@ export async function deleteDesktopDraft(id: string): Promise<{ ok: boolean, dra
   })
 }
 
+export async function fetchScheduledEmails(): Promise<{ ok: boolean, items: DesktopScheduledEmail[] }> {
+  return agentRequest('/api/desktop/scheduled')
+}
+
+export async function queueScheduledEmail(input: {
+  accountId: string
+  to: string
+  cc?: string
+  subject: string
+  text: string
+  inReplyTo?: string
+  references?: string
+  attachmentPaths?: string[]
+  draftId?: string
+  sendAtMs: number
+}): Promise<{ ok: boolean, item: DesktopScheduledEmail, scheduledCount: number, draftCount: number }> {
+  return agentRequest('/api/desktop/scheduled', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+}
+
+export async function cancelScheduledEmail(id: string): Promise<{ ok: boolean, scheduledCount: number }> {
+  return agentRequest(`/api/desktop/scheduled/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  })
+}
+
 export async function fetchDesktopMessages(params: {
   account?: string
   folder?: MailboxFolder
@@ -364,6 +484,39 @@ export async function downloadAttachment(
   return agentRequest(`/api/desktop/messages/${encodeURIComponent(accountId)}/${uid}/attachments/${index}/save`, {
     method: 'POST',
     body: JSON.stringify({ folder, reveal }),
+  })
+}
+
+export async function exportMessageEml(
+  accountId: string,
+  uid: number,
+  folder: string,
+): Promise<{ ok: boolean, filename: string, path: string }> {
+  return agentRequest(`/api/desktop/messages/${encodeURIComponent(accountId)}/${uid}/export`, {
+    method: 'POST',
+    body: JSON.stringify({ folder, reveal: true }),
+  })
+}
+
+export async function snoozeDesktopMessage(
+  accountId: string,
+  folder: string,
+  uid: number,
+  untilMs: number | null,
+): Promise<{ ok: boolean, snoozedCount: number, accounts: DesktopMailAccount[] }> {
+  return agentRequest('/api/desktop/messages/snooze', {
+    method: 'POST',
+    body: JSON.stringify({ accountId, folder, uid, untilMs }),
+  })
+}
+
+export async function batchUpdateMessages(
+  action: BatchAction,
+  items: Array<{ accountId: string, folder: string, uid: number }>,
+): Promise<{ ok: boolean, count: number, accounts: DesktopMailAccount[] }> {
+  return agentRequest('/api/desktop/messages/batch', {
+    method: 'POST',
+    body: JSON.stringify({ action, items }),
   })
 }
 
@@ -421,6 +574,7 @@ export async function sendDesktopEmail(payload: {
   text: string
   inReplyTo?: string
   references?: string
+  attachmentPaths?: string[]
   draftId?: string
 }): Promise<{ ok: boolean, messageId: string, from: string, accepted: string[], draftCount: number }> {
   return agentRequest('/api/desktop/send', {

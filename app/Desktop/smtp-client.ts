@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer'
 import * as net from 'node:net'
 import * as tls from 'node:tls'
 import type { MailAccountConfig } from './accounts'
+import type { OutgoingAttachment } from './mime'
 import { buildRfc5322Message } from './mime'
 
 export interface SmtpSendRequest {
@@ -11,6 +12,7 @@ export interface SmtpSendRequest {
   text: string
   inReplyTo?: string
   references?: string
+  attachments?: OutgoingAttachment[]
 }
 
 export interface SmtpSendResult {
@@ -241,6 +243,7 @@ export async function sendSmtpMessage(
     text: request.text,
     inReplyTo: request.inReplyTo,
     references: request.references,
+    attachments: request.attachments,
   })
 
   const conn = await openSmtpConnection(account, timeoutMs)

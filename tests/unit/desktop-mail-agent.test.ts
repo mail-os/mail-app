@@ -16,9 +16,12 @@ import {
   decodeMimeWords,
   extractAttachmentsFromRaw,
   extractSafeLinks,
+  guessContentType,
   htmlToReadableText,
   normalizeThreadSubject,
   parseAddressList,
+  parseAuthenticationResults,
+  parseListUnsubscribe,
   parseMimeMessage,
   sanitizeDownloadFilename,
 } from '../../app/Desktop/mime'
@@ -363,5 +366,143 @@ describe('MIME, attachments, snippets, threads, search operators, and public /ap
     expect(body.ok).toBe(true)
     expect(body.service).toBe('mail')
     expect(typeof body.version).toBe('string')
+  })
+
+  test('parses SPF/DKIM/DMARC auth results, List-Unsubscribe, and builds multipart outgoing attachments', () => {
+    const auth = parseAuthenticationResults('mx.google.com; dkim=pass header.i=@stacksjs.com; spf=pass smtp.mailfrom=chris@stacksjs.com; dmarc=fail')
+    expect(auth).toEqual({ spf: 'pass', dkim: 'pass', dmarc: 'fail' })
+
+    const unsub = parseListUnsubscribe('<mailto:unsubscribe@news.example?subject=unsubscribe>, <https://news.example/unsub/123>')
+    expect(unsub).toEqual({ url: 'https://news.example/unsub/123', mailto: 'unsubscribe@news.example' })
+    expect(guessContentType('invoice.pdf')).toBe('application/pdf')
+
+    const built = buildRfc5322Message({
+      fromName: 'Chris Breuer',
+      fromEmail: 'chris@stacksjs.com',
+      to: ['team@stacksjs.com'],
+      subject: 'Attached Spec',
+      text: 'See attached PDF and notes.',
+      attachments: [
+        { filename: 'notes.txt', contentType: 'text/plain; charset=utf-8', content: Buffer.from('Hello attachment!', 'utf8') },
+      ],
+    })
+    const parsed = parseMimeMessage(built.raw)
+    expect(parsed.text).toBe('See attached PDF and notes.')
+    expect(parsed.attachments).toHaveLength(1)
+    expect(parsed.attachments[0]!.filename).toBe('notes.txt')
+    const extracted = extractAttachmentsFromRaw(built.raw)
+    expect(extracted[0]!.content.toString('utf8')).toBe('Hello attachment!')
+  })
+
+  test('supports Snooze, Scheduled Send, Signatures, Contacts autocomplete, and Batch updates via NativeAgent', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mail-power-test-'))
+    try {
+      const envPath = join(dir, 'mail-accounts.env')
+      writeFileSync(envPath, [
+        'WORK_EMAIL=chris@stacksjs.com',
+        'WORK_USERNAME=chris',
+        'WORK_PASSWORD=secret-pass',
+        'WORK_IMAP_HOST=mail.stacksjs.com',
+        'WORK_SMTP_HOST=mail.stacksjs.com',
+      ].join('\n'))
+
+      const agent = createMailDesktopAgent({
+        dataDir: dir,
+        envPath,
+        dbPath: join(dir, 'cache.db'),
+        autoSyncOnBoot: false,
+      })
+      try {
+        agent.store.upsertSummaries('work', 'INBOX', 'inbox', [
+          {
+            uid: 10,
+            flags: [],
+            isRead: false,
+            isStarred: false,
+            size: 512,
+            subject: 'Follow up tomorrow',
+            fromName: 'Taylor',
+            fromEmail: 'taylor@example.test',
+            toList: ['chris@stacksjs.com'],
+            ccList: [],
+            date: '2026-12-25T10:00:00.000Z',
+            dateMs: 10_000,
+            messageId: '<10@example.test>',
+            inReplyTo: '',
+            references: '',
+            threadKey: 'sub:follow up tomorrow',
+            snippet: 'Ping me tomorrow morning',
+            hasAttachments: false,
+          },
+        ])
+
+        // Contacts autocomplete
+        const contactsRes = await (await agent.handler(new Request('http://127.0.0.1:47911/api/desktop/contacts?q=tay'))).json() as { contacts: Array<{ email: string }> }
+        expect(contactsRes.contacts).toHaveLength(1)
+        expect(contactsRes.contacts[0]!.email).toBe('taylor@example.test')
+
+        // Per-account signature
+        const sigRes = await agent.handler(new Request('http://127.0.0.1:47911/api/desktop/account-prefs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ accountId: 'work', signature: 'Chris Breuer — Stacks' }),
+        }))
+        const sigJson = await sigRes.json() as { accounts: Array<{ signature: string }> }
+        expect(sigJson.accounts[0]!.signature).toBe('Chris Breuer — Stacks')
+
+        // Snooze hides from Inbox and shows in Snoozed until due
+        const futureMs = Date.now() + 3_600_000
+        const snoozeRes = await agent.handler(new Request('http://127.0.0.1:47911/api/desktop/messages/snooze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ accountId: 'work', folder: 'INBOX', uid: 10, untilMs: futureMs }),
+        }))
+        expect((await snoozeRes.json() as { snoozedCount: number }).snoozedCount).toBe(1)
+        expect(agent.store.listMessages({ role: 'inbox' })).toHaveLength(0)
+        expect(agent.store.listMessages({ role: 'snoozed' })).toHaveLength(1)
+
+        // Wake due snoozed
+        const woken = agent.store.wakeDueSnoozed(futureMs + 1000)
+        expect(woken).toHaveLength(1)
+        expect(agent.store.listMessages({ role: 'inbox' })).toHaveLength(1)
+
+        // Scheduled send queue + cancel
+        const schedRes = await agent.handler(new Request('http://127.0.0.1:47911/api/desktop/scheduled', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            accountId: 'work',
+            to: 'taylor@example.test',
+            subject: 'Scheduled note',
+            text: 'Sending later!',
+            sendAtMs: Date.now() + 7_200_000,
+          }),
+        }))
+        const schedJson = await schedRes.json() as { ok: boolean, item: { id: string }, scheduledCount: number }
+        expect(schedJson.ok).toBe(true)
+        expect(schedJson.scheduledCount).toBe(1)
+
+        const delSched = await agent.handler(new Request(`http://127.0.0.1:47911/api/desktop/scheduled/${schedJson.item.id}`, { method: 'DELETE' }))
+        expect((await delSched.json() as { scheduledCount: number }).scheduledCount).toBe(0)
+
+        // Batch markRead
+        const batchRes = await agent.handler(new Request('http://127.0.0.1:47911/api/desktop/messages/batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'markRead',
+            items: [{ accountId: 'work', folder: 'INBOX', uid: 10 }],
+          }),
+        }))
+        expect((await batchRes.json() as { count: number }).count).toBe(1)
+        expect(agent.store.getMessage('work', 'INBOX', 10)?.isRead).toBe(true)
+      }
+      finally {
+        agent.close()
+      }
+    }
+    finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

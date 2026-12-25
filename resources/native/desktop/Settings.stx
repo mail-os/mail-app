@@ -49,6 +49,7 @@ import {
   loadWebmailOrigin,
   readEventText,
   removeDesktopAccount,
+  saveAccountSignature,
   saveMailOrigin,
   saveWebmailOrigin,
   syncDesktopAccounts,
@@ -105,6 +106,8 @@ const accounts = state<DesktopMailAccount[]>([])
 const envPathLabel = state('~/.config/mail-accounts.env')
 const accountNote = state('')
 const testingId = state('')
+const editingSigId = state('')
+const sigDraft = state('')
 const addingAccount = state(false)
 const newEmail = state('')
 const newLabel = state('')
@@ -215,6 +218,28 @@ async function deleteAccount(id: string): Promise<void> {
   }
   catch (err) {
     accountNote.set(err instanceof Error ? err.message : 'Could not remove account.')
+  }
+}
+
+function startEditSignature(acc: DesktopMailAccount): void {
+  if (editingSigId() === acc.id) {
+    editingSigId.set('')
+    return
+  }
+  editingSigId.set(acc.id)
+  sigDraft.set(acc.signature || '')
+}
+
+async function saveSig(accountId: string): Promise<void> {
+  try {
+    const res = await saveAccountSignature(accountId, sigDraft())
+    accounts.set(res.accounts)
+    editingSigId.set('')
+    notifyOtherWindows({ type: 'mail:accounts' })
+    accountNote.set(`Saved email signature for ${accountId}.`)
+  }
+  catch (err) {
+    accountNote.set(err instanceof Error ? err.message : 'Could not save signature.')
   }
 }
 
@@ -405,6 +430,16 @@ onMount(() => {
                 ></span>
               </div>
               <div
+                data-native="Pressable" class="px-[9px] py-[4px] rounded-[7px]"
+                :style="editingSigId() === acc.id ? theme().selected : theme().button"
+                @click="startEditSignature(acc)"
+              >
+                <span
+                  data-native="Text" class="text-[11px]" :style="theme().text"
+                  text="Signature"
+                ></span>
+              </div>
+              <div
                 :if="acc.source === 'local'" data-native="Pressable" class="px-[9px] py-[4px] rounded-[7px]"
                 :style="theme().button" @click="deleteAccount(acc.id)"
               >
@@ -412,6 +447,31 @@ onMount(() => {
                   data-native="Text" class="text-[11px]" :style="theme().alert"
                   text="Remove"
                 ></span>
+              </div>
+            </div>
+
+            <div
+              :if="editingSigId() === acc.id" data-native="View"
+              class="flex-col gap-[6px] pt-[6px]"
+            >
+              <TextInput
+                :bordered="false"
+                class="px-[10px] py-[6px] h-[56px] text-[12px] rounded-[8px]"
+                :style="theme().field"
+                placeholder="Best regards, Chris"
+                :value="sigDraft()"
+                @input="sigDraft.set(readEventText($event))"
+              />
+              <div data-native="View" class="flex-row gap-[6px] justify-end">
+                <div
+                  data-native="Pressable" class="px-[10px] py-[4px] rounded-[7px]"
+                  :style="theme().primary" @click="saveSig(acc.id)"
+                >
+                  <span
+                    data-native="Text" class="font-medium text-[11px]"
+                    :style="theme().onPrimary" text="Save Signature"
+                  ></span>
+                </div>
               </div>
             </div>
           </div>

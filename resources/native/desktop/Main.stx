@@ -41,21 +41,32 @@ import {
   viewMenuItems,
 } from './interface'
 import type {
+  BatchAction,
+  DesktopContact,
   DesktopMailAccount,
   DesktopMailDraft,
   DesktopMailMessage,
+  DesktopPickedFile,
+  DesktopScheduledEmail,
   MailboxFolder,
   MailHealthSnapshot,
 } from './mail-client'
 import {
+  batchUpdateMessages,
+  cancelScheduledEmail,
+  computeSchedulePresetMs,
+  computeSnoozePresetMs,
   deleteDesktopDraft,
   downloadAttachment,
   emptyTrash,
+  exportMessageEml,
+  fetchContacts,
   fetchDesktopAccounts,
   fetchDesktopDrafts,
   fetchDesktopMessageDetail,
   fetchDesktopMessages,
   fetchMailHealth,
+  fetchScheduledEmails,
   formatBytes,
   formatFullDate,
   formatRelativeDate,
@@ -64,10 +75,13 @@ import {
   loadWebmailOrigin,
   markAllRead,
   moveDesktopMessage,
+  pickAttachmentFiles,
+  queueScheduledEmail,
   readEventText,
   saveDesktopDraft,
   SELF_HOST_SNIPPET,
   sendDesktopEmail,
+  snoozeDesktopMessage,
   syncDesktopAccounts,
   updateMessageFlags,
 } from './mail-client'
@@ -75,13 +89,15 @@ import {
 const destinations = [
   { id: 'inbox', label: 'Inbox', key: '1', kind: 'mailbox' as const },
   { id: 'starred', label: 'Starred', key: '2', kind: 'mailbox' as const },
-  { id: 'drafts', label: 'Drafts', key: '3', kind: 'drafts' as const },
-  { id: 'sent', label: 'Sent', key: '4', kind: 'mailbox' as const },
-  { id: 'archive', label: 'Archive', key: '5', kind: 'mailbox' as const },
-  { id: 'junk', label: 'Junk', key: '6', kind: 'mailbox' as const },
-  { id: 'trash', label: 'Trash', key: '7', kind: 'mailbox' as const },
-  { id: 'console', label: 'Hosting & DNS', key: '8', kind: 'console' as const },
-  { id: 'self-host', label: 'Self-Host', key: '9', kind: 'self-host' as const },
+  { id: 'snoozed', label: 'Snoozed', key: '3', kind: 'mailbox' as const },
+  { id: 'scheduled', label: 'Scheduled', key: '4', kind: 'scheduled' as const },
+  { id: 'drafts', label: 'Drafts', key: '5', kind: 'drafts' as const },
+  { id: 'sent', label: 'Sent', key: '6', kind: 'mailbox' as const },
+  { id: 'archive', label: 'Archive', key: '7', kind: 'mailbox' as const },
+  { id: 'junk', label: 'Junk', key: '8', kind: 'mailbox' as const },
+  { id: 'trash', label: 'Trash', key: '9', kind: 'mailbox' as const },
+  { id: 'console', label: 'Hosting & DNS', key: '0', kind: 'console' as const },
+  { id: 'self-host', label: 'Self-Host', key: '', kind: 'self-host' as const },
 ] as const
 
 type Section = typeof destinations[number]['id']
@@ -95,6 +111,7 @@ interface PendingOutgoing {
   text: string
   inReplyTo?: string
   references?: string
+  attachmentPaths?: string[]
   draftId?: string
   source: 'compose' | 'quick-reply'
 }
@@ -155,7 +172,10 @@ const totalUnread = derived(() => accounts().reduce((sum, acc) => sum + acc.inbo
 const totalStarred = derived(() => accounts().reduce((sum, acc) => sum + acc.starred, 0))
 const totalTrash = derived(() => accounts().reduce((sum, acc) => sum + acc.trashTotal, 0))
 const draftCount = state(0)
+const snoozedCount = state(0)
+const scheduledCount = state(0)
 const drafts = state<DesktopMailDraft[]>([])
+const scheduledItems = state<DesktopScheduledEmail[]>([])
 
 const activeAccountLabel = derived(() => {
   if (activeAccountId() === 'all')
@@ -170,10 +190,15 @@ const selectedKey = state('')
 const selectedMessage = state<DesktopMailMessage | null>(null)
 const threadMessages = state<DesktopMailMessage[]>([])
 const showRawHeaders = state(false)
+const showSnoozeMenu = state(false)
 const loadingDetail = state(false)
 const downloadingIdx = state(-1)
 const toast = state('')
 const agentError = state('')
+
+// Multi-select bulk triage mode
+const selectMode = state(false)
+const selectedKeys = state<string[]>([])
 
 // Undo Send (5-second countdown queue)
 const pendingSend = state<PendingOutgoing | null>(null)
@@ -193,6 +218,8 @@ const composeSubject = state('')
 const composeBody = state('')
 const composeInReplyTo = state('')
 const composeReferences = state('')
+const composeAttachments = state<DesktopPickedFile[]>([])
+const contactSuggestions = state<DesktopContact[]>([])
 
 // Command palette state (⌘K)
 const paletteOpen = state(false)
@@ -214,6 +241,10 @@ const navItems = derived<DesktopNavItemContent[]>(() => destinations.map((item) 
     countText = String(totalUnread())
   else if (item.id === 'starred' && totalStarred() > 0)
     countText = String(totalStarred())
+  else if (item.id === 'snoozed' && snoozedCount() > 0)
+    countText = String(snoozedCount())
+  else if (item.id === 'scheduled' && scheduledCount() > 0)
+    countText = String(scheduledCount())
   else if (item.id === 'drafts' && draftCount() > 0)
     countText = String(draftCount())
   else if (item.id === 'trash' && totalTrash() > 0)
@@ -224,7 +255,7 @@ const navItems = derived<DesktopNavItemContent[]>(() => destinations.map((item) 
     selected,
     current: selected,
     badge: prefs().showIcons ? sidebarBadge(item.id, scheme(), themeId(), badgeMode) : null,
-    hint: showShortcutHints() ? `⌘${item.key}` : countText,
+    hint: showShortcutHints() && item.key ? `⌘${item.key}` : countText,
     compact: compactSidebar(),
     fill: prefs().fillTabs,
   }
@@ -237,12 +268,23 @@ const otherThreadMessages = derived(() => {
   return threadMessages().filter(item => messageKey(item) !== messageKey(current))
 })
 
+const authBadges = derived(() => {
+  const auth = selectedMessage()?.authStatus
+  if (!auth)
+    return []
+  return [
+    { label: 'SPF', verdict: auth.spf },
+    { label: 'DKIM', verdict: auth.dkim },
+    { label: 'DMARC', verdict: auth.dmarc },
+  ].filter(item => item.verdict && item.verdict !== 'none')
+})
+
 const paletteCommands = derived<PaletteCommand[]>(() => {
   const list: PaletteCommand[] = [
     {
       id: 'cmd-compose',
       title: 'New Message',
-      subtitle: 'Compose an email from any connected account',
+      subtitle: 'Compose an email with attachments or scheduled send',
       shortcut: '⌘N',
       run: () => openCompose(),
     },
@@ -254,10 +296,22 @@ const paletteCommands = derived<PaletteCommand[]>(() => {
       run: () => void syncNow('all'),
     },
     {
+      id: 'cmd-select-mode',
+      title: selectMode() ? 'Exit Bulk Select Mode' : 'Toggle Bulk Select Mode',
+      subtitle: 'Select multiple conversations to archive, star, or delete',
+      run: () => toggleSelectMode(),
+    },
+    {
       id: 'cmd-mark-all-read',
       title: 'Mark All Read in Current View',
       subtitle: `Clear unread badges for ${activeAccountLabel()}`,
       run: () => void runMarkAllRead(),
+    },
+    {
+      id: 'cmd-export-eml',
+      title: 'Export Selected Message (.eml)',
+      subtitle: 'Download raw RFC 822 email to Downloads',
+      run: () => void exportSelectedEml(),
     },
     {
       id: 'cmd-toggle-headers',
@@ -267,8 +321,8 @@ const paletteCommands = derived<PaletteCommand[]>(() => {
     },
     {
       id: 'cmd-accounts',
-      title: 'Manage Mail Accounts',
-      subtitle: 'Test IMAP/SMTP connections or add custom accounts',
+      title: 'Manage Mail Accounts & Signatures',
+      subtitle: 'Test IMAP/SMTP connections, edit signatures, or add accounts',
       shortcut: '⇧⌘A',
       run: () => openNativeSettingsWindow('accounts'),
     },
@@ -286,7 +340,7 @@ const paletteCommands = derived<PaletteCommand[]>(() => {
       id: `cmd-nav-${dest.id}`,
       title: `Go to ${dest.label}`,
       subtitle: 'Switch active mailbox or workspace view',
-      shortcut: `⌘${dest.key}`,
+      shortcut: dest.key ? `⌘${dest.key}` : undefined,
       run: () => openSection(dest.id),
     })
   }
@@ -346,11 +400,49 @@ function restartPolling(intervalSec: number): void {
   }, Math.max(intervalSec, 15) * 1000)
 }
 
+function toggleSelectMode(): void {
+  const next = !selectMode()
+  selectMode.set(next)
+  if (!next)
+    selectedKeys.set([])
+}
+
+function toggleRowChecked(msg: DesktopMailMessage): void {
+  const key = messageKey(msg)
+  const current = selectedKeys()
+  if (current.includes(key))
+    selectedKeys.set(current.filter(k => k !== key))
+  else
+    selectedKeys.set([...current, key])
+}
+
+async function runBatch(action: BatchAction): Promise<void> {
+  const keys = new Set(selectedKeys())
+  const targets = messages()
+    .filter(item => keys.has(messageKey(item)))
+    .map(item => ({ accountId: item.accountId, folder: item.folder, uid: item.uid }))
+  if (targets.length === 0)
+    return
+  try {
+    const res = await batchUpdateMessages(action, targets)
+    accounts.set(res.accounts)
+    selectedKeys.set([])
+    selectMode.set(false)
+    await loadMessages()
+    showToast(`Updated ${res.count} message${res.count === 1 ? '' : 's'}`)
+  }
+  catch (err) {
+    showToast(err instanceof Error ? err.message : 'Batch action failed.')
+  }
+}
+
 async function loadAccounts(): Promise<void> {
   try {
     const res = await fetchDesktopAccounts()
     accounts.set(res.accounts)
     draftCount.set(res.draftCount ?? 0)
+    snoozedCount.set(res.snoozedCount ?? 0)
+    scheduledCount.set(res.scheduledCount ?? 0)
     agentError.set('')
     if (!composeAccountId() && res.accounts.length > 0) {
       const firstSendable = res.accounts.find(a => !a.sendOnly && a.smtpHost) ?? res.accounts[0]
@@ -371,6 +463,17 @@ async function loadDrafts(): Promise<void> {
   }
   catch (err) {
     showToast(err instanceof Error ? err.message : 'Could not load drafts.')
+  }
+}
+
+async function loadScheduled(): Promise<void> {
+  try {
+    const res = await fetchScheduledEmails()
+    scheduledItems.set(res.items)
+    scheduledCount.set(res.items.length)
+  }
+  catch (err) {
+    showToast(err instanceof Error ? err.message : 'Could not load scheduled emails.')
   }
 }
 
@@ -414,11 +517,16 @@ async function loadMessages(): Promise<void> {
 }
 
 async function openMessage(msg: DesktopMailMessage): Promise<void> {
+  if (selectMode()) {
+    toggleRowChecked(msg)
+    return
+  }
   const key = messageKey(msg)
   selectedKey.set(key)
   selectedMessage.set(msg)
   threadMessages.set([])
   showRawHeaders.set(false)
+  showSnoozeMenu.set(false)
   quickReplyDraft.set('')
   loadingDetail.set(true)
   try {
@@ -458,6 +566,8 @@ async function syncNow(targetAccount = 'all'): Promise<void> {
     const res = await syncDesktopAccounts(targetAccount, 40)
     accounts.set(res.accounts)
     draftCount.set(res.draftCount ?? draftCount())
+    snoozedCount.set(res.snoozedCount ?? snoozedCount())
+    scheduledCount.set(res.scheduledCount ?? scheduledCount())
     await loadMessages()
     const okCount = res.results.filter(r => r.ok).length
     const totalSynced = res.results.reduce((sum, r) => sum + r.synced, 0)
@@ -505,6 +615,24 @@ async function toggleStar(msg: DesktopMailMessage): Promise<void> {
   }
   catch (err) {
     showToast(err instanceof Error ? err.message : 'Could not update star.')
+  }
+}
+
+async function applySnooze(preset: 'later' | 'tomorrow' | 'next_week' | 'clear'): Promise<void> {
+  const msg = selectedMessage()
+  if (!msg)
+    return
+  showSnoozeMenu.set(false)
+  const untilMs = preset === 'clear' ? null : computeSnoozePresetMs(preset)
+  try {
+    const res = await snoozeDesktopMessage(msg.accountId, msg.folder, msg.uid, untilMs)
+    snoozedCount.set(res.snoozedCount)
+    accounts.set(res.accounts)
+    await loadMessages()
+    showToast(untilMs ? `Snoozed until ${formatFullDate(untilMs)}` : 'Returned to Inbox')
+  }
+  catch (err) {
+    showToast(err instanceof Error ? err.message : 'Could not update snooze.')
   }
 }
 
@@ -577,10 +705,47 @@ async function saveAttachmentToDownloads(index: number): Promise<void> {
   }
 }
 
+async function exportSelectedEml(): Promise<void> {
+  const msg = selectedMessage()
+  if (!msg)
+    return
+  try {
+    const res = await exportMessageEml(msg.accountId, msg.uid, msg.folder)
+    showToast(`Exported ${res.filename} to Downloads`)
+  }
+  catch (err) {
+    showToast(err instanceof Error ? err.message : 'Export failed.')
+  }
+}
+
+function triggerUnsubscribe(): void {
+  const unsub = selectedMessage()?.unsubscribe
+  if (!unsub)
+    return
+  if (unsub.url) {
+    openExternalUrl(unsub.url)
+    showToast('Opened unsubscribe link in browser')
+    return
+  }
+  if (unsub.mailto) {
+    openCompose({
+      accountId: selectedMessage()?.accountId,
+      to: unsub.mailto,
+      subject: 'Unsubscribe',
+      body: 'Please unsubscribe me from this mailing list.',
+    })
+  }
+}
+
 function copySenderEmail(): void {
   const email = selectedMessage()?.fromEmail
   if (email && copyToClipboard(email))
     showToast(`Copied ${email}`)
+}
+
+function signatureForAccount(accountId: string): string {
+  const sig = accounts().find(a => a.id === accountId)?.signature?.trim() || ''
+  return sig ? `\n\n--\n${sig}` : ''
 }
 
 function openCompose(preset?: {
@@ -602,10 +767,57 @@ function openCompose(preset?: {
   composeTo.set(preset?.to ?? '')
   composeCc.set(preset?.cc ?? '')
   composeSubject.set(preset?.subject ?? '')
-  composeBody.set(preset?.body ?? '')
+  const initialBody = preset?.body !== undefined ? preset.body : signatureForAccount(preferred)
+  composeBody.set(initialBody)
   composeInReplyTo.set(preset?.inReplyTo ?? '')
   composeReferences.set(preset?.references ?? '')
+  composeAttachments.set([])
+  contactSuggestions.set([])
   composeOpen.set(true)
+}
+
+async function updateComposeTo(raw: string): Promise<void> {
+  composeTo.set(raw)
+  const lastToken = raw.split(/[,;]/).pop()?.trim() ?? ''
+  if (lastToken.length < 2) {
+    contactSuggestions.set([])
+    return
+  }
+  try {
+    const res = await fetchContacts(lastToken)
+    contactSuggestions.set(res.contacts.slice(0, 5))
+  }
+  catch {
+    contactSuggestions.set([])
+  }
+}
+
+function acceptContactSuggestion(email: string): void {
+  const parts = composeTo().split(/[,;]/).map(s => s.trim()).filter(Boolean)
+  if (parts.length > 0)
+    parts[parts.length - 1] = email
+  else
+    parts.push(email)
+  composeTo.set(`${parts.join(', ')}, `)
+  contactSuggestions.set([])
+}
+
+async function addComposeAttachments(): Promise<void> {
+  try {
+    const res = await pickAttachmentFiles()
+    if (res.files.length > 0) {
+      const existing = new Set(composeAttachments().map(f => f.path))
+      const added = res.files.filter(f => !existing.has(f.path))
+      composeAttachments.set([...composeAttachments(), ...added])
+    }
+  }
+  catch (err) {
+    showToast(err instanceof Error ? err.message : 'Could not attach files.')
+  }
+}
+
+function removeComposeAttachment(path: string): void {
+  composeAttachments.set(composeAttachments().filter(f => f.path !== path))
 }
 
 function openDraftInCompose(draft: DesktopMailDraft): void {
@@ -664,6 +876,47 @@ async function removeDraft(id: string): Promise<void> {
   }
 }
 
+async function scheduleCompose(preset: 'hour' | 'tomorrow_morning'): Promise<void> {
+  if (!composeTo().trim()) {
+    showToast('Enter at least one recipient in To.')
+    return
+  }
+  const sendAtMs = computeSchedulePresetMs(preset)
+  try {
+    const res = await queueScheduledEmail({
+      accountId: composeAccountId(),
+      to: composeTo().trim(),
+      cc: composeCc().trim() || undefined,
+      subject: composeSubject().trim() || '(No subject)',
+      text: composeBody(),
+      inReplyTo: composeInReplyTo() || undefined,
+      references: composeReferences() || undefined,
+      attachmentPaths: composeAttachments().map(f => f.path),
+      draftId: composeDraftId() || undefined,
+      sendAtMs,
+    })
+    scheduledCount.set(res.scheduledCount)
+    draftCount.set(res.draftCount)
+    composeOpen.set(false)
+    showToast(`Scheduled for ${formatFullDate(sendAtMs)}`)
+  }
+  catch (err) {
+    showToast(err instanceof Error ? err.message : 'Could not schedule email.')
+  }
+}
+
+async function removeScheduled(id: string): Promise<void> {
+  try {
+    const res = await cancelScheduledEmail(id)
+    scheduledCount.set(res.scheduledCount)
+    scheduledItems.set(scheduledItems().filter(item => item.id !== id))
+    showToast('Cancelled scheduled email')
+  }
+  catch (err) {
+    showToast(err instanceof Error ? err.message : 'Could not cancel scheduled email.')
+  }
+}
+
 function replyToSelected(replyAll = false): void {
   const msg = selectedMessage()
   if (!msg)
@@ -679,12 +932,13 @@ function replyToSelected(replyAll = false): void {
     .slice(0, 12)
     .map(line => `> ${line}`)
     .join('\n')
+  const sig = signatureForAccount(msg.accountId)
   openCompose({
     accountId: msg.accountId,
     to,
     cc: ccList.join(', '),
     subject,
-    body: `\n\nOn ${formatFullDate(msg.dateMs)}, ${msg.fromName} wrote:\n${quoted}`,
+    body: `${sig}\n\nOn ${formatFullDate(msg.dateMs)}, ${msg.fromName} wrote:\n${quoted}`,
     inReplyTo: msg.messageId,
     references: [msg.references, msg.messageId].filter(Boolean).join(' '),
   })
@@ -695,11 +949,12 @@ function forwardSelected(): void {
   if (!msg)
     return
   const subject = /^fwd:/i.test(msg.subject) ? msg.subject : `Fwd: ${msg.subject}`
+  const sig = signatureForAccount(msg.accountId)
   openCompose({
     accountId: msg.accountId,
     to: '',
     subject,
-    body: `\n\n---------- Forwarded message ----------\nFrom: ${msg.fromName} <${msg.fromEmail}>\nDate: ${formatFullDate(msg.dateMs)}\nSubject: ${msg.subject}\n\n${msg.bodyText || msg.snippet || ''}`,
+    body: `${sig}\n\n---------- Forwarded message ----------\nFrom: ${msg.fromName} <${msg.fromEmail}>\nDate: ${formatFullDate(msg.dateMs)}\nSubject: ${msg.subject}\n\n${msg.bodyText || msg.snippet || ''}`,
   })
 }
 
@@ -713,6 +968,7 @@ async function dispatchOutgoingNow(payload: PendingOutgoing): Promise<void> {
       text: payload.text,
       inReplyTo: payload.inReplyTo,
       references: payload.references,
+      attachmentPaths: payload.attachmentPaths,
       draftId: payload.draftId,
     })
     draftCount.set(res.draftCount ?? draftCount())
@@ -797,6 +1053,7 @@ function submitCompose(): void {
     text: composeBody(),
     inReplyTo: composeInReplyTo() || undefined,
     references: composeReferences() || undefined,
+    attachmentPaths: composeAttachments().map(f => f.path),
     draftId: composeDraftId() || undefined,
     source: 'compose',
   }
@@ -816,7 +1073,7 @@ function submitQuickReply(): void {
     to: msg.fromEmail,
     cc: '',
     subject,
-    text,
+    text: `${text}${signatureForAccount(msg.accountId)}`,
     inReplyTo: msg.messageId || undefined,
     references: [msg.references, msg.messageId].filter(Boolean).join(' ') || undefined,
     source: 'quick-reply',
@@ -840,10 +1097,14 @@ function openSection(id: string): void {
   if (!match)
     return
   activeSection.set(match.id)
+  selectMode.set(false)
+  selectedKeys.set([])
   if (match.kind === 'mailbox')
     void loadMessages()
   else if (match.kind === 'drafts')
     void loadDrafts()
+  else if (match.kind === 'scheduled')
+    void loadScheduled()
   else if (match.kind === 'console')
     void refreshHealth()
   syncMenus()
@@ -898,7 +1159,7 @@ function syncMenus(): void {
         { id: 'compose-new', label: 'New Message', shortcut: 'cmd+n' },
         { id: 'command-palette', label: 'Command Palette…', shortcut: 'cmd+k' },
         { id: 'sync-all', label: 'Sync All Accounts', shortcut: 'cmd+r' },
-        { id: 'open-accounts', label: 'Accounts…', shortcut: 'cmd+shift+a' },
+        { id: 'open-accounts', label: 'Accounts & Signatures…', shortcut: 'cmd+shift+a' },
       ],
     },
     {
@@ -920,7 +1181,7 @@ function syncMenus(): void {
     },
     {
       title: 'Go',
-      items: destinations.map(item => ({
+      items: destinations.filter(d => d.key).map(item => ({
         id: `nav-${item.id}`,
         label: item.label,
         shortcut: `cmd+${item.key}`,
@@ -1227,11 +1488,23 @@ onMount(() => {
           data-native="Text"
           class="text-[11.5px]"
           :style="theme().secondary"
-          :text="isMailboxSection() ? (activeAccountLabel() + ' · ' + messages().length + ' messages') : (activeSection() === 'drafts' ? (drafts().length + ' saved locally') : mailOrigin())"
+          :text="isMailboxSection() ? (activeAccountLabel() + ' · ' + messages().length + ' messages') : (activeSection() === 'drafts' ? (drafts().length + ' saved locally') : (activeSection() === 'scheduled' ? (scheduledItems().length + ' queued') : mailOrigin()))"
         ></span>
       </div>
 
       <div data-native="View" class="flex-row gap-[8px] items-center">
+        <div
+          :if="isMailboxSection()"
+          data-native="Pressable"
+          class="items-center justify-center px-[10px] h-[28px] rounded-[8px]"
+          :style="selectMode() ? theme().selected : theme().button"
+          @click="toggleSelectMode()"
+        >
+          <span
+            data-native="Text" class="font-medium text-[11.5px]" :style="theme().text"
+            :text="selectMode() ? 'Done' : 'Select'"
+          ></span>
+        </div>
         <div
           :if="isMailboxSection() && activeSection() !== 'trash'"
           data-native="Pressable"
@@ -1270,7 +1543,7 @@ onMount(() => {
           ></span>
         </div>
         <div
-          :if="isMailboxSection() || activeSection() === 'drafts'"
+          :if="isMailboxSection() || activeSection() === 'drafts' || activeSection() === 'scheduled'"
           data-native="Pressable"
           class="flex-row gap-[5px] items-center px-[11px] h-[28px] rounded-[8px]"
           :style="theme().primary"
@@ -1283,7 +1556,7 @@ onMount(() => {
           ></span>
         </div>
         <div
-          :if="!isMailboxSection() && activeSection() !== 'drafts'"
+          :if="!isMailboxSection() && activeSection() !== 'drafts' && activeSection() !== 'scheduled'"
           data-native="Pressable"
           class="items-center justify-center px-[11px] h-[28px] rounded-[8px]"
           :style="theme().primary"
@@ -1331,27 +1604,32 @@ onMount(() => {
             </Pressable>
           </View>
 
-          <View class="flex-row gap-[5px] items-center">
-            <Pressable
-              class="items-center justify-center px-[9px] h-[22px] rounded-full"
-              :style="listFilter() === 'all' ? theme().primary : theme().button"
-              @click="setFilter('all')"
-            >
+          <View :if="!selectMode()" class="flex-row gap-[5px] items-center">
+            <Pressable class="items-center justify-center px-[9px] h-[22px] rounded-full" :style="listFilter() === 'all' ? theme().primary : theme().button" @click="setFilter('all')">
               <Text class="font-semibold text-[11px]" :style="listFilter() === 'all' ? theme().onPrimary : theme().text" text="All" />
             </Pressable>
-            <Pressable
-              class="items-center justify-center px-[9px] h-[22px] rounded-full"
-              :style="listFilter() === 'unread' ? theme().primary : theme().button"
-              @click="setFilter('unread')"
-            >
+            <Pressable class="items-center justify-center px-[9px] h-[22px] rounded-full" :style="listFilter() === 'unread' ? theme().primary : theme().button" @click="setFilter('unread')">
               <Text class="font-semibold text-[11px]" :style="listFilter() === 'unread' ? theme().onPrimary : theme().text" text="Unread" />
             </Pressable>
-            <Pressable
-              class="items-center justify-center px-[9px] h-[22px] rounded-full"
-              :style="listFilter() === 'starred' ? theme().primary : theme().button"
-              @click="setFilter('starred')"
-            >
+            <Pressable class="items-center justify-center px-[9px] h-[22px] rounded-full" :style="listFilter() === 'starred' ? theme().primary : theme().button" @click="setFilter('starred')">
               <Text class="font-semibold text-[11px]" :style="listFilter() === 'starred' ? theme().onPrimary : theme().text" text="Starred" />
+            </Pressable>
+          </View>
+
+          <!-- Multi-Select Batch Triage Bar -->
+          <View :if="selectMode()" class="flex-row flex-wrap gap-[5px] items-center">
+            <Text class="mr-[4px] font-semibold text-[11px]" :style="theme().secondary" :text="selectedKeys().length + ' selected'" />
+            <Pressable class="items-center justify-center px-[8px] h-[22px] rounded-full" :style="theme().button" @click="runBatch('markRead')">
+              <Text class="font-medium text-[10.5px]" :style="theme().text" text="Read" />
+            </Pressable>
+            <Pressable class="items-center justify-center px-[8px] h-[22px] rounded-full" :style="theme().button" @click="runBatch('star')">
+              <Text class="font-medium text-[10.5px]" :style="theme().text" text="Star" />
+            </Pressable>
+            <Pressable class="items-center justify-center px-[8px] h-[22px] rounded-full" :style="theme().button" @click="runBatch('archive')">
+              <Text class="font-medium text-[10.5px]" :style="theme().text" text="Archive" />
+            </Pressable>
+            <Pressable class="items-center justify-center px-[8px] h-[22px] rounded-full" :style="theme().button" @click="runBatch('trash')">
+              <Text class="font-medium text-[10.5px]" :style="theme().alert" text="Trash" />
             </Pressable>
           </View>
         </View>
@@ -1379,12 +1657,18 @@ onMount(() => {
               :for="msg in messages()"
               :key="msg.accountId + ':' + msg.folder + ':' + msg.uid"
               class="flex-col gap-[3px] px-[10px] py-[9px] rounded-[10px]"
-              :style="selectedKey() === (msg.accountId + ':' + msg.folder + ':' + msg.uid) ? theme().selected : theme().plain"
+              :style="(selectMode() ? selectedKeys().includes(msg.accountId + ':' + msg.folder + ':' + msg.uid) : selectedKey() === (msg.accountId + ':' + msg.folder + ':' + msg.uid)) ? theme().selected : theme().plain"
               @click="openMessage(msg)"
             >
               <View class="flex-row gap-[6px] items-center justify-between">
                 <View class="flex-1 flex-row gap-[6px] items-center min-w-0">
-                  <View :if="!msg.isRead" class="shrink-0 h-[7px] w-[7px] rounded-full" :style="{ backgroundColor: msg.accountColor }" />
+                  <Icon
+                    :if="selectMode()"
+                    :symbol="selectedKeys().includes(msg.accountId + ':' + msg.folder + ':' + msg.uid) ? 'checkmark.circle.fill' : 'circle'"
+                    class="shrink-0 h-[13px] w-[13px]"
+                    :style="theme().link"
+                  />
+                  <View :if="!selectMode() && !msg.isRead" class="shrink-0 h-[7px] w-[7px] rounded-full" :style="{ backgroundColor: msg.accountColor }" />
                   <Text
                     class="flex-1 min-w-0 text-[12.5px]"
                     :class="msg.isRead ? 'font-medium' : 'font-semibold'"
@@ -1405,7 +1689,7 @@ onMount(() => {
                     :if="msg.hasAttachments" symbol="paperclip" class="h-[10px] w-[10px]"
                     :style="theme().secondary"
                   />
-                  <Text class="text-[10.5px]" :style="theme().secondary" :text="formatRelativeDate(msg.dateMs)" />
+                  <Text class="text-[10.5px]" :style="theme().secondary" :text="formatRelativeDate(msg.snoozedUntilMs || msg.dateMs)" />
                 </View>
               </View>
 
@@ -1444,7 +1728,7 @@ onMount(() => {
 
         <View :if="selectedMessage()" class="flex-1 flex-col min-h-0">
           <!-- Reader Action Bar -->
-          <View class="flex-row gap-[6px] items-center justify-between px-[16px] py-[8px] border-b" :style="theme().line">
+          <View class="flex-row flex-wrap gap-[6px] items-center justify-between px-[16px] py-[8px] border-b" :style="theme().line">
             <View class="flex-row gap-[6px] items-center">
               <Pressable class="flex-row gap-[5px] items-center px-[9px] h-[26px] rounded-[7px]" :style="theme().button" @click="replyToSelected(false)">
                 <Icon symbol="arrowshape.turn.up.left" class="h-[11px] w-[11px]" :style="theme().text" />
@@ -1452,7 +1736,7 @@ onMount(() => {
               </Pressable>
               <Pressable class="flex-row gap-[5px] items-center px-[9px] h-[26px] rounded-[7px]" :style="theme().button" @click="replyToSelected(true)">
                 <Icon symbol="arrowshape.turn.up.left.2" class="h-[11px] w-[11px]" :style="theme().text" />
-                <Text class="font-medium text-[11.5px]" :style="theme().text" text="Reply All" />
+                <Text class="font-medium text-[11.5px]" :style="theme().text" text="All" />
               </Pressable>
               <Pressable class="flex-row gap-[5px] items-center px-[9px] h-[26px] rounded-[7px]" :style="theme().button" @click="forwardSelected()">
                 <Icon symbol="arrowshape.turn.up.right" class="h-[11px] w-[11px]" :style="theme().text" />
@@ -1460,13 +1744,28 @@ onMount(() => {
               </Pressable>
             </View>
 
-            <View class="flex-row gap-[6px] items-center">
+            <View class="flex-row gap-[5px] items-center">
+              <Pressable
+                class="flex-row gap-[4px] items-center px-[8px] h-[26px] rounded-[7px]"
+                :style="showSnoozeMenu() ? theme().selected : theme().button"
+                @click="showSnoozeMenu.set(!showSnoozeMenu())"
+              >
+                <Icon symbol="clock" class="h-[11px] w-[11px]" :style="theme().text" />
+                <Text class="font-medium text-[11px]" :style="theme().text" text="Snooze" />
+              </Pressable>
               <Pressable
                 class="items-center justify-center px-[8px] h-[26px] rounded-[7px]"
                 :style="showRawHeaders() ? theme().selected : theme().button"
                 @click="showRawHeaders.set(!showRawHeaders())"
               >
                 <Text class="font-medium text-[11px]" :style="theme().text" text="Headers" />
+              </Pressable>
+              <Pressable
+                class="items-center justify-center px-[8px] h-[26px] rounded-[7px]"
+                :style="theme().button"
+                @click="exportSelectedEml()"
+              >
+                <Text class="font-medium text-[11px]" :style="theme().text" text=".eml" />
               </Pressable>
               <Pressable
                 class="items-center justify-center h-[26px] w-[28px] rounded-[7px]"
@@ -1479,13 +1778,6 @@ onMount(() => {
                   class="h-[12px] w-[12px]"
                   :style="selectedMessage()?.isStarred ? theme().caution : theme().text"
                 />
-              </Pressable>
-              <Pressable
-                class="items-center justify-center px-[9px] h-[26px] rounded-[7px]"
-                :style="theme().button"
-                @click="selectedMessage() && markReadState(selectedMessage()!, !selectedMessage()!.isRead)"
-              >
-                <Text class="font-medium text-[11px]" :style="theme().text" :text="selectedMessage()?.isRead ? 'Unread' : 'Read'" />
               </Pressable>
               <Pressable
                 class="items-center justify-center h-[26px] w-[28px] rounded-[7px]"
@@ -1506,10 +1798,40 @@ onMount(() => {
             </View>
           </View>
 
+          <!-- Snooze Quick Strip -->
+          <View :if="showSnoozeMenu()" class="flex-row gap-[6px] items-center px-[16px] py-[7px] border-b" :style="theme().line">
+            <Text class="font-medium text-[11px]" :style="theme().secondary" text="Snooze until:" />
+            <Pressable class="px-[9px] py-[4px] rounded-full" :style="theme().button" @click="applySnooze('later')">
+              <Text class="text-[11px]" :style="theme().text" text="Later today (+3h)" />
+            </Pressable>
+            <Pressable class="px-[9px] py-[4px] rounded-full" :style="theme().button" @click="applySnooze('tomorrow')">
+              <Text class="text-[11px]" :style="theme().text" text="Tomorrow 9 AM" />
+            </Pressable>
+            <Pressable class="px-[9px] py-[4px] rounded-full" :style="theme().button" @click="applySnooze('next_week')">
+              <Text class="text-[11px]" :style="theme().text" text="Next Monday" />
+            </Pressable>
+            <Pressable
+              :if="selectedMessage()?.snoozedUntilMs" class="px-[9px] py-[4px] rounded-full" :style="theme().primary"
+              @click="applySnooze('clear')"
+            >
+              <Text class="text-[11px]" :style="theme().onPrimary" text="Unsnooze" />
+            </Pressable>
+          </View>
+
           <!-- Reader Body -->
           <ScrollView class="flex-1 px-[20px] py-[16px]">
             <View class="flex-col gap-[14px]">
-              <Text class="font-semibold text-[18px]" :style="theme().text" :text="selectedMessage()?.subject || '(No subject)'" />
+              <View class="flex-row gap-[10px] items-start justify-between">
+                <Text class="flex-1 font-semibold text-[18px]" :style="theme().text" :text="selectedMessage()?.subject || '(No subject)'" />
+                <Pressable
+                  :if="selectedMessage()?.unsubscribe"
+                  class="shrink-0 px-[9px] py-[4px] rounded-full"
+                  :style="theme().button"
+                  @click="triggerUnsubscribe()"
+                >
+                  <Text class="font-medium text-[11px]" :style="theme().link" text="Unsubscribe" />
+                </Pressable>
+              </View>
 
               <View class="flex-row gap-[10px] items-center justify-between p-[12px] rounded-[11px]" :style="theme().card">
                 <View class="flex-1 flex-row gap-[10px] items-center min-w-0">
@@ -1554,7 +1876,28 @@ onMount(() => {
                 </View>
               </View>
 
-              <!-- Raw Headers Inspector (SPF / DKIM / DMARC / Return-Path) -->
+              <!-- SPF / DKIM / DMARC Auth Verification Strip -->
+              <View :if="authBadges().length > 0" class="flex-row flex-wrap gap-[6px] items-center">
+                <View
+                  :for="badge in authBadges()"
+                  :key="badge.label"
+                  class="flex-row gap-[4px] items-center px-[8px] py-[3px] rounded-full"
+                  :style="theme().button"
+                >
+                  <Icon
+                    :symbol="badge.verdict === 'pass' ? 'checkmark.shield.fill' : 'exclamationmark.shield.fill'"
+                    class="h-[10px] w-[10px]"
+                    :style="badge.verdict === 'pass' ? theme().good : theme().alert"
+                  />
+                  <Text
+                    class="font-mono text-[10px]"
+                    :style="badge.verdict === 'pass' ? theme().good : theme().alert"
+                    :text="badge.label + ' ' + badge.verdict"
+                  />
+                </View>
+              </View>
+
+              <!-- Raw Headers Inspector -->
               <View :if="showRawHeaders() && selectedMessage()?.rawHeaders" class="flex-col gap-[6px] p-[12px] rounded-[10px]" :style="theme().field">
                 <Text class="font-semibold text-[11px]" :style="theme().secondary" text="RAW MESSAGE HEADERS" />
                 <Text class="font-mono text-[10.5px]" :style="theme().text" :text="selectedMessage()?.rawHeaders || ''" />
@@ -1591,7 +1934,7 @@ onMount(() => {
                 />
               </View>
 
-              <!-- Safe Clickable Links Extracted from Message -->
+              <!-- Safe Clickable Links -->
               <View :if="(selectedMessage()?.links || []).length > 0" class="flex-col gap-[6px]">
                 <Text class="font-semibold text-[10.5px]" :style="theme().caption" text="LINKS IN MESSAGE" />
                 <View class="flex-row flex-wrap gap-[6px]">
@@ -1658,6 +2001,61 @@ onMount(() => {
         </View>
       </View>
     </SplitView>
+
+    <!-- Scheduled Send Queue View -->
+    <ScrollView :if="activeSection() === 'scheduled'" class="flex-1 px-[20px] py-[16px]">
+      <div data-native="View" class="flex-col gap-[12px]">
+        <div :if="scheduledItems().length === 0" data-native="View" class="flex-col gap-[8px] items-center py-[48px]">
+          <Icon symbol="calendar.badge.clock" class="h-[26px] w-[26px]" :style="theme().secondary" />
+          <span
+            data-native="Text" class="font-semibold text-[14px]" :style="theme().text"
+            text="No scheduled emails"
+          ></span>
+          <span
+            data-native="Text" class="text-[12px]" :style="theme().secondary"
+            text="Schedule messages from Compose to deliver them later automatically."
+          ></span>
+        </div>
+
+        <div
+          :for="item in scheduledItems()"
+          :key="item.id"
+          data-native="View"
+          class="flex-col gap-[6px] p-[14px] rounded-[12px]"
+          :style="theme().card"
+        >
+          <div data-native="View" class="flex-row gap-[8px] items-center justify-between">
+            <span
+              data-native="Text" class="font-semibold text-[13.5px]" :style="theme().text"
+              :text="item.subject || '(No subject)'"
+            ></span>
+            <span
+              data-native="Text" class="font-medium text-[11px]" :style="theme().link"
+              :text="'Sends ' + formatFullDate(item.sendAtMs)"
+            ></span>
+          </div>
+          <span
+            data-native="Text" class="text-[11.5px]" :style="theme().secondary"
+            :text="'To: ' + item.toText"
+          ></span>
+          <span
+            data-native="Text" class="text-[12px]" :numberOfLines="2"
+            :style="theme().secondary" :text="item.body || '(Empty message)'"
+          ></span>
+          <div data-native="View" class="flex-row gap-[8px] pt-[4px]">
+            <div
+              data-native="Pressable" class="px-[10px] py-[5px] rounded-[7px]" :style="theme().button"
+              @click="removeScheduled(item.id)"
+            >
+              <span
+                data-native="Text" class="font-medium text-[11.5px]" :style="theme().alert"
+                text="Cancel Send"
+              ></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </ScrollView>
 
     <!-- Local Drafts View -->
     <ScrollView :if="activeSection() === 'drafts'" class="flex-1 px-[20px] py-[16px]">
@@ -1874,9 +2272,9 @@ onMount(() => {
     <!-- Compose Sheet Overlay -->
     <View
       :if="composeOpen()"
-      class="absolute bottom-[20px] left-[20px] right-[20px] top-[52px] items-center justify-center"
+      class="absolute bottom-[20px] left-[20px] right-[20px] top-[42px] items-center justify-center"
     >
-      <View class="flex-col gap-[10px] p-[18px] w-[590px] border rounded-[14px]" :style="theme().popover">
+      <View class="flex-col gap-[9px] p-[18px] w-[620px] border rounded-[14px]" :style="theme().popover">
         <View class="flex-row items-center justify-between">
           <Text class="font-semibold text-[15px]" :style="theme().text" text="New Message" />
           <Pressable class="items-center justify-center h-[24px] w-[24px] rounded-full" :style="theme().button" @click="saveCurrentDraft(true)">
@@ -1884,13 +2282,13 @@ onMount(() => {
           </Pressable>
         </View>
 
-        <View class="flex-col gap-[6px]">
+        <View class="flex-col gap-[5px]">
           <Text class="font-medium text-[11px]" :style="theme().secondary" text="From" />
           <View class="flex-row flex-wrap gap-[6px]">
             <Pressable
               :for="acc in sendableAccounts()"
               :key="acc.id"
-              class="px-[9px] py-[5px] rounded-full"
+              class="px-[9px] py-[4px] rounded-full"
               :style="composeAccountId() === acc.id ? theme().primary : theme().button"
               @click="composeAccountId.set(acc.id)"
             >
@@ -1905,8 +2303,22 @@ onMount(() => {
           :style="theme().field"
           placeholder="To (comma-separated emails)"
           :value="composeTo()"
-          @input="composeTo.set(readEventText($event))"
+          @input="updateComposeTo(readEventText($event))"
         />
+
+        <!-- Smart Contacts Autocomplete -->
+        <View :if="contactSuggestions().length > 0" class="flex-row flex-wrap gap-[5px]">
+          <Pressable
+            :for="c in contactSuggestions()"
+            :key="c.email"
+            class="px-[8px] py-[3px] rounded-full"
+            :style="theme().button"
+            @click="acceptContactSuggestion(c.email)"
+          >
+            <Text class="text-[11px]" :style="theme().link" :text="c.name !== c.email ? (c.name + ' <' + c.email + '>') : c.email" />
+          </Pressable>
+        </View>
+
         <TextInput
           :bordered="false"
           class="px-[10px] h-[30px] text-[12.5px] rounded-[8px]"
@@ -1925,24 +2337,51 @@ onMount(() => {
         />
         <TextInput
           :bordered="false"
-          class="px-[10px] py-[8px] h-[150px] text-[12.5px] rounded-[8px]"
+          class="px-[10px] py-[8px] h-[145px] text-[12.5px] rounded-[8px]"
           :style="theme().field"
           placeholder="Write your message…"
           :value="composeBody()"
           @input="composeBody.set(readEventText($event))"
         />
 
-        <View class="flex-row gap-[8px] items-center justify-between pt-[4px]">
-          <Pressable class="items-center justify-center px-[11px] h-[30px] rounded-[8px]" :style="theme().button" @click="saveCurrentDraft(true)">
-            <Text class="font-medium text-[12px]" :style="theme().text" text="Save Draft" />
+        <!-- Attached Files -->
+        <View :if="composeAttachments().length > 0" class="flex-row flex-wrap gap-[6px]">
+          <Pressable
+            :for="att in composeAttachments()"
+            :key="att.path"
+            class="flex-row gap-[5px] items-center px-[9px] py-[4px] rounded-full"
+            :style="theme().button"
+            @click="removeComposeAttachment(att.path)"
+          >
+            <Icon symbol="paperclip" class="h-[10px] w-[10px]" :style="theme().secondary" />
+            <Text class="text-[11px]" :style="theme().text" :text="att.filename + ' (' + formatBytes(att.size) + ')'" />
+            <Icon symbol="xmark" class="h-[8px] w-[8px]" :style="theme().secondary" />
           </Pressable>
-          <View class="flex-row gap-[8px] items-center">
-            <Pressable class="items-center justify-center px-[12px] h-[30px] rounded-[8px]" :style="theme().button" @click="composeOpen.set(false)">
-              <Text class="font-medium text-[12px]" :style="theme().text" text="Discard" />
+        </View>
+
+        <View class="flex-row flex-wrap gap-[6px] items-center justify-between pt-[4px]">
+          <View class="flex-row gap-[6px] items-center">
+            <Pressable class="flex-row gap-[4px] items-center px-[10px] h-[28px] rounded-[8px]" :style="theme().button" @click="addComposeAttachments()">
+              <Icon symbol="paperclip" class="h-[11px] w-[11px]" :style="theme().text" />
+              <Text class="font-medium text-[11.5px]" :style="theme().text" text="Attach" />
             </Pressable>
-            <Pressable class="flex-row gap-[6px] items-center justify-center px-[14px] h-[30px] rounded-[8px]" :style="theme().primary" @click="submitCompose()">
+            <Pressable class="items-center justify-center px-[10px] h-[28px] rounded-[8px]" :style="theme().button" @click="saveCurrentDraft(true)">
+              <Text class="font-medium text-[11.5px]" :style="theme().text" text="Save Draft" />
+            </Pressable>
+            <Pressable class="items-center justify-center px-[9px] h-[28px] rounded-[8px]" :style="theme().button" @click="scheduleCompose('hour')">
+              <Text class="font-medium text-[11px]" :style="theme().secondary" text="Send +1h" />
+            </Pressable>
+            <Pressable class="items-center justify-center px-[9px] h-[28px] rounded-[8px]" :style="theme().button" @click="scheduleCompose('tomorrow_morning')">
+              <Text class="font-medium text-[11px]" :style="theme().secondary" text="Tomorrow 9 AM" />
+            </Pressable>
+          </View>
+          <View class="flex-row gap-[6px] items-center">
+            <Pressable class="items-center justify-center px-[10px] h-[28px] rounded-[8px]" :style="theme().button" @click="composeOpen.set(false)">
+              <Text class="font-medium text-[11.5px]" :style="theme().text" text="Discard" />
+            </Pressable>
+            <Pressable class="flex-row gap-[5px] items-center justify-center px-[13px] h-[28px] rounded-[8px]" :style="theme().primary" @click="submitCompose()">
               <Icon symbol="paperplane.fill" class="h-[11px] w-[11px]" :style="theme().onPrimary" />
-              <Text class="font-semibold text-[12px]" :style="theme().onPrimary" text="Send Email" />
+              <Text class="font-semibold text-[11.5px]" :style="theme().onPrimary" text="Send" />
             </Pressable>
           </View>
         </View>
