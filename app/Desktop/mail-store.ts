@@ -111,6 +111,7 @@ export interface PaperTrailReceiptItem {
 export interface LocalDraft {
   id: string
   accountId: string
+  fromAlias: string
   toText: string
   ccText: string
   bccText: string
@@ -118,6 +119,7 @@ export interface LocalDraft {
   body: string
   inReplyTo: string
   references: string
+  attachmentPaths: string[]
   updatedAt: string
 }
 
@@ -687,6 +689,8 @@ export class MailCacheStore {
     this.ensureColumn('messages', 'tracking_json', 'TEXT')
     this.ensureColumn('messages', 'calendar_json', 'TEXT')
     this.ensureColumn('drafts', 'bcc_text', `TEXT NOT NULL DEFAULT ''`)
+    this.ensureColumn('drafts', 'from_alias', `TEXT NOT NULL DEFAULT ''`)
+    this.ensureColumn('drafts', 'attachments_json', `TEXT NOT NULL DEFAULT '[]'`)
     this.ensureColumn('scheduled_sends', 'bcc_text', `TEXT NOT NULL DEFAULT ''`)
     this.ensureColumn('scheduled_sends', 'status', `TEXT NOT NULL DEFAULT 'queued'`)
     this.ensureColumn('scheduled_sends', 'retry_count', 'INTEGER NOT NULL DEFAULT 0')
@@ -2518,6 +2522,7 @@ export class MailCacheStore {
     return rows.map(row => ({
       id: String(row.id),
       accountId: String(row.account_id || ''),
+      fromAlias: String(row.from_alias || ''),
       toText: String(row.to_text || ''),
       ccText: String(row.cc_text || ''),
       bccText: String(row.bcc_text || ''),
@@ -2525,6 +2530,7 @@ export class MailCacheStore {
       body: String(row.body || ''),
       inReplyTo: String(row.in_reply_to || ''),
       references: String(row.references_hdr || ''),
+      attachmentPaths: parseJsonArray<string>(row.attachments_json),
       updatedAt: String(row.updated_at || ''),
     }))
   }
@@ -2532,6 +2538,7 @@ export class MailCacheStore {
   saveDraft(input: {
     id?: string
     accountId: string
+    fromAlias?: string
     toText: string
     ccText?: string
     bccText?: string
@@ -2539,14 +2546,18 @@ export class MailCacheStore {
     body: string
     inReplyTo?: string
     references?: string
+    attachmentPaths?: string[]
   }): LocalDraft {
     const id = input.id?.trim() || randomUUID()
     const updatedAt = new Date().toISOString()
+    const fromAlias = (input.fromAlias || '').trim()
+    const attachmentPaths = Array.isArray(input.attachmentPaths) ? input.attachmentPaths.filter(Boolean) : []
     this.db.prepare(`
-      INSERT INTO drafts (id, account_id, to_text, cc_text, bcc_text, subject, body, in_reply_to, references_hdr, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO drafts (id, account_id, from_alias, to_text, cc_text, bcc_text, subject, body, in_reply_to, references_hdr, attachments_json, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         account_id = excluded.account_id,
+        from_alias = excluded.from_alias,
         to_text = excluded.to_text,
         cc_text = excluded.cc_text,
         bcc_text = excluded.bcc_text,
@@ -2554,10 +2565,12 @@ export class MailCacheStore {
         body = excluded.body,
         in_reply_to = excluded.in_reply_to,
         references_hdr = excluded.references_hdr,
+        attachments_json = excluded.attachments_json,
         updated_at = excluded.updated_at
     `).run(
       id,
       input.accountId,
+      fromAlias,
       input.toText,
       input.ccText || '',
       input.bccText || '',
@@ -2565,11 +2578,13 @@ export class MailCacheStore {
       input.body,
       input.inReplyTo || '',
       input.references || '',
+      JSON.stringify(attachmentPaths),
       updatedAt,
     )
     return {
       id,
       accountId: input.accountId,
+      fromAlias,
       toText: input.toText,
       ccText: input.ccText || '',
       bccText: input.bccText || '',
@@ -2577,6 +2592,7 @@ export class MailCacheStore {
       body: input.body,
       inReplyTo: input.inReplyTo || '',
       references: input.references || '',
+      attachmentPaths,
       updatedAt,
     }
   }

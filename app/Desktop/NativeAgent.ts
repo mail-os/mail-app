@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, extname, join } from 'node:path'
@@ -10,6 +11,7 @@ import {
   removeLocalAccount,
   saveLocalAccount,
   toPublicAccount,
+  updateAccountOAuthToken,
 } from './accounts'
 import type { DesktopAiConfig } from './ai-service'
 import {
@@ -48,6 +50,13 @@ import { ImapRealtimePool } from './imap-pool'
 import { defaultMailCacheDbPath, MailCacheStore } from './mail-store'
 import type { OutgoingAttachment } from './mime'
 import { computeThreadKey, guessContentType, markdownToEmailHtml, sanitizeDownloadFilename } from './mime'
+import type { OAuthMailProvider } from './oauth'
+import {
+  buildOAuthAuthorizeUrl,
+  createPkcePair,
+  exchangeOAuthAuthorizationCode,
+  refreshOAuthAccessToken,
+} from './oauth'
 import { sendSmtpMessage, verifySmtpAccount } from './smtp-client'
 
 export interface MailDesktopAgentOptions {
@@ -265,6 +274,96 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
   const sseHub = createSseChannelHub({ maxBufferPerTenant: 80, maxSubscribersPerTenant: 12, heartbeatIntervalMs: 25_000 })
   const realtimePool = new ImapRealtimePool()
   const inFlightSync = new Map<string, Promise<{ accountId: string, ok: boolean, synced: number, newUnread: number, error?: string }>>()
+  const pendingOAuthFlows = new Map<string, {
+    provider: OAuthMailProvider
+    clientId: string
+    clientSecret?: string
+    codeVerifier: string
+    redirectUri: string
+    emailHint?: string
+    label?: string
+    createdAtMs: number
+  }>()
+
+  async function ensureFreshAccount(account: MailAccountConfig): Promise<MailAccountConfig> {
+    if (
+      account.authMode !== 'xoauth2'
+      || !account.oauthRefreshToken
+      || !account.oauthClientId
+      || (account.provider !== 'gmail' && account.provider !== 'outlook')
+    ) {
+      return account
+    }
+    const expiresAt = account.oauthExpiresAtMs ?? 0
+    if (expiresAt > Date.now() + 120_000 && account.password)
+      return account
+    try {
+      const refreshed = await refreshOAuthAccessToken({
+        provider: account.provider,
+        clientId: account.oauthClientId,
+        refreshToken: account.oauthRefreshToken,
+      })
+      const nextExpiresAt = Date.now() + refreshed.expiresInSec * 1000
+      updateAccountOAuthToken(dataDir, account.id, {
+        accessToken: refreshed.accessToken,
+        refreshToken: refreshed.refreshToken,
+        expiresAtMs: nextExpiresAt,
+      })
+      return {
+        ...account,
+        password: refreshed.accessToken,
+        oauthRefreshToken: refreshed.refreshToken ?? account.oauthRefreshToken,
+        oauthExpiresAtMs: nextExpiresAt,
+      }
+    }
+    catch {
+      return account
+    }
+  }
+
+  async function runProactiveAutoDrafts(limit = 3): Promise<{ drafted: number, threadKeys: string[] }> {
+    const cfg = store.getAiConfig()
+    if (!cfg.autoDrafts)
+      return { drafted: 0, threadKeys: [] }
+    const candidates = store.listMessages({ role: 'inbox', splitId: 'important', unreadOnly: true, limit: 15 })
+      .filter(m => !m.isMuted && (m.category === 'people' || m.isVip))
+    const voice = buildLocalVoiceStyle(store.getSentVoiceSamples(12), cfg.voiceStyleNotes)
+    const threadKeys: string[] = []
+    for (const msg of candidates) {
+      if (threadKeys.length >= limit)
+        break
+      const existing = store.getThreadAiCache(msg.threadKey, msg.uid)
+      if (existing?.autoDraft)
+        continue
+      const bodyText = msg.bodyText || msg.snippet || ''
+      if (!bodyText.trim())
+        continue
+      try {
+        const draft = await generateAutoDraft(cfg, {
+          fromName: msg.fromName,
+          subject: msg.subject,
+          body: bodyText,
+          voiceStyle: voice,
+        })
+        if (draft.trim()) {
+          store.saveThreadAiCache({
+            threadKey: msg.threadKey,
+            latestUid: msg.uid,
+            autoDraft: draft.trim(),
+          })
+          threadKeys.push(msg.threadKey)
+          emitDesktopEvent('mail:auto-draft-ready', {
+            accountId: msg.accountId,
+            folder: msg.folder,
+            uid: msg.uid,
+            threadKey: msg.threadKey,
+          })
+        }
+      }
+      catch {}
+    }
+    return { drafted: threadKeys.length, threadKeys }
+  }
   const notifyEnabled = options.enableNotifications ?? (options.autoSyncOnBoot === true)
   let backgroundTimer: ReturnType<typeof setInterval> | null = null
   let schedulerTimer: ReturnType<typeof setInterval> | null = null
@@ -433,13 +532,14 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
 
     const task = (async () => {
       try {
+        const activeAccount = await ensureFreshAccount(account)
         let synced = 0
         let newUnread = 0
         const ownEmails = ownAccountEmailsSet()
-        const prefs = store.getAccountPrefs()[account.id]
+        const prefs = store.getAccountPrefs()[activeAccount.id]
         const quietNow = Boolean(prefs && isInQuietHours(prefs.quietHoursStart, prefs.quietHoursEnd))
 
-        await withImapClient(account, async (client) => {
+        await withImapClient(activeAccount, async (client) => {
           const folders = await client.listFolders()
           store.saveFolders(account.id, folders)
 
@@ -479,6 +579,8 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
                     : `${fresh.length} new messages (${account.label})`
                   notifyMacosNewMail('Mail', subtitle, first.subject)
                 }
+                if (target.role === 'inbox' && store.getAiConfig().autoDrafts)
+                  void runProactiveAutoDrafts(2).catch(() => {})
               }
             }
             catch {}
@@ -1421,6 +1523,125 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       return reply({ ok: true, digest })
     }
 
+    // Proactive Auto-Drafts on-demand trigger
+    if (pathname === '/api/desktop/ai/proactive-drafts/run' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const res = await runProactiveAutoDrafts(Math.min(Math.max(Number(body.limit || 3), 1), 10))
+      return reply({ ok: true, ...res })
+    }
+
+    // OAuth2 PKCE Sign-In (Gmail & Microsoft 365/Outlook)
+    if (pathname === '/api/desktop/oauth/start' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const provider: OAuthMailProvider = body.provider === 'outlook' ? 'outlook' : 'gmail'
+      const clientId = String(body.clientId || '').trim()
+      if (!clientId)
+        return reply({ ok: false, error: 'OAuth Client ID is required.' }, 400)
+      const origin = String(body.redirectOrigin || url.origin || 'http://127.0.0.1:47911').replace(/\/$/, '')
+      const redirectUri = `${origin}/api/desktop/oauth/callback`
+      const state = randomBytes(16).toString('base64url')
+      const pkce = createPkcePair()
+      pendingOAuthFlows.set(state, {
+        provider,
+        clientId,
+        clientSecret: body.clientSecret ? String(body.clientSecret).trim() : undefined,
+        codeVerifier: pkce.verifier,
+        redirectUri,
+        emailHint: body.emailHint ? String(body.emailHint).trim() : undefined,
+        label: body.label ? String(body.label).trim() : undefined,
+        createdAtMs: Date.now(),
+      })
+      const authorizeUrl = buildOAuthAuthorizeUrl({
+        provider,
+        clientId,
+        redirectUri,
+        state,
+        codeChallenge: pkce.challenge,
+        loginHint: body.emailHint ? String(body.emailHint).trim() : undefined,
+      })
+      if (body.openBrowser !== false && process.platform === 'darwin')
+        Bun.spawn(['/usr/bin/open', authorizeUrl], { stdout: 'ignore', stderr: 'ignore' })
+      return reply({ ok: true, authorizeUrl, state, redirectUri })
+    }
+
+    if (pathname === '/api/desktop/oauth/callback' && request.method === 'GET') {
+      const state = url.searchParams.get('state') || ''
+      const code = url.searchParams.get('code') || ''
+      const errParam = url.searchParams.get('error') || ''
+      const flow = pendingOAuthFlows.get(state)
+      if (!flow || Date.now() - flow.createdAtMs > 10 * 60_000) {
+        return new Response('<html><body style="font-family:-apple-system,sans-serif;padding:32px;"><h2>OAuth session expired</h2><p>Return to Mail Settings and try signing in again.</p></body></html>', {
+          status: 400,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        })
+      }
+      pendingOAuthFlows.delete(state)
+      if (errParam || !code) {
+        return new Response(`<html><body style="font-family:-apple-system,sans-serif;padding:32px;"><h2>Sign-in cancelled</h2><p>${errParam || 'No authorization code returned.'}</p></body></html>`, {
+          status: 400,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        })
+      }
+      try {
+        const tokens = await exchangeOAuthAuthorizationCode({
+          provider: flow.provider,
+          clientId: flow.clientId,
+          clientSecret: flow.clientSecret,
+          code,
+          codeVerifier: flow.codeVerifier,
+          redirectUri: flow.redirectUri,
+        })
+        const email = tokens.email || flow.emailHint || ''
+        if (!email)
+          throw new Error('Could not determine email address from OAuth response. Provide an email hint in Settings.')
+        const saved = saveLocalAccount(dataDir, {
+          email,
+          label: flow.label || (flow.provider === 'gmail' ? 'Gmail (OAuth)' : 'Outlook (OAuth)'),
+          provider: flow.provider,
+          password: tokens.accessToken,
+          authMode: 'xoauth2',
+          oauthClientId: flow.clientId,
+          oauthRefreshToken: tokens.refreshToken,
+          oauthExpiresAtMs: Date.now() + tokens.expiresInSec * 1000,
+        })
+        emitDesktopEvent('mail:sync', { accountId: saved.id })
+        void syncAccount(saved, 35).catch(() => {})
+        return new Response(`<html><body style="font-family:-apple-system,sans-serif;padding:32px;"><h2>Connected ${email}</h2><p>Your XOAUTH2 credentials are sealed in macOS Keychain. You can close this tab and return to Mail.</p></body></html>`, {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        })
+      }
+      catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return new Response(`<html><body style="font-family:-apple-system,sans-serif;padding:32px;"><h2>OAuth connection failed</h2><p>${msg}</p></body></html>`, {
+          status: 500,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        })
+      }
+    }
+
+    if (pathname === '/api/desktop/oauth/connect' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const provider: OAuthMailProvider = body.provider === 'outlook' ? 'outlook' : 'gmail'
+      const email = String(body.email || '').trim()
+      const accessToken = String(body.accessToken || '').trim()
+      if (!email || !email.includes('@'))
+        return reply({ ok: false, error: 'Valid email is required.' }, 400)
+      if (!accessToken)
+        return reply({ ok: false, error: 'Access token is required.' }, 400)
+      const saved = saveLocalAccount(dataDir, {
+        email,
+        label: body.label ? String(body.label) : undefined,
+        provider,
+        password: accessToken,
+        authMode: 'xoauth2',
+        oauthClientId: body.clientId ? String(body.clientId) : undefined,
+        oauthRefreshToken: body.refreshToken ? String(body.refreshToken) : undefined,
+        oauthExpiresAtMs: body.expiresAtMs ? Number(body.expiresAtMs) : Date.now() + 3600_000,
+      })
+      return reply({ ok: true, account: toPublicAccount(saved) })
+    }
+
     // Mail Home Briefing & Commitments
     if (pathname === '/api/desktop/ai/briefing' && request.method === 'GET') {
       const importantUnread = store.listMessages({ role: 'inbox', splitId: 'important', unreadOnly: true, limit: 10 })
@@ -1556,6 +1777,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       const draft = store.saveDraft({
         id: body.id ? String(body.id) : undefined,
         accountId: String(body.accountId || ''),
+        fromAlias: body.fromAlias ? String(body.fromAlias) : '',
         toText: String(body.to || body.toText || ''),
         ccText: String(body.cc || body.ccText || ''),
         bccText: String(body.bcc || body.bccText || ''),
@@ -1563,6 +1785,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         body: String(body.body || body.text || ''),
         inReplyTo: String(body.inReplyTo || ''),
         references: String(body.references || ''),
+        attachmentPaths: Array.isArray(body.attachmentPaths) ? body.attachmentPaths.map(String) : [],
       })
       return reply({ ok: true, draft, draftCount: store.draftCount() })
     }
@@ -1629,6 +1852,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         body: item.body,
         inReplyTo: item.inReplyTo,
         references: item.references,
+        attachmentPaths: item.attachmentPaths,
       })
       store.deleteScheduled(id)
       return reply({ ok: true, draft, draftCount: store.draftCount(), scheduledCount: store.scheduledCount() })
@@ -2198,9 +2422,10 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
     // Send Email (with Bcc, Markdown -> multipart/alternative HTML, Follow-Up Reminder, Offline Fallback)
     if (pathname === '/api/desktop/send' && request.method === 'POST') {
       const body = await readJsonBody(request)
-      const account = findAccount(String(body.accountId || ''))
-      if (!account)
+      const rawAccount = findAccount(String(body.accountId || ''))
+      if (!rawAccount)
         return reply({ ok: false, error: 'Select a sender account.' }, 400)
+      const account = await ensureFreshAccount(rawAccount)
       const to = parseRecipientField(body.to)
       const cc = parseRecipientField(body.cc)
       const bcc = parseRecipientField(body.bcc)

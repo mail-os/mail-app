@@ -14,6 +14,10 @@ export interface MailAccountConfig {
   email: string
   username: string
   password: string
+  authMode?: 'password' | 'xoauth2'
+  oauthClientId?: string
+  oauthRefreshToken?: string
+  oauthExpiresAtMs?: number
   provider: MailProvider
   imapHost?: string
   imapPort?: number
@@ -32,6 +36,7 @@ export interface PublicMailAccount {
   name: string
   email: string
   username: string
+  authMode: 'password' | 'xoauth2'
   provider: MailProvider
   imapHost?: string
   imapPort?: number
@@ -312,6 +317,10 @@ export function loadDiscoveredAccounts(options: {
             const smtpHost = String(item.smtpHost || preset?.smtpHost || '').trim() || undefined
             const smtpPort = smtpHost ? parsePort(String(item.smtpPort ?? ''), preset?.smtpPort ?? 465) : undefined
             const storedPass = readSecret(id, String(item.passwordSealed || item.password || ''))
+            const authMode: 'password' | 'xoauth2' = item.authMode === 'xoauth2' ? 'xoauth2' : 'password'
+            const oauthRefreshToken = authMode === 'xoauth2'
+              ? readSecret(`${id}:oauth-refresh`, String(item.oauthRefreshSealed || ''))
+              : ''
             discovered.push({
               id,
               prefix: id.toUpperCase(),
@@ -319,7 +328,11 @@ export function loadDiscoveredAccounts(options: {
               name: String(item.name || item.label || item.email),
               email: String(item.email).trim(),
               username: String(item.username || item.email).trim(),
-              password: normalizeAppPassword(provider, storedPass),
+              password: authMode === 'xoauth2' ? storedPass : normalizeAppPassword(provider, storedPass),
+              authMode,
+              ...(item.oauthClientId ? { oauthClientId: String(item.oauthClientId) } : {}),
+              ...(oauthRefreshToken ? { oauthRefreshToken } : {}),
+              ...(item.oauthExpiresAtMs ? { oauthExpiresAtMs: Number(item.oauthExpiresAtMs) } : {}),
               provider,
               imapHost,
               imapPort: imapHost ? parsePort(String(item.imapPort ?? ''), preset?.imapPort ?? 993) : undefined,
@@ -347,6 +360,10 @@ export function saveLocalAccount(dataDir: string, input: {
   email: string
   username?: string
   password: string
+  authMode?: 'password' | 'xoauth2'
+  oauthClientId?: string
+  oauthRefreshToken?: string
+  oauthExpiresAtMs?: number
   provider?: MailProvider
   imapHost?: string
   imapPort?: number
@@ -379,8 +396,10 @@ export function saveLocalAccount(dataDir: string, input: {
   const smtpPort = smtpHost ? (input.smtpPort || preset?.smtpPort || 465) : undefined
   const smtpSecure = typeof input.smtpSecure === 'boolean' ? input.smtpSecure : (preset ? preset.smtpSecure : smtpPort === 465)
 
-  const normalizedPassword = normalizeAppPassword(provider, input.password)
+  const authMode: 'password' | 'xoauth2' = input.authMode === 'xoauth2' ? 'xoauth2' : 'password'
+  const normalizedPassword = authMode === 'xoauth2' ? input.password.trim() : normalizeAppPassword(provider, input.password)
   const storedSecret = saveSecret(id, normalizedPassword)
+  const storedRefresh = input.oauthRefreshToken ? saveSecret(`${id}:oauth-refresh`, input.oauthRefreshToken.trim()) : null
   const record: MailAccountConfig = {
     id,
     prefix: id.toUpperCase(),
@@ -389,6 +408,10 @@ export function saveLocalAccount(dataDir: string, input: {
     email,
     username: (input.username || email).trim(),
     password: normalizedPassword,
+    authMode,
+    ...(input.oauthClientId ? { oauthClientId: input.oauthClientId.trim() } : {}),
+    ...(input.oauthRefreshToken ? { oauthRefreshToken: input.oauthRefreshToken.trim() } : {}),
+    ...(input.oauthExpiresAtMs ? { oauthExpiresAtMs: input.oauthExpiresAtMs } : {}),
     provider,
     imapHost,
     imapPort,
@@ -401,11 +424,13 @@ export function saveLocalAccount(dataDir: string, input: {
     source: 'local',
   }
 
-  // Never persist raw plaintext passwords to disk; keep in macOS Keychain or AAD-sealed ciphertext.
+  // Never persist raw plaintext passwords or OAuth tokens to disk; keep in macOS Keychain or AAD-sealed ciphertext.
   const diskRecord = {
     ...record,
     password: '',
+    oauthRefreshToken: undefined,
     ...(storedSecret.sealed ? { passwordSealed: storedSecret.sealed } : {}),
+    ...(storedRefresh?.sealed ? { oauthRefreshSealed: storedRefresh.sealed } : {}),
     secretStorage: storedSecret.storage,
   }
   const next: unknown[] = existing.filter(item => String(item.id) !== id)
@@ -416,6 +441,44 @@ export function saveLocalAccount(dataDir: string, input: {
   }
   catch {}
   return record
+}
+
+export function updateAccountOAuthToken(dataDir: string, id: string, patch: {
+  accessToken: string
+  refreshToken?: string
+  expiresAtMs: number
+}): boolean {
+  const localPath = defaultLocalAccountsPath(dataDir)
+  if (!existsSync(localPath))
+    return false
+  try {
+    const parsed = JSON.parse(readFileSync(localPath, 'utf8'))
+    if (!Array.isArray(parsed))
+      return false
+    let updated = false
+    const next = parsed.map((item: any) => {
+      if (String(item?.id) !== id)
+        return item
+      updated = true
+      const storedAccess = saveSecret(id, patch.accessToken.trim())
+      const storedRefresh = patch.refreshToken ? saveSecret(`${id}:oauth-refresh`, patch.refreshToken.trim()) : null
+      return {
+        ...item,
+        password: '',
+        oauthRefreshToken: undefined,
+        oauthExpiresAtMs: patch.expiresAtMs,
+        ...(storedAccess.sealed ? { passwordSealed: storedAccess.sealed } : { passwordSealed: undefined }),
+        ...(storedRefresh ? (storedRefresh.sealed ? { oauthRefreshSealed: storedRefresh.sealed } : { oauthRefreshSealed: undefined }) : {}),
+      }
+    })
+    if (!updated)
+      return false
+    writeFileSync(localPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
+    return true
+  }
+  catch {
+    return false
+  }
 }
 
 export function removeLocalAccount(dataDir: string, id: string): boolean {
@@ -430,6 +493,7 @@ export function removeLocalAccount(dataDir: string, id: string): boolean {
     if (next.length === parsed.length)
       return false
     deleteSecret(id)
+    deleteSecret(`${id}:oauth-refresh`)
     writeFileSync(localPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
     return true
   }
@@ -438,7 +502,7 @@ export function removeLocalAccount(dataDir: string, id: string): boolean {
   }
 }
 
-/** Never expose raw passwords over the loopback desktop API. */
+/** Never expose raw passwords or OAuth tokens over the loopback desktop API. */
 export function toPublicAccount(account: MailAccountConfig): PublicMailAccount {
   return {
     id: account.id,
@@ -446,6 +510,7 @@ export function toPublicAccount(account: MailAccountConfig): PublicMailAccount {
     name: account.name,
     email: account.email,
     username: account.username,
+    authMode: account.authMode === 'xoauth2' ? 'xoauth2' : 'password',
     provider: account.provider,
     imapHost: account.imapHost,
     imapPort: account.imapPort,

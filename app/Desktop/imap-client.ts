@@ -588,6 +588,7 @@ export async function withImapClient<T>(
     port: account.imapPort,
     username: account.username,
     password: account.password,
+    authMode: account.authMode,
     timeoutMs,
   })
   await client.connect()

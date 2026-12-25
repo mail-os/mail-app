@@ -205,7 +205,7 @@ async function openSmtpConnection(account: MailAccountConfig, timeoutMs: number)
   }
 
   const authLine = ehlo.lines.find(line => line.toUpperCase().includes('AUTH'))?.toUpperCase() ?? ''
-  if (account.password.startsWith('ya29.') || account.password.startsWith('eyJ')) {
+  if (account.authMode === 'xoauth2' || account.password.startsWith('ya29.') || account.password.startsWith('eyJ')) {
     if (authLine.includes('XOAUTH2')) {
       const sasl = buildXoauth2Token(account.username, account.password)
       await conn.command(`AUTH XOAUTH2 ${sasl}`, [235])

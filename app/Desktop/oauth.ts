@@ -103,3 +103,59 @@ export async function refreshOAuthAccessToken(input: {
     ...(data.refresh_token ? { refreshToken: String(data.refresh_token) } : {}),
   }
 }
+
+export function extractEmailFromIdToken(idToken: string): string | null {
+  try {
+    const parts = idToken.split('.')
+    if (parts.length < 2)
+      return null
+    const payload = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')) as Record<string, unknown>
+    const email = payload.email || payload.preferred_username || payload.upn
+    return typeof email === 'string' && email.includes('@') ? email.trim() : null
+  }
+  catch {
+    return null
+  }
+}
+
+export async function exchangeOAuthAuthorizationCode(input: {
+  provider: OAuthMailProvider
+  clientId: string
+  clientSecret?: string
+  code: string
+  codeVerifier: string
+  redirectUri: string
+}): Promise<{ accessToken: string, refreshToken?: string, expiresInSec: number, email?: string }> {
+  const spec = OAUTH_PROVIDER_SPECS[input.provider]
+  const params = new URLSearchParams({
+    grant_type: 'authorization_code',
+    client_id: input.clientId,
+    code: input.code,
+    code_verifier: input.codeVerifier,
+    redirect_uri: input.redirectUri,
+    ...(input.clientSecret ? { client_secret: input.clientSecret } : {}),
+  })
+  const res = await fetch(spec.tokenUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: params.toString(),
+  })
+  const raw: unknown = await res.json().catch(() => ({}))
+  const data = (raw && typeof raw === 'object' ? raw : {}) as {
+    access_token?: string
+    refresh_token?: string
+    expires_in?: number
+    id_token?: string
+    error?: string
+    error_description?: string
+  }
+  if (!res.ok || !data.access_token)
+    throw new Error(String(data.error_description || data.error || `OAuth code exchange failed (${res.status})`))
+  const email = data.id_token ? extractEmailFromIdToken(String(data.id_token)) : null
+  return {
+    accessToken: String(data.access_token),
+    expiresInSec: Number(data.expires_in || 3600),
+    ...(data.refresh_token ? { refreshToken: String(data.refresh_token) } : {}),
+    ...(email ? { email } : {}),
+  }
+}
