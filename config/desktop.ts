@@ -27,7 +27,7 @@ const config: DesktopConfig = {
     nativeScreens: ['Main', 'Settings'],
     nativeScreensDir: 'resources/native/desktop',
     initialScreen: 'Main',
-    urlSchemes: ['mailos'],
+    urlSchemes: ['mailos', 'mailto'],
     agent: {
       entry: 'app/Desktop/NativeAgent.ts',
       appRoutes: false,

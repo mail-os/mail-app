@@ -9,6 +9,7 @@ import {
   parseHeaders,
   parseMimeMessage,
 } from './mime'
+import { buildXoauth2Token } from './oauth'
 
 export type FolderRole = 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash' | 'junk' | 'starred' | 'other'
 
@@ -122,6 +123,7 @@ export class ImapClient {
     port: number
     username: string
     password: string
+    authMode?: 'password' | 'xoauth2'
     timeoutMs?: number
   }) {
     this.timeoutMs = options.timeoutMs ?? 20_000
@@ -233,7 +235,13 @@ export class ImapClient {
     if (!greeting.line.startsWith('* OK') && !greeting.line.startsWith('* PREAUTH'))
       throw new Error(`Unexpected IMAP greeting from ${this.options.host}: ${greeting.line}`)
 
-    await this.command(`LOGIN ${imapQuote(this.options.username)} ${imapQuote(this.options.password)}`)
+    if (this.options.authMode === 'xoauth2') {
+      const sasl = buildXoauth2Token(this.options.username, this.options.password)
+      await this.command(`AUTHENTICATE XOAUTH2 ${sasl}`)
+    }
+    else {
+      await this.command(`LOGIN ${imapQuote(this.options.username)} ${imapQuote(this.options.password)}`)
+    }
   }
 
   async command(cmd: string): Promise<{ status: string, lines: ImapLine[] }> {

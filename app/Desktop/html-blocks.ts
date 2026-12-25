@@ -352,3 +352,93 @@ export function buildRichNativeBody(input: {
     tracking,
   }
 }
+
+export interface PhishingAssessment {
+  suspicious: boolean
+  reasons: string[]
+}
+
+const HIGH_VALUE_BRANDS: ReadonlyArray<{ name: string, re: RegExp, legitDomains: string[] }> = [
+  { name: 'PayPal', re: /\bpaypal\b/i, legitDomains: ['paypal.com'] },
+  { name: 'Apple', re: /\bapple\s*(?:id|support|billing|icloud)\b/i, legitDomains: ['apple.com', 'icloud.com'] },
+  { name: 'Stripe', re: /\bstripe\s*(?:support|billing)\b/i, legitDomains: ['stripe.com'] },
+  { name: 'Chase', re: /\bchase\s*(?:bank|security|alert)\b/i, legitDomains: ['chase.com'] },
+  { name: 'Microsoft', re: /\bmicrosoft\s*(?:account|security|365)\b/i, legitDomains: ['microsoft.com', 'office.com', 'outlook.com'] },
+  { name: 'Google', re: /\bgoogle\s*(?:security|workspace|support)\b/i, legitDomains: ['google.com', 'accounts.google.com'] },
+]
+
+export function detectPhishingSignals(input: {
+  fromName: string
+  fromEmail: string
+  rawHeaders?: string | null
+  authStatus?: { spf: string, dkim: string, dmarc: string } | null
+}): PhishingAssessment {
+  const reasons: string[] = []
+  const fromEmail = (input.fromEmail || '').trim().toLowerCase()
+  const fromDomain = fromEmail.includes('@') ? fromEmail.split('@')[1]! : ''
+  const auth = input.authStatus
+
+  if (auth && (auth.spf === 'fail' || auth.dkim === 'fail' || auth.dmarc === 'fail')) {
+    const failed = [auth.spf === 'fail' ? 'SPF' : '', auth.dkim === 'fail' ? 'DKIM' : '', auth.dmarc === 'fail' ? 'DMARC' : ''].filter(Boolean)
+    reasons.push(`Authentication failed (${failed.join(', ')})`)
+  }
+
+  // Brand impersonation check (display name claims PayPal/Apple/etc. from an unrelated domain)
+  for (const brand of HIGH_VALUE_BRANDS) {
+    if (brand.re.test(input.fromName || '') && fromDomain && !brand.legitDomains.some(d => fromDomain === d || fromDomain.endsWith(`.${d}`))) {
+      reasons.push(`Display name claims ${brand.name}, but sent from ${fromDomain}`)
+      break
+    }
+  }
+
+  // Display name contains a different email address than the actual sender address
+  const embeddedEmail = (input.fromName || '').match(/[a-z0-9._%+-]+@([a-z0-9.-]+\.[a-z]{2,})/i)
+  if (embeddedEmail && embeddedEmail[0].toLowerCase() !== fromEmail)
+    reasons.push(`Display name spoofs address ${embeddedEmail[0]}`)
+
+  // Reply-To domain mismatch on non-list mail
+  const replyToMatch = (input.rawHeaders || '').match(/^reply-to:\s*(.+)$/im)
+  if (replyToMatch?.[1] && fromDomain) {
+    const rtEmail = replyToMatch[1].match(/[a-z0-9._%+-]+@([a-z0-9.-]+\.[a-z]{2,})/i)
+    const rtDomain = rtEmail?.[1]?.toLowerCase()
+    if (rtDomain && rtDomain !== fromDomain && !rtDomain.endsWith(`.${fromDomain}`) && !fromDomain.endsWith(`.${rtDomain}`)) {
+      if (!/noreply|no-reply|bounce|notifications|zendesk|intercom|helpscout/i.test(fromEmail))
+        reasons.push(`Replies redirect to different domain (${rtDomain})`)
+    }
+  }
+
+  return { suspicious: reasons.length > 0, reasons }
+}
+
+export function estimateReadingTimeMin(text: string): number {
+  const words = (text || '').trim().split(/\s+/).filter(Boolean).length
+  if (words < 80)
+    return 0
+  return Math.max(1, Math.round(words / 220))
+}
+
+export function checkRecipientGuardrails(input: {
+  senderEmail: string
+  to: string[]
+  cc: string[]
+  bcc: string[]
+}): { externalDomains: string[], largeReplyAll: boolean, totalRecipients: number } {
+  const senderDomain = input.senderEmail.includes('@') ? input.senderEmail.split('@')[1]!.toLowerCase() : ''
+  const consumerDomains = new Set(['gmail.com', 'icloud.com', 'me.com', 'yahoo.com', 'outlook.com', 'hotmail.com', 'fastmail.com', 'proton.me'])
+  const all = [...input.to, ...input.cc, ...input.bcc].map(s => s.trim().toLowerCase()).filter(Boolean)
+  const externalSet = new Set<string>()
+  if (senderDomain && !consumerDomains.has(senderDomain)) {
+    for (const addr of all) {
+      const m = addr.match(/@([a-z0-9.-]+\.[a-z]{2,})/)
+      const dom = m?.[1]
+      if (dom && dom !== senderDomain && !dom.endsWith(`.${senderDomain}`))
+        externalSet.add(dom)
+    }
+  }
+  return {
+    externalDomains: [...externalSet].slice(0, 5),
+    largeReplyAll: input.to.length + input.cc.length >= 6,
+    totalRecipients: all.length,
+  }
+}
+

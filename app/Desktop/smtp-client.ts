@@ -4,8 +4,10 @@ import * as tls from 'node:tls'
 import type { MailAccountConfig } from './accounts'
 import type { OutgoingAttachment } from './mime'
 import { buildRfc5322Message } from './mime'
+import { buildXoauth2Token } from './oauth'
 
 export interface SmtpSendRequest {
+  fromAlias?: string
   to: string[]
   cc?: string[]
   bcc?: string[]
@@ -203,6 +205,13 @@ async function openSmtpConnection(account: MailAccountConfig, timeoutMs: number)
   }
 
   const authLine = ehlo.lines.find(line => line.toUpperCase().includes('AUTH'))?.toUpperCase() ?? ''
+  if (account.password.startsWith('ya29.') || account.password.startsWith('eyJ')) {
+    if (authLine.includes('XOAUTH2')) {
+      const sasl = buildXoauth2Token(account.username, account.password)
+      await conn.command(`AUTH XOAUTH2 ${sasl}`, [235])
+      return conn
+    }
+  }
   if (authLine.includes('PLAIN')) {
     const token = Buffer.from(`\0${account.username}\0${account.password}`, 'utf8').toString('base64')
     await conn.command(`AUTH PLAIN ${token}`, [235])
@@ -237,9 +246,10 @@ export async function sendSmtpMessage(
   if (recipients.length === 0)
     throw new Error('At least one recipient email address is required.')
 
+  const fromEmail = request.fromAlias?.trim() || account.email
   const built = buildRfc5322Message({
     fromName: account.name,
-    fromEmail: account.email,
+    fromEmail,
     to: request.to,
     cc: request.cc,
     subject: request.subject,
@@ -253,7 +263,7 @@ export async function sendSmtpMessage(
 
   const conn = await openSmtpConnection(account, timeoutMs)
   try {
-    await conn.command(`MAIL FROM:<${account.email}>`, [250])
+    await conn.command(`MAIL FROM:<${fromEmail}>`, [250])
     for (const rcpt of recipients)
       await conn.command(`RCPT TO:<${rcpt}>`, [250, 251])
     await conn.command('DATA', [354])
