@@ -339,7 +339,7 @@ export function buildRichNativeBody(input: {
   }
 
   for (const cta of extractPrimaryCtas(html))
-    blocks.push({ type: 'cta', label: cta.label, url: cta.url })
+    blocks.push({ type: 'cta', label: cta.label, url: stripUrlTrackingParams(cta.url).url })
 
   for (const img of safeImages.slice(0, 2))
     blocks.push({ type: 'image', url: img.url, alt: img.alt })
@@ -371,6 +371,7 @@ export function detectPhishingSignals(input: {
   fromName: string
   fromEmail: string
   rawHeaders?: string | null
+  html?: string | null
   authStatus?: { spf: string, dkim: string, dmarc: string } | null
 }): PhishingAssessment {
   const reasons: string[] = []
@@ -407,6 +408,21 @@ export function detectPhishingSignals(input: {
     }
   }
 
+  // Spoofed anchor links in HTML (e.g. text says paypal.com, href points elsewhere)
+  if (input.html) {
+    const aRe = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi
+    let m: RegExpExecArray | null = aRe.exec(input.html)
+    while (m !== null) {
+      const label = (m[2] || '').replace(/<[^>]+>/g, '').trim()
+      const check = inspectLinkSpoof(label, m[1] || '')
+      if (check.suspicious && check.reason) {
+        reasons.push(check.reason)
+        break
+      }
+      m = aRe.exec(input.html)
+    }
+  }
+
   return { suspicious: reasons.length > 0, reasons }
 }
 
@@ -440,5 +456,220 @@ export function checkRecipientGuardrails(input: {
     largeReplyAll: input.to.length + input.cc.length >= 6,
     totalRecipients: all.length,
   }
+}
+
+const TRACKING_QUERY_KEYS = new Set([
+  'fbclid',
+  'gclid',
+  'dclid',
+  'gbraid',
+  'wbraid',
+  'msclkid',
+  'mc_cid',
+  'mc_eid',
+  'mkt_tok',
+  'yclid',
+  'igshid',
+  'ref_src',
+  'ref_url',
+  'vero_id',
+  'hsenc',
+  'hsmi',
+  '_hsenc',
+  '_hsmi',
+  'trk',
+  'trkemail',
+  'si',
+])
+
+export function stripUrlTrackingParams(rawUrl: string): { url: string, stripped: string[] } {
+  const trimmed = (rawUrl || '').trim()
+  if (!trimmed)
+    return { url: '', stripped: [] }
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+      return { url: trimmed, stripped: [] }
+    const stripped: string[] = []
+    for (const key of [...parsed.searchParams.keys()]) {
+      const lower = key.toLowerCase()
+      if (lower.startsWith('utm_') || TRACKING_QUERY_KEYS.has(lower)) {
+        parsed.searchParams.delete(key)
+        stripped.push(key)
+      }
+    }
+    return { url: parsed.toString(), stripped }
+  }
+  catch {
+    return { url: trimmed, stripped: [] }
+  }
+}
+
+export function inspectLinkSpoof(displayText: string, href: string): {
+  suspicious: boolean
+  displayDomain: string | null
+  targetDomain: string | null
+  reason?: string
+} {
+  let targetDomain: string | null = null
+  try {
+    const u = new URL((href || '').trim())
+    if (u.protocol === 'http:' || u.protocol === 'https:')
+      targetDomain = u.hostname.toLowerCase().replace(/^www\./, '')
+    else if (u.protocol === 'javascript:' || u.protocol === 'data:')
+      return { suspicious: true, displayDomain: null, targetDomain: u.protocol, reason: `Dangerous link scheme (${u.protocol})` }
+  }
+  catch {
+    return { suspicious: false, displayDomain: null, targetDomain: null }
+  }
+  if (!targetDomain)
+    return { suspicious: false, displayDomain: null, targetDomain: null }
+
+  const m = (displayText || '').trim().match(/(?:https?:\/\/)?([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)+)(?:[/?#]|$)/i)
+  if (!m?.[1])
+    return { suspicious: false, displayDomain: null, targetDomain }
+  const displayDomain = m[1].toLowerCase().replace(/^www\./, '')
+  if (/\.(?:pdf|png|jpg|jpeg|gif|csv|xlsx|docx|zip|txt|ics)$/i.test(displayDomain))
+    return { suspicious: false, displayDomain: null, targetDomain }
+  const matches = targetDomain === displayDomain || targetDomain.endsWith(`.${displayDomain}`) || displayDomain.endsWith(`.${targetDomain}`)
+  if (!matches) {
+    return {
+      suspicious: true,
+      displayDomain,
+      targetDomain,
+      reason: `Link text shows "${displayDomain}" but destination is "${targetDomain}"`,
+    }
+  }
+  return { suspicious: false, displayDomain, targetDomain }
+}
+
+export interface ReceiptSummary {
+  merchant: string
+  amount: number
+  currency: 'USD' | 'EUR' | 'GBP' | 'CAD' | 'AUD'
+  formattedAmount: string
+  invoiceNumber: string | null
+  status: 'Paid' | 'Due' | 'Refunded' | 'Renewal'
+}
+
+export function extractReceiptSummary(input: {
+  subject: string
+  fromName: string
+  fromEmail: string
+  text: string
+}): ReceiptSummary | null {
+  const combined = `${input.subject}\n${input.text}`
+  const isReceiptish = /\b(?:receipt|invoice|order\s*(?:confirmed|confirmation|#)|payment\s*(?:received|confirmed|due)|billing\s*statement|charged|refund|subscription\s*renewal)\b/i.test(combined)
+  if (!isReceiptish)
+    return null
+
+  // Prioritize labeled total/amount lines first, then fallback to first prominent currency amount
+  const amountPatterns = [
+    /(?:total|amount\s*(?:paid|due|charged)?|charged|subtotal|balance\s*due|refunded?)[:\s-]*(\$|€|£|USD\s*|EUR\s*|GBP\s*)(\d{1,6}(?:,\d{3})*(?:\.\d{2})?)/i,
+    /(\$|€|£)(\d{1,6}(?:,\d{3})*\.\d{2})\b/,
+  ]
+  let symbol = '$'
+  let rawNum = ''
+  for (const re of amountPatterns) {
+    const m = combined.match(re)
+    if (m?.[1] && m?.[2]) {
+      symbol = m[1].trim().toUpperCase()
+      rawNum = m[2].replace(/,/g, '')
+      break
+    }
+  }
+  if (!rawNum)
+    return null
+  const amount = Number.parseFloat(rawNum)
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000)
+    return null
+
+  const currency: ReceiptSummary['currency'] = symbol === '€' || symbol === 'EUR'
+    ? 'EUR'
+    : symbol === '£' || symbol === 'GBP'
+      ? 'GBP'
+      : 'USD'
+  const symOut = currency === 'EUR' ? '€' : currency === 'GBP' ? '£' : '$'
+  const formattedAmount = `${symOut}${amount.toFixed(2)}`
+
+  const invMatch = combined.match(/\b(?:invoice|order|receipt)\s*(?:#|no\.?|number)?\s*[:#-]?\s*([A-Z0-9][A-Z0-9-]{3,20})\b/i)
+  const invoiceNumber = invMatch?.[1] ?? null
+
+  const status: ReceiptSummary['status'] = /\brefund(?:ed)?\b/i.test(combined)
+    ? 'Refunded'
+    : /\b(?:amount\s*due|payment\s*due|unpaid|past\s*due|action\s*required)\b/i.test(combined)
+      ? 'Due'
+      : /\brenew(?:al|ing|s)\b/i.test(combined)
+        ? 'Renewal'
+        : 'Paid'
+
+  const merchant = (input.fromName || input.fromEmail.split('@')[1]?.split('.')[0] || 'Vendor')
+    .replace(/\s*(?:billing|receipts|invoices|noreply|no-reply|support|team)\s*$/i, '')
+    .trim() || 'Vendor'
+
+  return { merchant, amount, currency, formattedAmount, invoiceNumber, status }
+}
+
+export function extractActionItems(text: string): string[] {
+  if (!text)
+    return []
+  const ownLines = text
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(l => l.length >= 12 && l.length <= 180 && !l.startsWith('>'))
+
+  const items: string[] = []
+  const seen = new Set<string>()
+  for (const line of ownLines) {
+    if (items.length >= 4)
+      break
+    const isCheckbox = /^[-*]\s*\[\s\]\s+/.test(line)
+    const isAsk = /\b(?:please\s+(?:review|send|confirm|approve|sign|share|update|complete|reply|let\s+me\s+know)|could\s+you\s+|can\s+you\s+|action\s+required|deadline\s*:|due\s+(?:by|on)\s+)/i.test(line)
+    if (isCheckbox || isAsk) {
+      const cleaned = line.replace(/^[-*]\s*\[\s\]\s+/, '').replace(/^[-*•]\s+/, '').trim()
+      const key = cleaned.toLowerCase().slice(0, 48)
+      if (!seen.has(key)) {
+        seen.add(key)
+        items.push(cleaned)
+      }
+    }
+  }
+  return items
+}
+
+export function checkAttachmentSizeGuard(totalBytes: number): { tooLarge: boolean, warning: string | null } {
+  const limitBytes = 20 * 1024 * 1024
+  if (totalBytes > limitBytes) {
+    const mb = (totalBytes / (1024 * 1024)).toFixed(1)
+    return {
+      tooLarge: true,
+      warning: `Attachments total ${mb} MB (exceeds 20 MB safe SMTP limit; some servers reject >25 MB after encoding).`,
+    }
+  }
+  return { tooLarge: false, warning: null }
+}
+
+export function suggestOptimalSendTime(nowMs = Date.now()): {
+  suggest: boolean
+  label: string
+  sendAtMs: number
+} | null {
+  const d = new Date(nowMs)
+  const day = d.getDay() // 0 Sun .. 6 Sat
+  const hour = d.getHours()
+  if (day === 0 || day === 6) {
+    const addDays = day === 6 ? 2 : 1
+    const mon = new Date(d.getFullYear(), d.getMonth(), d.getDate() + addDays, 8, 30, 0, 0)
+    return { suggest: true, label: 'Weekend - schedule for Mon 8:30 AM?', sendAtMs: mon.getTime() }
+  }
+  if (hour >= 20) {
+    const tmr = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 8, 30, 0, 0)
+    return { suggest: true, label: 'Late evening - schedule for tomorrow 8:30 AM?', sendAtMs: tmr.getTime() }
+  }
+  if (hour < 7) {
+    const morning = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 8, 30, 0, 0)
+    return { suggest: true, label: 'Early morning - schedule for 8:30 AM?', sendAtMs: morning.getTime() }
+  }
+  return null
 }
 
