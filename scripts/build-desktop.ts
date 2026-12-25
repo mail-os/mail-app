@@ -24,7 +24,6 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import {
@@ -38,6 +37,7 @@ import {
   macosScreens,
   validateMacosDesktop,
 } from '@stacksjs/desktop-build'
+import { resolveSlimZigJs } from './slim-zig-js'
 
 const root = process.cwd()
 
@@ -187,24 +187,6 @@ function formatMB(bytes: number): string {
 
 function formatKB(bytes: number): string {
   return `${(bytes / 1024).toFixed(1)} KB`
-}
-
-function resolveSlimZigJs(minimumSystemVersion: string): { source: string, library: string } | undefined {
-  const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
-  const defaultLib = join(
-    homedir(),
-    '.cache/craft/toolchain',
-    `zig-js-slim-${arch}-macos.${minimumSystemVersion}`,
-    'lib/libzig-js.a',
-  )
-  const envSrc = process.env.CRAFT_ZIG_JS_SOURCE?.trim()
-  const envLib = process.env.CRAFT_ZIG_JS_LIB?.trim()
-  const source = envSrc ? resolve(envSrc) : join(homedir(), 'Code/Libraries/zig-js')
-  const library = envLib ? resolve(envLib) : defaultLib
-
-  if (existsSync(library) && existsSync(join(source, 'include/module.modulemap')))
-    return { source, library }
-  return undefined
 }
 
 function hostCacheKey(minimumSystemVersion: string, slimLib?: string): string {
