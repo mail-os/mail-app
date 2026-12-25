@@ -76,8 +76,8 @@ main form :is(input[type="email"], input[type="password"], input[type="text"], i
 }
 
 main form button[type="submit"] {
-  /* Clear disabled opacity before the enabled button receives keyboard focus. */
-  transition-property: background-color, border-color, box-shadow, color, transform;
+  /* Keep color and border instant across stylesheet paint and appearance switches. */
+  transition-property: box-shadow, transform;
 }
 
 main form :is(

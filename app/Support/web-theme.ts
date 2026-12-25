@@ -131,6 +131,14 @@ export function themeTokens(scheme: DesktopScheme, id: string): Record<string, s
       '--ok': t.ok,
       '--error': t.error,
       '--frame-shadow': t.frameShadow,
+      '--stx-auth-accent': t.button,
+      '--stx-auth-accent-hover': t.buttonHover,
+      '--stx-auth-accent-ink': t.buttonInk,
+      '--stx-auth-card-bg': t.surface,
+      '--stx-auth-card-border': t.line,
+      '--stx-auth-fg-muted': t.muted,
+      '--stx-auth-link': t.accent,
+      '--stx-auth-link-hover': t.buttonHover,
     }
   }
 
@@ -153,11 +161,20 @@ export function themeTokens(scheme: DesktopScheme, id: string): Record<string, s
       '--ok': t.ok,
       '--error': t.error,
       '--frame-shadow': t.frameShadow,
+      '--stx-auth-accent': t.button,
+      '--stx-auth-accent-hover': t.buttonHover,
+      '--stx-auth-accent-ink': t.buttonInk,
+      '--stx-auth-card-bg': t.surface,
+      '--stx-auth-card-border': t.line,
+      '--stx-auth-fg-muted': t.muted,
+      '--stx-auth-link': t.accent,
+      '--stx-auth-link-hover': t.accent,
     }
   }
 
   const p = webPalette(scheme, id)
   const dark = p.appearance === 'dark'
+  const buttonHover = `color-mix(in oklab, ${p.accentSolid} 88%, ${dark ? 'white' : 'black'})`
   return {
     'color-scheme': p.appearance,
     '--paper': p.terminalBackground,
@@ -170,11 +187,19 @@ export function themeTokens(scheme: DesktopScheme, id: string): Record<string, s
     '--accent': p.accent,
     '--accent-soft': p.accentContainer,
     '--button': p.accentSolid,
-    '--button-hover': `color-mix(in oklab, ${p.accentSolid} 88%, ${dark ? 'white' : 'black'})`,
+    '--button-hover': buttonHover,
     '--button-ink': p.accentOnSolid,
     '--ok': p.success,
     '--error': p.danger,
     '--frame-shadow': dark ? '#00000045' : '#182c4814',
+    '--stx-auth-accent': p.accentSolid,
+    '--stx-auth-accent-hover': buttonHover,
+    '--stx-auth-accent-ink': p.accentOnSolid,
+    '--stx-auth-card-bg': p.surfaceRaised,
+    '--stx-auth-card-border': p.strokeSubtle,
+    '--stx-auth-fg-muted': p.contentSecondary,
+    '--stx-auth-link': p.accent,
+    '--stx-auth-link-hover': buttonHover,
   }
 }
 
