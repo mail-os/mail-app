@@ -167,6 +167,54 @@ export interface DesktopMailMessage {
   calendarInvite: DesktopCalendarInvite | null
   links: DesktopMailLink[]
   attachments: DesktopMailAttachment[]
+  labels?: Array<{ id: string, name: string, color: string }>
+}
+
+export interface DesktopLabel {
+  id: string
+  name: string
+  color: string
+  count: number
+}
+
+export interface DesktopInboxAnalytics {
+  streakDays: number
+  clearedToday: number
+  cleared7d: number
+  sent7d: number
+  received7d: number
+  medianReplyMinutes: number | null
+  noisySenders: Array<{
+    senderEmail: string
+    senderName: string
+    totalCount: number
+    unreadCount: number
+  }>
+  hourlyBuckets: {
+    morning: number
+    afternoon: number
+    evening: number
+  }
+}
+
+export interface DesktopReceiptSummary {
+  merchant: string
+  amount: number
+  currency: 'USD' | 'EUR' | 'GBP' | 'CAD' | 'AUD'
+  formattedAmount: string
+  invoiceNumber: string | null
+  status: 'Paid' | 'Due' | 'Refunded' | 'Renewal'
+}
+
+export interface DesktopPaperTrailItem {
+  accountId: string
+  folder: string
+  uid: number
+  date: string
+  dateMs: number
+  subject: string
+  fromEmail: string
+  receipt: DesktopReceiptSummary
 }
 
 export interface DesktopMailDraft {
@@ -902,11 +950,104 @@ export async function exportBackupToFile(): Promise<{ ok: boolean, filename: str
   return agentRequest('/api/desktop/backup/export-file', { method: 'POST' })
 }
 
+export async function importBackupFromFile(): Promise<{
+  ok: boolean
+  cancelled?: boolean
+  filename?: string
+  importedSplits?: number
+  importedSnippets?: number
+  importedRules?: number
+  importedSenders?: number
+  importedLabels?: number
+}> {
+  return agentRequest('/api/desktop/backup/import-file', { method: 'POST' })
+}
+
+export async function fetchLabels(): Promise<{ ok: boolean, labels: DesktopLabel[] }> {
+  return agentRequest('/api/desktop/labels')
+}
+
+export async function saveLabel(input: { id?: string, name: string, color?: string }): Promise<{ ok: boolean, label: DesktopLabel, labels: DesktopLabel[] }> {
+  return agentRequest('/api/desktop/labels', { method: 'POST', body: JSON.stringify(input) })
+}
+
+export async function deleteLabel(id: string): Promise<{ ok: boolean, labels: DesktopLabel[] }> {
+  return agentRequest(`/api/desktop/labels/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function toggleMessageLabel(accountId: string, folder: string, uid: number, labelId: string): Promise<{
+  ok: boolean
+  assigned: boolean
+  labels: Array<{ id: string, name: string, color: string }>
+  allLabels: DesktopLabel[]
+}> {
+  return agentRequest('/api/desktop/messages/labels', { method: 'POST', body: JSON.stringify({ accountId, folder, uid, labelId }) })
+}
+
+export async function fetchInboxAnalytics(): Promise<{ ok: boolean, analytics: DesktopInboxAnalytics }> {
+  return agentRequest('/api/desktop/analytics')
+}
+
+export async function fetchPaperTrailSummary(accountId = 'all'): Promise<{
+  ok: boolean
+  items: DesktopPaperTrailItem[]
+  totalsByCurrency: Record<string, number>
+}> {
+  return agentRequest(`/api/desktop/paper-trail/summary?account=${encodeURIComponent(accountId)}`)
+}
+
+export async function exportPaperTrailCsv(accountId = 'all'): Promise<{ ok: boolean, count: number, filename: string, path: string }> {
+  return agentRequest('/api/desktop/paper-trail/export-csv', { method: 'POST', body: JSON.stringify({ accountId }) })
+}
+
+export async function fetchWorkspacePreferences(): Promise<{ ok: boolean, defaultMeetingUrl: string }> {
+  return agentRequest('/api/desktop/preferences')
+}
+
+export async function saveWorkspacePreferences(patch: { defaultMeetingUrl?: string }): Promise<{ ok: boolean, defaultMeetingUrl: string }> {
+  return agentRequest('/api/desktop/preferences', { method: 'POST', body: JSON.stringify(patch) })
+}
+
+export async function resolveDeepLink(url: string): Promise<{
+  ok: boolean
+  kind: 'compose' | 'message'
+  to?: string
+  cc?: string
+  bcc?: string
+  subject?: string
+  body?: string
+  message?: DesktopMailMessage
+}> {
+  return agentRequest('/api/desktop/deep-link', { method: 'POST', body: JSON.stringify({ url }) })
+}
+
+const CLIENT_TRACKING_KEYS = new Set([
+  'fbclid', 'gclid', 'dclid', 'gbraid', 'wbraid', 'msclkid', 'mc_cid', 'mc_eid', 'mkt_tok', 'yclid', 'igshid', 'ref_src', 'ref_url', 'vero_id', 'hsenc', 'hsmi', '_hsenc', '_hsmi', 'trk', 'trkemail', 'si',
+])
+
+export function cleanExternalUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl.trim())
+    if (u.protocol !== 'http:' && u.protocol !== 'https:')
+      return rawUrl
+    for (const key of [...u.searchParams.keys()]) {
+      const low = key.toLowerCase()
+      if (low.startsWith('utm_') || CLIENT_TRACKING_KEYS.has(low))
+        u.searchParams.delete(key)
+    }
+    return u.toString()
+  }
+  catch {
+    return rawUrl
+  }
+}
+
 export async function checkComposeGuardrails(subject: string, text: string, attachmentCount: number, opts?: {
   accountId?: string
   to?: string
   cc?: string
   bcc?: string
+  attachmentBytes?: number
 }): Promise<{
   ok: boolean
   secrets: string[]
@@ -914,6 +1055,9 @@ export async function checkComposeGuardrails(subject: string, text: string, atta
   externalDomains: string[]
   largeReplyAll: boolean
   totalRecipients: number
+  attachmentTooLarge?: boolean
+  attachmentWarning?: string | null
+  sendTimeHint?: { suggest: boolean, label: string, sendAtMs: number } | null
 }> {
   return agentRequest('/api/desktop/compose/guardrails', {
     method: 'POST',
@@ -1143,6 +1287,7 @@ export async function fetchDesktopMessages(params: {
   folder?: MailboxFolder
   folderName?: string
   split?: string
+  label?: string
   q?: string
   unread?: boolean
   starred?: boolean
@@ -1160,6 +1305,8 @@ export async function fetchDesktopMessages(params: {
     qs.set('folderName', params.folderName)
   if (params.split)
     qs.set('split', params.split)
+  if (params.label)
+    qs.set('label', params.label)
   if (params.q && params.q.trim())
     qs.set('q', params.q.trim())
   if (params.unread)
@@ -1193,6 +1340,8 @@ export async function fetchDesktopMessageDetail(
   calendarConflicts: DesktopCalendarInvite[]
   phishing?: DesktopPhishingAssessment
   readingTimeMin?: number
+  actionItems?: string[]
+  receipt?: DesktopReceiptSummary | null
 }> {
   const qs = new URLSearchParams({ folder })
   return agentRequest(`/api/desktop/messages/${encodeURIComponent(accountId)}/${uid}?${qs.toString()}`)

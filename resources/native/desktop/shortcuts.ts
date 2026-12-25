@@ -23,6 +23,7 @@ export type ShortcutActionId =
   | 'toggle-read'
   | 'mute'
   | 'toggle-vip'
+  | 'label-message'
   | 'move-folder'
   | 'print-thread'
   | 'reply'
@@ -78,6 +79,7 @@ export const SHORTCUT_CHEAT_SHEET: readonly ShortcutCheatGroup[] = [
       { keys: '!', label: 'Report Junk / Spam' },
       { keys: 'M', label: 'Mute thread' },
       { keys: 'P', label: 'Toggle VIP Priority sender' },
+      { keys: 'L', label: 'Apply / Create colored Labels' },
       { keys: 'V', label: 'Move conversation to folder' },
       { keys: '⌘ P', label: 'Print / Save conversation as PDF' },
       { keys: 'Z', label: 'Global Undo last action' },
@@ -222,6 +224,8 @@ export function createShortcutRouter() {
       return 'mute'
     if (lower === 'p')
       return 'toggle-vip'
+    if (lower === 'l')
+      return 'label-message'
     if (lower === 'v')
       return 'move-folder'
     if (lower === 'r')
