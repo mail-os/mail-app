@@ -327,7 +327,8 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       return { drafted: 0, threadKeys: [] }
     const candidates = store.listMessages({ role: 'inbox', splitId: 'important', unreadOnly: true, limit: 15 })
       .filter(m => !m.isMuted && (m.category === 'people' || m.isVip))
-    const voice = buildLocalVoiceStyle(store.getSentVoiceSamples(12), cfg.voiceStyleNotes)
+    const apiKey = loadAiApiKey(cfg.provider)
+    const voice = [cfg.voiceStyleNotes, buildLocalVoiceStyle(store.getSentBodySamples(12))].filter(Boolean).join('\n')
     const threadKeys: string[] = []
     for (const msg of candidates) {
       if (threadKeys.length >= limit)
@@ -339,12 +340,15 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       if (!bodyText.trim())
         continue
       try {
-        const draft = await generateAutoDraft(cfg, {
-          fromName: msg.fromName,
-          subject: msg.subject,
-          body: bodyText,
-          voiceStyle: voice,
-        })
+        const draft = await generateAutoDraft(
+          cfg,
+          apiKey,
+          msg.subject,
+          msg.fromName,
+          bodyText,
+          voice,
+          '',
+        )
         if (draft.trim()) {
           store.saveThreadAiCache({
             threadKey: msg.threadKey,
