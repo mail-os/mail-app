@@ -622,14 +622,16 @@ button:focus-visible,
 }
 
 .mail-button,
-main form button[type="submit"] {
+main form button[type="submit"],
+main [data-stx-auth-card] button[type="submit"][data-dashboard-button="primary"] {
   background: var(--button);
   border: 1px solid var(--button);
   color: var(--button-ink);
 }
 
 .mail-button:not(:disabled):hover,
-main form button[type="submit"]:enabled:hover {
+main form button[type="submit"]:enabled:hover,
+main [data-stx-auth-card] button[type="submit"][data-dashboard-button="primary"]:enabled:hover {
   background: var(--button-hover);
   border-color: var(--button-hover);
 }
