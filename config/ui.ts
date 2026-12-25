@@ -45,7 +45,7 @@ export default {
   app: {
     colorMode: {
       storageKey: 'mail_theme',
-      attribute: null,
+      attribute: 'data-stx-color-mode',
       darkClass: null,
       initialMode: 'auto',
     },
