@@ -9,6 +9,7 @@ import { approveSeatReview, decideBillingDispute, inspectBillingPayment, inspect
 import { reconcileStripeBilling } from '../app/Billing/webhook'
 import { recordGuideOpen } from '../app/Measurement/guide'
 import { hostedOperationsHealth } from '../app/Operations/health'
+import { publicServiceStatus } from '../app/Operations/status'
 import { finishFreeSignup, startFreeSignup } from '../app/Signup/handlers'
 import { response, route } from '@stacksjs/router'
 
@@ -32,6 +33,7 @@ import { response, route } from '@stacksjs/router'
 
 // Your custom routes go here. This one answers `GET /api/hello`:
 route.get('/hello', () => response.text('hello world'))
+route.get('/status', publicServiceStatus).rateLimit(60, 'minute')
 route.post('/theme', saveTheme).parseBody(false).skipCsrf().rateLimit(30, 'minute')
 route.get('/operations/health', hostedOperationsHealth).rateLimit(20, 'minute')
 route.post('/operations/billing/payment', inspectBillingPayment).middleware('auth').middleware('verified').rateLimit(15, 'minute')

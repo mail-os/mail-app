@@ -83,8 +83,10 @@ export type {
 export const SIDEBAR_ICON_PATHS: Readonly<Record<string, string>> = {
   'inbox': 'M3 7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z M3 7l9 6 9-6',
   'starred': 'M12 3l2.9 5.9 6.5.9-4.7 4.6 1.1 6.5L12 17.8 6.2 20.9l1.1-6.5L2.6 9.8l6.5-.9L12 3z',
+  'drafts': 'M12 20h9 M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z',
   'sent': 'M22 2L11 13 M22 2l-7 20-4-9-9-4 20-7z',
   'archive': 'M3 6h18v4H3z M5 10h14v9a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-9z M10 14h4',
+  'junk': 'M12 2l8 4v6c0 5-3.4 9.7-8 11-4.6-1.3-8-6-8-11V6l8-4z M12 8v5 M12 16h.01',
   'trash': 'M4 7h16 M9 7V4h6v3 M7 7l1 13h8l1-13',
   'console': 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z M3 12h18 M12 3a14 14 0 0 1 0 18 M12 3a14 14 0 0 0 0 18',
   'self-host': 'M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v4H4V6z M4 14h16v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4z M8 7h.01 M8 17h.01',

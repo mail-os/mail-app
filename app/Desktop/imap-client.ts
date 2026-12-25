@@ -1,7 +1,14 @@
 import { Buffer } from 'node:buffer'
 import * as tls from 'node:tls'
 import type { MailAccountConfig } from './accounts'
-import { parseHeaders, parseMimeMessage } from './mime'
+import type { ParsedLink } from './mime'
+import {
+  buildPreviewFromImapBodyChunk,
+  computeThreadKey,
+  extractAttachmentsFromRaw,
+  parseHeaders,
+  parseMimeMessage,
+} from './mime'
 
 export type FolderRole = 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash' | 'junk' | 'starred' | 'other'
 
@@ -28,13 +35,16 @@ export interface ImapMessageSummary {
   messageId: string
   inReplyTo: string
   references: string
+  threadKey: string
+  snippet: string
   hasAttachments: boolean
 }
 
 export interface ImapFullMessage extends ImapMessageSummary {
+  rawHeaders: string
   text: string
   html: string
-  snippet: string
+  links: ParsedLink[]
   attachments: Array<{ filename: string, contentType: string, size: number }>
 }
 
@@ -216,12 +226,10 @@ export class ImapClient {
       })
     })
 
-    // Consume greeting (* OK ...)
     const greeting = await this.readImapEntry()
     if (!greeting.line.startsWith('* OK') && !greeting.line.startsWith('* PREAUTH'))
       throw new Error(`Unexpected IMAP greeting from ${this.options.host}: ${greeting.line}`)
 
-    // Authenticate with LOGIN
     await this.command(`LOGIN ${imapQuote(this.options.username)} ${imapQuote(this.options.password)}`)
   }
 
@@ -277,7 +285,7 @@ export class ImapClient {
     const start = Math.max(1, exists - limit + 1)
     const fields = 'FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE'
     const res = await this.command(
-      `FETCH ${start}:${exists} (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (${fields})])`,
+      `FETCH ${start}:${exists} (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (${fields})] BODY.PEEK[TEXT]<0.768>)`,
     )
 
     const items: ImapMessageSummary[] = []
@@ -292,11 +300,19 @@ export class ImapClient {
       const flags = flagsMatch ? flagsMatch[1]!.split(/\s+/).filter(Boolean) : []
       const sizeMatch = entry.line.match(/RFC822\.SIZE (\d+)/i)
       const size = sizeMatch ? Number.parseInt(sizeMatch[1]!, 10) : 0
-      const headerRaw = entry.literals[0]?.toString('utf8') ?? ''
+
+      // Order of literals matches IMAP response order; detect header vs text literal safely.
+      const lit0 = entry.literals[0]?.toString('utf8') ?? ''
+      const lit1 = entry.literals[1]?.toString('utf8') ?? ''
+      const textFirst = /BODY\[TEXT\]/i.test(entry.line.split(/BODY\[HEADER/i)[0] ?? '')
+      const headerRaw = textFirst && entry.literals.length > 1 ? lit1 : lit0
+      const textChunk = textFirst && entry.literals.length > 1 ? lit0 : lit1
+
       const parsed = parseMimeMessage(`${headerRaw}\r\n\r\n`)
       const rawHeaders = parseHeaders(headerRaw)
       const contentType = (rawHeaders['content-type'] || '').toLowerCase()
       const hasAttachments = contentType.includes('multipart/mixed')
+      const snippet = buildPreviewFromImapBodyChunk(textChunk)
 
       items.push({
         uid,
@@ -314,6 +330,13 @@ export class ImapClient {
         messageId: parsed.messageId,
         inReplyTo: parsed.inReplyTo,
         references: parsed.references,
+        threadKey: computeThreadKey({
+          subject: parsed.subject,
+          messageId: parsed.messageId,
+          inReplyTo: parsed.inReplyTo,
+          references: parsed.references,
+        }),
+        snippet,
         hasAttachments,
       })
     }
@@ -321,7 +344,7 @@ export class ImapClient {
     return items.sort((a, b) => b.dateMs - a.dateMs)
   }
 
-  async fetchFullMessage(folderName: string, uid: number): Promise<ImapFullMessage | null> {
+  async fetchRawMessage(folderName: string, uid: number): Promise<{ raw: string, flags: string[], size: number } | null> {
     await this.selectFolder(folderName)
     const res = await this.command(`UID FETCH ${uid} (UID FLAGS RFC822.SIZE BODY.PEEK[])`)
     for (const entry of res.lines) {
@@ -331,33 +354,58 @@ export class ImapClient {
       const flags = flagsMatch ? flagsMatch[1]!.split(/\s+/).filter(Boolean) : []
       const sizeMatch = entry.line.match(/RFC822\.SIZE (\d+)/i)
       const size = sizeMatch ? Number.parseInt(sizeMatch[1]!, 10) : entry.literals[0]!.length
-      const raw = entry.literals[0]!.toString('latin1')
-      const parsed = parseMimeMessage(raw)
-
       return {
-        uid,
+        raw: entry.literals[0]!.toString('latin1'),
         flags,
-        isRead: flags.some(f => f.toLowerCase() === '\\seen'),
-        isStarred: flags.some(f => f.toLowerCase() === '\\flagged'),
         size,
-        subject: parsed.subject,
-        fromName: parsed.from.name,
-        fromEmail: parsed.from.address,
-        toList: parsed.to.map(item => item.address),
-        ccList: parsed.cc.map(item => item.address),
-        date: parsed.date,
-        dateMs: parsed.dateMs,
-        messageId: parsed.messageId,
-        inReplyTo: parsed.inReplyTo,
-        references: parsed.references,
-        hasAttachments: parsed.attachments.length > 0,
-        text: parsed.text,
-        html: parsed.html,
-        snippet: parsed.snippet,
-        attachments: parsed.attachments,
       }
     }
     return null
+  }
+
+  async fetchFullMessage(folderName: string, uid: number): Promise<ImapFullMessage | null> {
+    const fetched = await this.fetchRawMessage(folderName, uid)
+    if (!fetched)
+      return null
+    const parsed = parseMimeMessage(fetched.raw)
+    return {
+      uid,
+      flags: fetched.flags,
+      isRead: fetched.flags.some(f => f.toLowerCase() === '\\seen'),
+      isStarred: fetched.flags.some(f => f.toLowerCase() === '\\flagged'),
+      size: fetched.size,
+      subject: parsed.subject,
+      fromName: parsed.from.name,
+      fromEmail: parsed.from.address,
+      toList: parsed.to.map(item => item.address),
+      ccList: parsed.cc.map(item => item.address),
+      date: parsed.date,
+      dateMs: parsed.dateMs,
+      messageId: parsed.messageId,
+      inReplyTo: parsed.inReplyTo,
+      references: parsed.references,
+      threadKey: computeThreadKey({
+        subject: parsed.subject,
+        messageId: parsed.messageId,
+        inReplyTo: parsed.inReplyTo,
+        references: parsed.references,
+      }),
+      hasAttachments: parsed.attachments.length > 0,
+      rawHeaders: parsed.rawHeaders,
+      text: parsed.text,
+      html: parsed.html,
+      snippet: parsed.snippet,
+      links: parsed.links,
+      attachments: parsed.attachments,
+    }
+  }
+
+  async fetchAttachment(folderName: string, uid: number, index: number) {
+    const fetched = await this.fetchRawMessage(folderName, uid)
+    if (!fetched)
+      return null
+    const attachments = extractAttachmentsFromRaw(fetched.raw)
+    return attachments[index] ?? null
   }
 
   async setFlag(folderName: string, uid: number, flag: '\\Seen' | '\\Flagged' | '\\Deleted', enabled: boolean): Promise<void> {
@@ -366,10 +414,26 @@ export class ImapClient {
     await this.command(`UID STORE ${uid} ${op} (${flag})`)
   }
 
+  async setFlagBatch(folderName: string, uids: number[], flag: '\\Seen' | '\\Flagged' | '\\Deleted', enabled: boolean): Promise<void> {
+    if (uids.length === 0)
+      return
+    await this.selectFolder(folderName)
+    const op = enabled ? '+FLAGS.SILENT' : '-FLAGS.SILENT'
+    await this.command(`UID STORE ${uids.join(',')} ${op} (${flag})`)
+  }
+
   async moveMessage(fromFolder: string, uid: number, targetFolder: string): Promise<void> {
     await this.selectFolder(fromFolder)
     await this.command(`UID COPY ${uid} ${imapQuote(targetFolder)}`)
     await this.command(`UID STORE ${uid} +FLAGS.SILENT (\\Deleted)`)
+    await this.command('EXPUNGE')
+  }
+
+  async emptyFolder(folderName: string): Promise<void> {
+    const { exists } = await this.selectFolder(folderName)
+    if (exists === 0)
+      return
+    await this.command('STORE 1:* +FLAGS.SILENT (\\Deleted)')
     await this.command('EXPUNGE')
   }
 

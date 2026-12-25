@@ -5,13 +5,14 @@ export const DEFAULT_DESKTOP_AGENT_URL = 'http://127.0.0.1:47911'
 const ORIGIN_STORAGE_KEY = 'mail.native.origin.v1'
 const WEBMAIL_STORAGE_KEY = 'mail.native.webmail.v1'
 
-export type MailboxFolder = 'inbox' | 'starred' | 'sent' | 'archive' | 'trash'
+export type MailboxFolder = 'inbox' | 'starred' | 'sent' | 'archive' | 'junk' | 'trash'
 
 export interface MailHealthSnapshot {
   ok: boolean
   checkedAt: string
   origin: string
   statusText: string
+  version?: string
   signupEnabled: boolean
   billingEnabled: boolean
   domainsEnabled: boolean
@@ -37,6 +38,8 @@ export interface DesktopMailAccount {
   inboxTotal: number
   starred: number
   sentTotal: number
+  junkTotal: number
+  trashTotal: number
   syncOk: boolean
   lastSyncedAt: string | null
   syncError: string | null
@@ -46,6 +49,11 @@ export interface DesktopMailAttachment {
   filename: string
   contentType: string
   size: number
+}
+
+export interface DesktopMailLink {
+  label: string
+  url: string
 }
 
 export interface DesktopMailMessage {
@@ -66,13 +74,29 @@ export interface DesktopMailMessage {
   messageId: string
   inReplyTo: string
   references: string
+  threadKey: string
+  threadCount: number
   isRead: boolean
   isStarred: boolean
   hasAttachments: boolean
   size: number
   snippet: string
+  rawHeaders: string | null
   bodyText: string | null
+  links: DesktopMailLink[]
   attachments: DesktopMailAttachment[]
+}
+
+export interface DesktopMailDraft {
+  id: string
+  accountId: string
+  toText: string
+  ccText: string
+  subject: string
+  body: string
+  inReplyTo: string
+  references: string
+  updatedAt: string
 }
 
 export function readEventText(event: unknown): string {
@@ -217,6 +241,7 @@ export async function fetchDesktopAccounts(): Promise<{
   accounts: DesktopMailAccount[]
   totalUnread: number
   totalStarred: number
+  draftCount: number
   syncing: boolean
 }> {
   return agentRequest('/api/desktop/accounts')
@@ -224,8 +249,9 @@ export async function fetchDesktopAccounts(): Promise<{
 
 export async function syncDesktopAccounts(accountId = 'all', limit = 40): Promise<{
   ok: boolean
-  results: Array<{ accountId: string, ok: boolean, synced: number, error?: string }>
+  results: Array<{ accountId: string, ok: boolean, synced: number, newUnread?: number, error?: string }>
   accounts: DesktopMailAccount[]
+  draftCount: number
 }> {
   return agentRequest('/api/desktop/accounts/sync', {
     method: 'POST',
@@ -269,6 +295,32 @@ export async function removeDesktopAccount(id: string): Promise<{ ok: boolean }>
   })
 }
 
+export async function fetchDesktopDrafts(): Promise<{ ok: boolean, drafts: DesktopMailDraft[] }> {
+  return agentRequest('/api/desktop/drafts')
+}
+
+export async function saveDesktopDraft(input: {
+  id?: string
+  accountId: string
+  to: string
+  cc?: string
+  subject: string
+  body: string
+  inReplyTo?: string
+  references?: string
+}): Promise<{ ok: boolean, draft: DesktopMailDraft, draftCount: number }> {
+  return agentRequest('/api/desktop/drafts', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+}
+
+export async function deleteDesktopDraft(id: string): Promise<{ ok: boolean, draftCount: number }> {
+  return agentRequest(`/api/desktop/drafts/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  })
+}
+
 export async function fetchDesktopMessages(params: {
   account?: string
   folder?: MailboxFolder
@@ -297,9 +349,22 @@ export async function fetchDesktopMessageDetail(
   accountId: string,
   uid: number,
   folder: string,
-): Promise<{ ok: boolean, message: DesktopMailMessage }> {
+): Promise<{ ok: boolean, message: DesktopMailMessage, thread: DesktopMailMessage[] }> {
   const qs = new URLSearchParams({ folder })
   return agentRequest(`/api/desktop/messages/${encodeURIComponent(accountId)}/${uid}?${qs.toString()}`)
+}
+
+export async function downloadAttachment(
+  accountId: string,
+  uid: number,
+  folder: string,
+  index: number,
+  reveal = true,
+): Promise<{ ok: boolean, filename: string, path: string, size: number }> {
+  return agentRequest(`/api/desktop/messages/${encodeURIComponent(accountId)}/${uid}/attachments/${index}/save`, {
+    method: 'POST',
+    body: JSON.stringify({ folder, reveal }),
+  })
 }
 
 export async function updateMessageFlags(
@@ -326,6 +391,28 @@ export async function moveDesktopMessage(
   })
 }
 
+export async function markAllRead(accountId = 'all', folder: MailboxFolder = 'inbox'): Promise<{
+  ok: boolean
+  updated: number
+  accounts: DesktopMailAccount[]
+}> {
+  return agentRequest('/api/desktop/messages/mark-all-read', {
+    method: 'POST',
+    body: JSON.stringify({ accountId, folder }),
+  })
+}
+
+export async function emptyTrash(accountId = 'all'): Promise<{
+  ok: boolean
+  removed: number
+  accounts: DesktopMailAccount[]
+}> {
+  return agentRequest('/api/desktop/messages/empty-trash', {
+    method: 'POST',
+    body: JSON.stringify({ accountId }),
+  })
+}
+
 export async function sendDesktopEmail(payload: {
   accountId: string
   to: string
@@ -334,7 +421,8 @@ export async function sendDesktopEmail(payload: {
   text: string
   inReplyTo?: string
   references?: string
-}): Promise<{ ok: boolean, messageId: string, from: string, accepted: string[] }> {
+  draftId?: string
+}): Promise<{ ok: boolean, messageId: string, from: string, accepted: string[], draftCount: number }> {
   return agentRequest('/api/desktop/send', {
     method: 'POST',
     body: JSON.stringify(payload),
@@ -345,7 +433,7 @@ export async function fetchMailHealth(origin: string): Promise<MailHealthSnapsho
   const base = normalizeOrigin(origin)
   const checkedAt = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
   try {
-    const res = await fetch(`${base}/api/operations/health`, {
+    const res = await fetch(`${base}/api/status`, {
       headers: { Accept: 'application/json' },
       cache: 'no-store',
     })
@@ -358,7 +446,7 @@ export async function fetchMailHealth(origin: string): Promise<MailHealthSnapsho
         signupEnabled: false,
         billingEnabled: false,
         domainsEnabled: false,
-        error: `Health endpoint returned ${res.status}.`,
+        error: `Status endpoint returned ${res.status}.`,
       }
     }
     const data = await res.json() as Record<string, any>
@@ -366,10 +454,11 @@ export async function fetchMailHealth(origin: string): Promise<MailHealthSnapsho
       ok: data.ok !== false,
       checkedAt,
       origin: base,
-      statusText: data.ok !== false ? 'Healthy' : 'Degraded',
-      signupEnabled: Boolean(data.signup?.configured),
-      billingEnabled: Boolean(data.billing?.configured),
-      domainsEnabled: Boolean(data.domains?.configured),
+      version: typeof data.version === 'string' ? data.version : undefined,
+      statusText: data.ok !== false ? 'Online' : 'Degraded',
+      signupEnabled: Boolean(data.signupEnabled),
+      billingEnabled: Boolean(data.billingEnabled),
+      domainsEnabled: Boolean(data.domainsEnabled),
     }
   }
   catch (err) {

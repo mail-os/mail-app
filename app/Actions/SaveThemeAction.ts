@@ -1,19 +1,22 @@
 import type { EnhancedRequest } from '@stacksjs/router'
 import { isThemeId, themeCookie } from '../Support/web-theme'
 
+function requestSchemeAndHost(request: EnhancedRequest): { proto: string, host: string } {
+  const rawUrl = String(request.url || '')
+  const match = rawUrl.match(/^(https?):\/\/([^/?#]+)/i)
+  const proto = (request.headers.get('x-forwarded-proto') || match?.[1] || 'http').split(',', 1)[0]!.trim().toLowerCase()
+  const host = (request.headers.get('x-forwarded-host') || request.headers.get('host') || match?.[2] || '').split(',', 1)[0]!.trim()
+  return { proto, host }
+}
+
 function isSameOrigin(request: EnhancedRequest): boolean {
   const origin = request.headers.get('origin')
   if (!origin)
     return true
-  try {
-    const requestUrl = new URL(request.url)
-    const proto = request.headers.get('x-forwarded-proto') || requestUrl.protocol.replace(':', '')
-    const host = request.headers.get('x-forwarded-host') || request.headers.get('host') || requestUrl.host
-    return origin === `${proto}://${host}` || origin === requestUrl.origin
-  }
-  catch {
+  const { proto, host } = requestSchemeAndHost(request)
+  if (!host)
     return false
-  }
+  return origin === `${proto}://${host}` || origin === `https://${host}` || origin === `http://${host}`
 }
 
 function safeReturnPath(raw: unknown): string {
@@ -59,7 +62,7 @@ export async function saveTheme(request: EnhancedRequest): Promise<Response> {
   if ((scheme !== 'light' && scheme !== 'dark') || !isThemeId(scheme, theme))
     return Response.json({ message: 'Unknown theme.' }, { status: 422, headers: { 'Cache-Control': 'no-store' } })
 
-  const proto = request.headers.get('x-forwarded-proto') || new URL(request.url).protocol.replace(':', '')
+  const { proto } = requestSchemeAndHost(request)
   const cookie = themeCookie(scheme, theme, proto === 'https')
 
   if ((request.headers.get('accept') || '').includes('application/json') || contentType.includes('application/json')) {

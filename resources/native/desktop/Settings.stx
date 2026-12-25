@@ -3,9 +3,14 @@ import type { DesktopNavItemContent } from '@stacksjs/stx/native/desktop'
 import {
   desktopScheme,
   getInitialWindowParam,
+  getLaunchAtLogin,
+  getSyncIntervalSec,
   notifyOtherWindows,
+  onDesktopMessage,
   onDesktopScheme,
+  setLaunchAtLogin,
   setNativeAppearance,
+  setSyncIntervalSec,
 } from '../desktop-sync'
 import {
   desktopTheme,
@@ -54,7 +59,15 @@ const panes = [
   { id: 'accounts', label: 'Accounts' },
   { id: 'interface', label: 'Interface' },
   { id: 'themes', label: 'Themes' },
-  { id: 'general', label: 'Server' },
+  { id: 'general', label: 'General' },
+] as const
+
+const SYNC_INTERVAL_OPTIONS = [
+  { label: '30s', value: 30 },
+  { label: '1 min', value: 60 },
+  { label: '2 min', value: 120 },
+  { label: '5 min', value: 300 },
+  { label: 'Manual', value: 0 },
 ] as const
 
 type SettingsPane = typeof panes[number]['id']
@@ -99,6 +112,8 @@ const newImapHost = state('')
 const newSmtpHost = state('')
 const newPassword = state('')
 
+const launchAtLogin = state(false)
+const syncIntervalSec = state(getSyncIntervalSec())
 const originDraft = state(loadMailOrigin())
 const webmailDraft = state(loadWebmailOrigin())
 const saveNote = state('')
@@ -203,6 +218,17 @@ async function deleteAccount(id: string): Promise<void> {
   }
 }
 
+async function toggleLoginItem(): Promise<void> {
+  const next = await setLaunchAtLogin(!launchAtLogin())
+  launchAtLogin.set(next)
+  saveNote.set(next ? 'Mail will open at login.' : 'Disabled open at login.')
+}
+
+function chooseSyncInterval(sec: number): void {
+  syncIntervalSec.set(setSyncIntervalSec(sec))
+  saveNote.set(sec === 0 ? 'Switched to manual sync.' : `Auto-sync set to every ${sec}s.`)
+}
+
 function selectPane(id: string): void {
   const match = panes.find(p => p.id === id)
   if (match)
@@ -254,7 +280,7 @@ function pickIconMode(next: typeof sidebarIconModeOptions[number]['value']): voi
 }
 
 function toggleHints(): void {
-  const next = shortcutHintMode() === 'always' ? 'never' : 'always'
+  const next = shortcutHintMode() === 'always' ? 'command' : shortcutHintMode() === 'command' ? 'never' : 'always'
   selectShortcutHintMode(next)
   shortcutHintMode.set(next)
   broadcastAppearance()
@@ -264,13 +290,21 @@ function saveEndpoints(): void {
   originDraft.set(saveMailOrigin(originDraft()))
   webmailDraft.set(saveWebmailOrigin(webmailDraft()))
   notifyOtherWindows({ type: 'mail:connection' })
-  saveNote.set('Saved connection settings.')
+  saveNote.set('Saved server settings.')
 }
 
 onMount(() => {
   void reloadAccounts()
+  void getLaunchAtLogin().then(enabled => launchAtLogin.set(enabled))
   const offScheme = onDesktopScheme(next => systemScheme.set(next))
-  onDestroy(offScheme)
+  const offMsg = onDesktopMessage((msg) => {
+    if (msg.type === 'mail:settings-pane' && typeof msg.pane === 'string')
+      selectPane(msg.pane)
+  })
+  onDestroy(() => {
+    offScheme()
+    offMsg()
+  })
 })
 </script>
 
@@ -444,13 +478,56 @@ onMount(() => {
         </div>
       </div>
 
-      <!-- Server Pane -->
+      <!-- General & Server Pane -->
       <div :if="activePane() === 'general'" data-native="View" class="flex-col gap-[14px]">
         <span
           data-native="Text" class="font-semibold text-[16px]" :style="theme().text"
-          text="Mail Server Connection"
+          text="General &amp; Sync"
         ></span>
+
         <div data-native="View" class="flex-col gap-[10px] p-[14px] rounded-[12px]" :style="theme().card">
+          <span
+            data-native="Text" class="font-medium text-[12px]" :style="theme().secondary"
+            text="Background Sync Interval"
+          ></span>
+          <div data-native="View" class="flex-row flex-wrap gap-[8px]">
+            <div
+              :for="opt in SYNC_INTERVAL_OPTIONS"
+              :key="opt.value"
+              data-native="Pressable"
+              class="px-[11px] py-[6px] rounded-[8px]"
+              :style="syncIntervalSec() === opt.value ? theme().primary : theme().button"
+              @click="chooseSyncInterval(opt.value)"
+            >
+              <span
+                data-native="Text" class="text-[12px]" :style="syncIntervalSec() === opt.value ? theme().onPrimary : theme().text"
+                :text="opt.label"
+              ></span>
+            </div>
+          </div>
+
+          <div data-native="View" class="flex-row items-center justify-between pt-[4px]">
+            <span
+              data-native="Text" class="text-[12.5px]" :style="theme().text"
+              text="Open Mail automatically at login"
+            ></span>
+            <div
+              data-native="Pressable" class="px-[11px] py-[5px] rounded-[8px]" :style="launchAtLogin() ? theme().primary : theme().button"
+              @click="toggleLoginItem()"
+            >
+              <span
+                data-native="Text" class="text-[12px]" :style="launchAtLogin() ? theme().onPrimary : theme().text"
+                :text="launchAtLogin() ? 'Enabled' : 'Disabled'"
+              ></span>
+            </div>
+          </div>
+        </div>
+
+        <div data-native="View" class="flex-col gap-[10px] p-[14px] rounded-[12px]" :style="theme().card">
+          <span
+            data-native="Text" class="font-semibold text-[13px]" :style="theme().text"
+            text="Hosted Mail Console"
+          ></span>
           <span
             data-native="Text" class="font-medium text-[12px]" :style="theme().secondary"
             text="Mail app URL"
@@ -619,12 +696,14 @@ onMount(() => {
               ></span>
             </div>
             <div
-              data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="shortcutHintMode() === 'always' ? theme().primary : theme().button"
+              data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="shortcutHintMode() !== 'never' ? theme().primary : theme().button"
               @click="toggleHints()"
             >
               <span
-                data-native="Text" class="text-[12px]" :style="shortcutHintMode() === 'always' ? theme().onPrimary : theme().text"
-                text="Show shortcut hints"
+                data-native="Text"
+                class="text-[12px]"
+                :style="shortcutHintMode() !== 'never' ? theme().onPrimary : theme().text"
+                :text="'Shortcuts: ' + shortcutHintMode()"
               ></span>
             </div>
           </div>

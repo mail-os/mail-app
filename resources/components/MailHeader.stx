@@ -36,19 +36,19 @@ function toggleTheme(): void {
       <a
         href="/plans"
         class="{{ navCurrentPath === '/plans' ? 'mail-nav-link is-active' : 'mail-nav-link' }}"
-        aria-current="{{ navCurrentPath === '/plans' ? 'page' : 'false' }}"
+        @if(navCurrentPath === '/plans') aria-current="page" @endif
         data-stx-link
       >Hosting</a>
       <a
         href="/self-host"
         class="{{ navCurrentPath === '/self-host' ? 'mail-nav-link is-active' : 'mail-nav-link' }}"
-        aria-current="{{ navCurrentPath === '/self-host' ? 'page' : 'false' }}"
+        @if(navCurrentPath === '/self-host') aria-current="page" @endif
         data-stx-link
       >Self-host</a>
       <a
         href="/appearance"
         class="{{ navCurrentPath === '/appearance' ? 'mail-nav-link is-active' : 'mail-nav-link' }}"
-        aria-current="{{ navCurrentPath === '/appearance' ? 'page' : 'false' }}"
+        @if(navCurrentPath === '/appearance') aria-current="page" @endif
         data-stx-link
       >Themes</a>
       @if(navInboxSignIn)

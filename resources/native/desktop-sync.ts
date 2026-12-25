@@ -1,5 +1,7 @@
 import type { DesktopScheme } from '@stacksjs/stx/native/desktop'
 
+const SYNC_INTERVAL_KEY = 'mail.native.syncIntervalSec.v1'
+
 function craftHandle(): Record<string, any> | null {
   return (globalThis as Record<string, any>).craft ?? null
 }
@@ -43,6 +45,21 @@ export function writeCraftStorage(key: string, value: string): void {
   catch {}
 }
 
+export function getSyncIntervalSec(): number {
+  const raw = readCraftStorage(SYNC_INTERVAL_KEY)
+  if (raw == null)
+    return 60
+  const parsed = Number(raw)
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 60
+}
+
+export function setSyncIntervalSec(sec: number): number {
+  const clean = Math.max(0, Math.round(sec))
+  writeCraftStorage(SYNC_INTERVAL_KEY, String(clean))
+  notifyOtherWindows({ type: 'mail:sync-interval', sec: clean })
+  return clean
+}
+
 export function getAppVersionLabel(): string {
   const bridge = nativeBridge()
   const ver = String(bridge?.appVersion ?? '').trim()
@@ -64,7 +81,9 @@ export function getInitialWindowParam(key: string): string {
 
 export function desktopScheme(): DesktopScheme {
   try {
-    const current = craftHandle()?.desktop?.appearance?.scheme?.()
+    const craft = craftHandle()
+    const current = craft?.appearance?.colorScheme?.()
+      ?? craft?.desktop?.appearance?.scheme?.()
       ?? nativeBridge()?.colorScheme
     if (current === 'dark' || current === 'light')
       return current
@@ -75,9 +94,13 @@ export function desktopScheme(): DesktopScheme {
 
 export function onDesktopScheme(cb: (scheme: DesktopScheme) => void): () => void {
   try {
-    const sub = craftHandle()?.desktop?.onAppearanceChange
-    if (typeof sub === 'function')
-      return sub((next: string) => cb(next === 'dark' ? 'dark' : 'light'))
+    const craft = craftHandle()
+    const sub = craft?.appearance?.onChange ?? craft?.desktop?.onAppearanceChange
+    if (typeof sub === 'function') {
+      const stop = sub((next: string) => cb(next === 'dark' ? 'dark' : 'light'))
+      if (typeof stop === 'function')
+        return stop
+    }
   }
   catch {}
   return () => {}
@@ -86,8 +109,24 @@ export function onDesktopScheme(cb: (scheme: DesktopScheme) => void): () => void
 export function onDesktopCommand(cb: (id: string) => void): () => void {
   try {
     const sub = craftHandle()?.desktop?.onCommand
-    if (typeof sub === 'function')
-      return sub(cb)
+    if (typeof sub === 'function') {
+      const stop = sub(cb)
+      if (typeof stop === 'function')
+        return stop
+    }
+  }
+  catch {}
+  return () => {}
+}
+
+export function onDesktopCommandKey(cb: (held: boolean) => void): () => void {
+  try {
+    const sub = craftHandle()?.desktop?.onModifiers
+    if (typeof sub === 'function') {
+      const stop = sub((keys: { command?: boolean }) => cb(Boolean(keys?.command)))
+      if (typeof stop === 'function')
+        return stop
+    }
   }
   catch {}
   return () => {}
@@ -96,11 +135,14 @@ export function onDesktopCommand(cb: (id: string) => void): () => void {
 export function onDesktopMessage(cb: (payload: Record<string, unknown>) => void): () => void {
   try {
     const sub = craftHandle()?.desktop?.onMessage
-    if (typeof sub === 'function')
-      return sub((msg: unknown) => {
+    if (typeof sub === 'function') {
+      const stop = sub((msg: unknown) => {
         if (msg && typeof msg === 'object')
           cb(msg as Record<string, unknown>)
       })
+      if (typeof stop === 'function')
+        return stop
+    }
   }
   catch {}
   return () => {}
@@ -113,6 +155,26 @@ export function notifyOtherWindows(payload: Record<string, unknown>): void {
       void post(payload)
   }
   catch {}
+}
+
+export async function getLaunchAtLogin(): Promise<boolean> {
+  try {
+    const login = craftHandle()?.desktop?.launchAtLogin
+    if (typeof login?.get === 'function')
+      return (await login.get())?.enabled === true
+  }
+  catch {}
+  return false
+}
+
+export async function setLaunchAtLogin(enabled: boolean): Promise<boolean> {
+  try {
+    const login = craftHandle()?.desktop?.launchAtLogin
+    if (typeof login?.set === 'function')
+      return (await login.set(enabled))?.enabled === true
+  }
+  catch {}
+  return false
 }
 
 export async function setNativeAppearance(mode: 'system' | 'light' | 'dark'): Promise<void> {
@@ -146,12 +208,15 @@ export function openNativeSettingsWindow(pane?: string): boolean {
         route: 'Settings',
         title: 'Mail Settings',
         titlebarStyle: 'transparent',
-        width: 760,
+        trafficLights: [18, 18],
+        width: 800,
         height: 580,
-        minWidth: 640,
+        minWidth: 700,
         minHeight: 460,
         ...(pane ? { params: { pane } } : {}),
       })
+      if (pane)
+        notifyOtherWindows({ type: 'mail:settings-pane', pane })
       return true
     }
   }
@@ -160,14 +225,25 @@ export function openNativeSettingsWindow(pane?: string): boolean {
 }
 
 export function copyToClipboard(text: string): boolean {
+  const value = String(text ?? '')
+  if (!value)
+    return false
   try {
     const clipboard = craftHandle()?.clipboard
+    if (typeof clipboard?.write === 'function') {
+      void clipboard.write(value)
+      return true
+    }
+    if (typeof clipboard?.setString === 'function') {
+      void clipboard.setString(value)
+      return true
+    }
     if (typeof clipboard?.writeText === 'function') {
-      void clipboard.writeText(text)
+      void clipboard.writeText(value)
       return true
     }
     if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
-      void navigator.clipboard.writeText(text)
+      void navigator.clipboard.writeText(value)
       return true
     }
   }

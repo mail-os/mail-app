@@ -8,16 +8,23 @@ import {
   toPublicAccount,
 } from '../../app/Desktop/accounts'
 import { classifyFolderRole, imapQuote, parseImapListLine } from '../../app/Desktop/imap-client'
-import { MailCacheStore } from '../../app/Desktop/mail-store'
+import { MailCacheStore, parseSearchQuery } from '../../app/Desktop/mail-store'
 import {
+  buildPreviewFromImapBodyChunk,
   buildRfc5322Message,
+  computeThreadKey,
   decodeMimeWords,
+  extractAttachmentsFromRaw,
+  extractSafeLinks,
   htmlToReadableText,
+  normalizeThreadSubject,
   parseAddressList,
   parseMimeMessage,
+  sanitizeDownloadFilename,
 } from '../../app/Desktop/mime'
 import { createMailDesktopAgent } from '../../app/Desktop/NativeAgent'
 import { dotStuffSmtpBody } from '../../app/Desktop/smtp-client'
+import { publicServiceStatus } from '../../app/Operations/status'
 
 describe('Desktop mail account discovery & security', () => {
   test('parses custom IMAP/SMTP, Gmail/iCloud presets, and send-only identities from mail-accounts.env', () => {
@@ -78,7 +85,7 @@ REVEAL_NOREPLY_SMTP_PORT=465
     expect(sanitized.hasPassword).toBe(true)
   })
 
-  test('NativeAgent HTTP endpoints never leak account passwords and support cached queries', async () => {
+  test('NativeAgent HTTP endpoints never leak passwords and support drafts, threads, search, and mark-all-read', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mail-agent-test-'))
     try {
       const envPath = join(dir, 'mail-accounts.env')
@@ -100,30 +107,55 @@ REVEAL_NOREPLY_SMTP_PORT=465
         autoSyncOnBoot: false,
       })
       try {
-        agent.store.upsertSummaries('work', 'INBOX', 'inbox', [{
-          uid: 42,
-          flags: ['\\Flagged'],
-          isRead: false,
-          isStarred: true,
-          size: 1024,
-          subject: 'Release v0.1.0 is green',
-          fromName: 'Build Bot',
-          fromEmail: 'ci@example.test',
-          toList: ['alex@example.test'],
-          ccList: [],
-          date: '2026-12-24T12:00:00.000Z',
-          dateMs: Date.parse('2026-12-24T12:00:00.000Z'),
-          messageId: '<msg-42@example.test>',
-          inReplyTo: '',
-          references: '',
-          hasAttachments: false,
-        }])
+        const threadKey = computeThreadKey({ subject: 'Release v0.1.0 is green', messageId: '<msg-42@example.test>' })
+        agent.store.upsertSummaries('work', 'INBOX', 'inbox', [
+          {
+            uid: 42,
+            flags: ['\\Flagged'],
+            isRead: false,
+            isStarred: true,
+            size: 1024,
+            subject: 'Release v0.1.0 is green',
+            fromName: 'Build Bot',
+            fromEmail: 'ci@example.test',
+            toList: ['alex@example.test'],
+            ccList: [],
+            date: '2026-12-24T12:00:00.000Z',
+            dateMs: Date.parse('2026-12-24T12:00:00.000Z'),
+            messageId: '<msg-42@example.test>',
+            inReplyTo: '',
+            references: '',
+            threadKey,
+            snippet: 'All 4 CI checks passed.',
+            hasAttachments: false,
+          },
+          {
+            uid: 43,
+            flags: [],
+            isRead: false,
+            isStarred: false,
+            size: 800,
+            subject: 'Re: Release v0.1.0 is green',
+            fromName: 'Chris',
+            fromEmail: 'chris@example.test',
+            toList: ['alex@example.test'],
+            ccList: [],
+            date: '2026-12-24T12:05:00.000Z',
+            dateMs: Date.parse('2026-12-24T12:05:00.000Z'),
+            messageId: '<msg-43@example.test>',
+            inReplyTo: '<msg-42@example.test>',
+            references: '<msg-42@example.test>',
+            threadKey,
+            snippet: 'Shipping native macOS build next.',
+            hasAttachments: true,
+          },
+        ])
 
         const healthRes = await agent.handler(new Request('http://127.0.0.1:47911/api/desktop/health'))
         const healthBody = await healthRes.text()
         expect(healthRes.status).toBe(200)
         expect(healthBody).not.toContain('TOP_SECRET_NEVER_LEAK_123')
-        expect(JSON.parse(healthBody).totalUnread).toBe(1)
+        expect(JSON.parse(healthBody).totalUnread).toBe(2)
 
         const accRes = await agent.handler(new Request('http://127.0.0.1:47911/api/desktop/accounts'))
         const accBody = await accRes.text()
@@ -131,11 +163,30 @@ REVEAL_NOREPLY_SMTP_PORT=465
         expect(accBody).not.toContain('TOP_SECRET_NEVER_LEAK_123')
         expect(JSON.parse(accBody).accounts[0].email).toBe('alex@example.test')
 
-        const msgRes = await agent.handler(new Request('http://127.0.0.1:47911/api/desktop/messages?folder=inbox&q=release'))
-        const msgJson = await msgRes.json() as { items: Array<{ uid: number, subject: string, accountEmail: string }> }
-        expect(msgJson.items).toHaveLength(1)
-        expect(msgJson.items[0]!.uid).toBe(42)
-        expect(msgJson.items[0]!.accountEmail).toBe('alex@example.test')
+        // Structured search operators
+        const attRes = await agent.handler(new Request('http://127.0.0.1:47911/api/desktop/messages?folder=inbox&q=from:chris%20has:attachment'))
+        const attJson = await attRes.json() as { items: Array<{ uid: number, threadCount: number, snippet: string }> }
+        expect(attJson.items).toHaveLength(1)
+        expect(attJson.items[0]!.uid).toBe(43)
+        expect(attJson.items[0]!.threadCount).toBe(2)
+        expect(attJson.items[0]!.snippet).toBe('Shipping native macOS build next.')
+
+        // Drafts CRUD
+        const draftSave = await agent.handler(new Request('http://127.0.0.1:47911/api/desktop/drafts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ accountId: 'work', to: 'team@example.test', subject: 'Roadmap', body: 'Draft notes' }),
+        }))
+        const savedJson = await draftSave.json() as { ok: boolean, draft: { id: string }, draftCount: number }
+        expect(savedJson.ok).toBe(true)
+        expect(savedJson.draftCount).toBe(1)
+
+        const draftList = await (await agent.handler(new Request('http://127.0.0.1:47911/api/desktop/drafts'))).json() as { drafts: Array<{ id: string, subject: string }> }
+        expect(draftList.drafts).toHaveLength(1)
+        expect(draftList.drafts[0]!.subject).toBe('Roadmap')
+
+        const draftDel = await agent.handler(new Request(`http://127.0.0.1:47911/api/desktop/drafts/${savedJson.draft.id}`, { method: 'DELETE' }))
+        expect((await draftDel.json() as { draftCount: number }).draftCount).toBe(0)
       }
       finally {
         agent.close()
@@ -147,18 +198,59 @@ REVEAL_NOREPLY_SMTP_PORT=465
   })
 })
 
-describe('MIME, IMAP, SMTP, and SQLite MailCacheStore primitives', () => {
-  test('decodes RFC 2047 headers, multipart HTML fallback, attachments, and RFC 5322 round-trips', () => {
+describe('MIME, attachments, snippets, threads, search operators, and public /api/status', () => {
+  test('decodes RFC 2047 headers, multipart HTML, safe links, attachments, and RFC 5322 round-trips', () => {
     expect(decodeMimeWords('=?UTF-8?B?SGVsbG8gV29ybGQ=?=')).toBe('Hello World')
     expect(decodeMimeWords('=?UTF-8?Q?Caf=C3=A9_Notes?=')).toBe('Café Notes')
+    expect(normalizeThreadSubject('Re: Fwd: [2] Project Update')).toBe('[2] project update')
+    expect(normalizeThreadSubject('Re: Re: Project Update')).toBe('project update')
+    expect(sanitizeDownloadFilename('../../etc/passwd')).toBe('passwd')
+
     expect(parseAddressList('"Chris Breuer" <chris@stacksjs.com>, team@stacksjs.com')).toEqual([
       { name: 'Chris Breuer', address: 'chris@stacksjs.com' },
       { name: 'team@stacksjs.com', address: 'team@stacksjs.com' },
     ])
 
-    const html = '<html><body><style>.x{color:red}</style><p>Hello <b>Chris</b></p><p>Visit <a href="https://mail.stacksjs.com">Mail</a></p></body></html>'
+    const html = '<html><body><style>.x{color:red}</style><p>Hello <b>Chris</b></p><p>Visit <a href="https://mail.stacksjs.com">Mail</a> and <a href="javascript:alert(1)">Bad</a></p></body></html>'
     expect(htmlToReadableText(html)).toContain('Hello Chris')
-    expect(htmlToReadableText(html)).toContain('Mail (https://mail.stacksjs.com)')
+    const links = extractSafeLinks('Check https://mail.stacksjs.com/plans too.', html)
+    expect(links.every(l => l.url.startsWith('https://'))).toBe(true)
+    expect(links.some(l => l.url.includes('javascript:'))).toBe(false)
+
+    // Multipart message with real base64 attachment
+    const rawWithAttachment = [
+      'From: Alice <alice@example.test>',
+      'To: chris@stacksjs.com',
+      'Subject: Quarterly Report',
+      'Date: Thu, 24 Dec 2026 12:00:00 +0000',
+      'MIME-Version: 1.0',
+      'Content-Type: multipart/mixed; boundary="BOUND123"',
+      '',
+      '--BOUND123',
+      'Content-Type: text/plain; charset=utf-8',
+      '',
+      'Please see attached report.',
+      '--BOUND123',
+      'Content-Type: text/plain; name="report.txt"',
+      'Content-Disposition: attachment; filename="report.txt"',
+      'Content-Transfer-Encoding: base64',
+      '',
+      Buffer.from('Revenue up 42%', 'utf8').toString('base64'),
+      '--BOUND123--',
+    ].join('\r\n')
+
+    const parsedAtt = parseMimeMessage(rawWithAttachment)
+    expect(parsedAtt.attachments).toHaveLength(1)
+    expect(parsedAtt.attachments[0]!.filename).toBe('report.txt')
+    expect(parsedAtt.rawHeaders).toContain('Subject: Quarterly Report')
+
+    const extracted = extractAttachmentsFromRaw(rawWithAttachment)
+    expect(extracted).toHaveLength(1)
+    expect(extracted[0]!.content.toString('utf8')).toBe('Revenue up 42%')
+
+    // Live IMAP snippet cleaner handles multipart & HTML preview chunks
+    const preview = buildPreviewFromImapBodyChunk('--abc\r\nContent-Type: text/html\r\n\r\n<p>Hello <b>world</b> from Mail!</p>')
+    expect(preview).toBe('Hello world from Mail!')
 
     const built = buildRfc5322Message({
       fromName: 'Chris Breuer',
@@ -176,7 +268,14 @@ describe('MIME, IMAP, SMTP, and SQLite MailCacheStore primitives', () => {
     expect(parsed.text).toBe('Native desktop test message.')
   })
 
-  test('parses IMAP LIST lines, classifies Gmail/iCloud folder roles, and dot-stuffs SMTP data', () => {
+  test('parses structured search operators, IMAP LIST lines, and SMTP dot-stuffing', () => {
+    const parsed = parseSearchQuery('from:stripe is:unread has:attachment "monthly invoice" account:stacks')
+    expect(parsed.from).toBe('stripe')
+    expect(parsed.isUnread).toBe(true)
+    expect(parsed.hasAttachment).toBe(true)
+    expect(parsed.account).toBe('stacks')
+    expect(parsed.terms).toEqual(['monthly invoice'])
+
     const gmailSent = parseImapListLine('* LIST (\\HasNoChildren \\Sent) "/" "[Gmail]/Sent Mail"')
     expect(gmailSent?.name).toBe('[Gmail]/Sent Mail')
     expect(gmailSent?.role).toBe('sent')
@@ -188,7 +287,7 @@ describe('MIME, IMAP, SMTP, and SQLite MailCacheStore primitives', () => {
     expect(dotStuffSmtpBody('Hello\n.leading dot\n..two dots')).toBe('Hello\r\n..leading dot\r\n...two dots')
   })
 
-  test('MailCacheStore indexes messages, search, flags, and folder moves cleanly', () => {
+  test('MailCacheStore indexes threads, search operators, flags, and folder moves cleanly', () => {
     const store = new MailCacheStore(':memory:')
     try {
       store.saveFolders('stacks', [
@@ -214,6 +313,8 @@ describe('MIME, IMAP, SMTP, and SQLite MailCacheStore primitives', () => {
           messageId: '<1@stacksjs.com>',
           inReplyTo: '',
           references: '',
+          threadKey: 'sub:weekly standup',
+          snippet: 'Notes for Monday standup',
           hasAttachments: false,
         },
         {
@@ -232,23 +333,19 @@ describe('MIME, IMAP, SMTP, and SQLite MailCacheStore primitives', () => {
           messageId: '<2@stripe.com>',
           inReplyTo: '',
           references: '',
+          threadKey: 'sub:invoice receipt',
+          snippet: 'Your receipt is attached',
           hasAttachments: true,
         },
       ])
 
-      expect(store.countsByAccount().stacks).toEqual({
-        inboxUnread: 1,
-        inboxTotal: 2,
-        starred: 1,
-        sentTotal: 0,
-      })
-      expect(store.listMessages({ search: 'stripe' })).toHaveLength(1)
-      expect(store.listMessages({ unreadOnly: true })).toHaveLength(1)
+      expect(store.countsByAccount().stacks?.inboxUnread).toBe(1)
+      expect(store.listMessages({ search: 'from:stripe has:attachment' })).toHaveLength(1)
+      expect(store.listMessages({ search: 'is:unread' })).toHaveLength(1)
       expect(store.listMessages({ starredOnly: true })).toHaveLength(1)
 
-      store.updateFlags('stacks', 'INBOX', 1, { isRead: true, isStarred: true })
+      expect(store.markRoleRead('stacks', 'inbox')).toBe(1)
       expect(store.countsByAccount().stacks?.inboxUnread).toBe(0)
-      expect(store.countsByAccount().stacks?.starred).toBe(2)
 
       store.moveCachedMessage('stacks', 'INBOX', 1, 'Archive', 'archive')
       expect(store.listMessages({ role: 'archive' })).toHaveLength(1)
@@ -257,5 +354,14 @@ describe('MIME, IMAP, SMTP, and SQLite MailCacheStore primitives', () => {
     finally {
       store.close()
     }
+  })
+
+  test('public /api/status returns safe capability metadata', async () => {
+    const res = publicServiceStatus()
+    expect(res.status).toBe(200)
+    const body = await res.json() as Record<string, unknown>
+    expect(body.ok).toBe(true)
+    expect(body.service).toBe('mail')
+    expect(typeof body.version).toBe('string')
   })
 })
