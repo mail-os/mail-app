@@ -29,7 +29,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Pantry
-        uses: pantry-pm/pantry/packages/action@cdb82193cb344c2b881a88ea79f88243f5522e0f # v0.11.75
+        uses: pantry-pm/pantry/packages/action@bb70619f679b5458ea847b13adb2652ed045cb56 # v0.11.238+
         with:
           install: 'false'
 
@@ -66,7 +66,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Pantry
-        uses: pantry-pm/pantry/packages/action@cdb82193cb344c2b881a88ea79f88243f5522e0f # v0.11.75
+        uses: pantry-pm/pantry/packages/action@bb70619f679b5458ea847b13adb2652ed045cb56 # v0.11.238+
         with:
           install: 'false'
 
@@ -90,6 +90,7 @@ jobs:
         run: |
           bun buddy test:types
           bun run typecheck:views
+          bun run desktop:check
 
   test:
     name: Test
@@ -101,7 +102,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Pantry
-        uses: pantry-pm/pantry/packages/action@cdb82193cb344c2b881a88ea79f88243f5522e0f # v0.11.75
+        uses: pantry-pm/pantry/packages/action@bb70619f679b5458ea847b13adb2652ed045cb56 # v0.11.238+
         with:
           install: 'false'
 
@@ -162,7 +163,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Setup Pantry
-        uses: pantry-pm/pantry/packages/action@cdb82193cb344c2b881a88ea79f88243f5522e0f # v0.11.75
+        uses: pantry-pm/pantry/packages/action@bb70619f679b5458ea847b13adb2652ed045cb56 # v0.11.238+
         with:
           install: 'false'
 
