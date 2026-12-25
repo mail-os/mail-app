@@ -9,8 +9,10 @@ import {
   onDesktopScheme,
   openExternalUrl,
   openNativeSettingsWindow,
+  scheduleDesktopTimeout,
   setNativeAppearance,
   setNativeAppMenus,
+  startDesktopPolling,
 } from '../desktop-sync'
 import {
   desktopTheme,
@@ -36,25 +38,51 @@ import {
   toolbarStyle,
   viewMenuItems,
 } from './interface'
-import type { MailHealthSnapshot } from './mail-client'
+import type {
+  DesktopMailAccount,
+  DesktopMailMessage,
+  MailboxFolder,
+  MailHealthSnapshot,
+} from './mail-client'
 import {
+  fetchDesktopAccounts,
+  fetchDesktopMessageDetail,
+  fetchDesktopMessages,
   fetchMailHealth,
+  formatBytes,
+  formatFullDate,
+  formatRelativeDate,
+  initialsFor,
   loadMailOrigin,
   loadWebmailOrigin,
+  moveDesktopMessage,
+  readEventText,
   SELF_HOST_SNIPPET,
+  sendDesktopEmail,
+  syncDesktopAccounts,
+  updateMessageFlags,
 } from './mail-client'
 
 const destinations = [
-  { id: 'inbox', label: 'Inbox', key: '1' },
-  { id: 'mailboxes', label: 'Mailboxes', key: '2' },
-  { id: 'domains', label: 'Domains', key: '3' },
-  { id: 'billing', label: 'Billing', key: '4' },
-  { id: 'self-host', label: 'Self-Host', key: '5' },
+  { id: 'inbox', label: 'Inbox', key: '1', isMailbox: true },
+  { id: 'starred', label: 'Starred', key: '2', isMailbox: true },
+  { id: 'sent', label: 'Sent', key: '3', isMailbox: true },
+  { id: 'archive', label: 'Archive', key: '4', isMailbox: true },
+  { id: 'trash', label: 'Trash', key: '5', isMailbox: true },
+  { id: 'console', label: 'Hosting & DNS', key: '6', isMailbox: false },
+  { id: 'self-host', label: 'Self-Host', key: '7', isMailbox: false },
 ] as const
 
 type Section = typeof destinations[number]['id']
+type ListFilter = 'all' | 'unread' | 'starred'
+
 const activeSection = state<Section>('inbox')
+const activeAccountId = state<string>('all')
+const listFilter = state<ListFilter>('all')
+const searchQuery = state('')
 const currentPage = derived(() => destinations.find(item => item.id === activeSection()) ?? destinations[0])
+const isMailboxSection = derived(() => currentPage().isMailbox)
+
 const sidebarVisible = state(true)
 const systemScheme = state(desktopScheme())
 const appearanceMode = state(selectedAppearanceMode())
@@ -86,27 +114,69 @@ const paneStyle = derived(() => ({
   ...paneInsets(toolbarDocked() ? prefs().layout : null),
 }))
 const resolvedToolbarStyle = derived(() => toolbarStyle(theme(), scheme(), prefs()))
-const navItems = derived<DesktopNavItemContent[]>(() => destinations.map((item) => {
-  const selected = activeSection() === item.id
-  const badgeMode = tabIconMode(iconMode(), prefs().iconColor, selected)
-  return {
-    id: item.id,
-    label: item.label,
-    selected,
-    current: selected,
-    badge: prefs().showIcons ? sidebarBadge(item.id, scheme(), themeId(), badgeMode) : null,
-    hint: shortcutHintMode() === 'always' ? `⌘${item.key}` : undefined,
-    compact: compactSidebar(),
-    fill: prefs().fillTabs,
-  }
-}))
 
+const accounts = state<DesktopMailAccount[]>([])
+const inboxAccounts = derived(() => accounts().filter(acc => !acc.sendOnly))
+const sendableAccounts = derived(() => accounts().filter(acc => Boolean(acc.smtpHost)))
+const totalUnread = derived(() => accounts().reduce((sum, acc) => sum + acc.inboxUnread, 0))
+const totalStarred = derived(() => accounts().reduce((sum, acc) => sum + acc.starred, 0))
+const activeAccountLabel = derived(() => {
+  if (activeAccountId() === 'all')
+    return 'All Accounts'
+  return accounts().find(a => a.id === activeAccountId())?.email ?? 'All Accounts'
+})
+
+const messages = state<DesktopMailMessage[]>([])
+const loadingMessages = state(false)
+const syncing = state(false)
+const selectedKey = state('')
+const selectedMessage = state<DesktopMailMessage | null>(null)
+const loadingDetail = state(false)
+const toast = state('')
+const agentError = state('')
+
+// Inline quick reply state
+const quickReplyDraft = state('')
+const sendingQuickReply = state(false)
+
+// Compose sheet state
+const composeOpen = state(false)
+const composeAccountId = state('')
+const composeTo = state('')
+const composeCc = state('')
+const composeSubject = state('')
+const composeBody = state('')
+const composeInReplyTo = state('')
+const composeReferences = state('')
+const sendingCompose = state(false)
+
+// Console state
 const mailOrigin = state(loadMailOrigin())
 const webmailOrigin = state(loadWebmailOrigin())
 const health = state<MailHealthSnapshot | null>(null)
 const loadingHealth = state(false)
 const copyStatus = state('')
 const versionLabel = getAppVersionLabel()
+
+const navItems = derived<DesktopNavItemContent[]>(() => destinations.map((item) => {
+  const selected = activeSection() === item.id
+  const badgeMode = tabIconMode(iconMode(), prefs().iconColor, selected)
+  let countText: string | undefined
+  if (item.id === 'inbox' && totalUnread() > 0)
+    countText = String(totalUnread())
+  else if (item.id === 'starred' && totalStarred() > 0)
+    countText = String(totalStarred())
+  return {
+    id: item.id,
+    label: item.label,
+    selected,
+    current: selected,
+    badge: prefs().showIcons ? sidebarBadge(item.id, scheme(), themeId(), badgeMode) : null,
+    hint: countText ?? (shortcutHintMode() === 'always' ? `⌘${item.key}` : undefined),
+    compact: compactSidebar(),
+    fill: prefs().fillTabs,
+  }
+}))
 
 const toolbarController = createToolbarController({
   prefs,
@@ -118,6 +188,291 @@ const toolbarController = createToolbarController({
       sidebarVisible.set(shown)
   },
 })
+
+function messageKey(msg: { accountId: string, folder: string, uid: number }): string {
+  return `${msg.accountId}:${msg.folder}:${msg.uid}`
+}
+
+function showToast(text: string): void {
+  toast.set(text)
+  scheduleDesktopTimeout(() => {
+    if (toast() === text)
+      toast.set('')
+  }, 3500)
+}
+
+async function loadAccounts(): Promise<void> {
+  try {
+    const res = await fetchDesktopAccounts()
+    accounts.set(res.accounts)
+    agentError.set('')
+    if (!composeAccountId() && res.accounts.length > 0) {
+      const firstSendable = res.accounts.find(a => !a.sendOnly && a.smtpHost) ?? res.accounts[0]
+      if (firstSendable)
+        composeAccountId.set(firstSendable.id)
+    }
+  }
+  catch (err) {
+    agentError.set(err instanceof Error ? err.message : 'Mail local agent is starting…')
+  }
+}
+
+async function loadMessages(): Promise<void> {
+  if (!isMailboxSection())
+    return
+  loadingMessages.set(true)
+  try {
+    const folder = activeSection() as MailboxFolder
+    const res = await fetchDesktopMessages({
+      account: activeAccountId(),
+      folder,
+      q: searchQuery(),
+      unread: listFilter() === 'unread',
+      starred: listFilter() === 'starred' || folder === 'starred',
+      limit: 120,
+    })
+    messages.set(res.items)
+    agentError.set('')
+    const current = selectedMessage()
+    if (current) {
+      const stillPresent = res.items.find(item => messageKey(item) === messageKey(current))
+      if (!stillPresent && res.items.length > 0)
+        void openMessage(res.items[0]!)
+      else if (!stillPresent) {
+        selectedKey.set('')
+        selectedMessage.set(null)
+      }
+    }
+    else if (res.items.length > 0) {
+      void openMessage(res.items[0]!)
+    }
+  }
+  catch (err) {
+    agentError.set(err instanceof Error ? err.message : 'Could not load messages.')
+  }
+  finally {
+    loadingMessages.set(false)
+  }
+}
+
+async function openMessage(msg: DesktopMailMessage): Promise<void> {
+  const key = messageKey(msg)
+  selectedKey.set(key)
+  selectedMessage.set(msg)
+  quickReplyDraft.set('')
+  loadingDetail.set(true)
+  try {
+    const res = await fetchDesktopMessageDetail(msg.accountId, msg.uid, msg.folder)
+    if (selectedKey() === key)
+      selectedMessage.set(res.message)
+    if (!res.message.isRead) {
+      void markReadState(res.message, true, true)
+    }
+  }
+  catch (err) {
+    showToast(err instanceof Error ? err.message : 'Could not load message body.')
+  }
+  finally {
+    if (selectedKey() === key)
+      loadingDetail.set(false)
+  }
+}
+
+async function syncNow(targetAccount = 'all'): Promise<void> {
+  if (syncing())
+    return
+  syncing.set(true)
+  try {
+    const res = await syncDesktopAccounts(targetAccount, 40)
+    accounts.set(res.accounts)
+    await loadMessages()
+    const okCount = res.results.filter(r => r.ok).length
+    const totalSynced = res.results.reduce((sum, r) => sum + r.synced, 0)
+    const failed = res.results.filter(r => !r.ok)
+    if (failed.length > 0)
+      showToast(`Synced ${okCount}/${res.results.length} accounts (${failed[0]!.accountId}: ${failed[0]!.error || 'error'})`)
+    else
+      showToast(`Synced ${okCount} account${okCount === 1 ? '' : 's'} · ${totalSynced} messages`)
+  }
+  catch (err) {
+    showToast(err instanceof Error ? err.message : 'Sync failed.')
+  }
+  finally {
+    syncing.set(false)
+  }
+}
+
+async function markReadState(msg: DesktopMailMessage, isRead: boolean, silent = false): Promise<void> {
+  const key = messageKey(msg)
+  messages.set(messages().map(item => (messageKey(item) === key ? { ...item, isRead } : item)))
+  if (selectedMessage() && messageKey(selectedMessage()!) === key)
+    selectedMessage.set({ ...selectedMessage()!, isRead })
+  try {
+    const res = await updateMessageFlags(msg.accountId, msg.folder, msg.uid, { isRead })
+    accounts.set(res.accounts)
+    if (!silent)
+      showToast(isRead ? 'Marked as read' : 'Marked as unread')
+  }
+  catch (err) {
+    if (!silent)
+      showToast(err instanceof Error ? err.message : 'Could not update read status.')
+  }
+}
+
+async function toggleStar(msg: DesktopMailMessage): Promise<void> {
+  const next = !msg.isStarred
+  const key = messageKey(msg)
+  messages.set(messages().map(item => (messageKey(item) === key ? { ...item, isStarred: next } : item)))
+  if (selectedMessage() && messageKey(selectedMessage()!) === key)
+    selectedMessage.set({ ...selectedMessage()!, isStarred: next })
+  try {
+    const res = await updateMessageFlags(msg.accountId, msg.folder, msg.uid, { isStarred: next })
+    accounts.set(res.accounts)
+    showToast(next ? 'Starred message' : 'Removed star')
+  }
+  catch (err) {
+    showToast(err instanceof Error ? err.message : 'Could not update star.')
+  }
+}
+
+async function moveSelected(targetRole: 'archive' | 'trash' | 'inbox'): Promise<void> {
+  const msg = selectedMessage()
+  if (!msg)
+    return
+  const key = messageKey(msg)
+  const remaining = messages().filter(item => messageKey(item) !== key)
+  messages.set(remaining)
+  if (remaining.length > 0)
+    void openMessage(remaining[0]!)
+  else {
+    selectedKey.set('')
+    selectedMessage.set(null)
+  }
+  try {
+    const res = await moveDesktopMessage(msg.accountId, msg.folder, msg.uid, targetRole)
+    accounts.set(res.accounts)
+    showToast(targetRole === 'trash' ? 'Moved to Trash' : targetRole === 'archive' ? 'Archived message' : 'Moved to Inbox')
+  }
+  catch (err) {
+    showToast(err instanceof Error ? err.message : `Could not move to ${targetRole}.`)
+    await loadMessages()
+  }
+}
+
+function openCompose(preset?: {
+  accountId?: string
+  to?: string
+  cc?: string
+  subject?: string
+  body?: string
+  inReplyTo?: string
+  references?: string
+}): void {
+  const preferred = preset?.accountId
+    || (activeAccountId() !== 'all' ? activeAccountId() : '')
+    || sendableAccounts()[0]?.id
+    || ''
+  composeAccountId.set(preferred)
+  composeTo.set(preset?.to ?? '')
+  composeCc.set(preset?.cc ?? '')
+  composeSubject.set(preset?.subject ?? '')
+  composeBody.set(preset?.body ?? '')
+  composeInReplyTo.set(preset?.inReplyTo ?? '')
+  composeReferences.set(preset?.references ?? '')
+  composeOpen.set(true)
+}
+
+function replyToSelected(replyAll = false): void {
+  const msg = selectedMessage()
+  if (!msg)
+    return
+  const subject = /^re:/i.test(msg.subject) ? msg.subject : `Re: ${msg.subject}`
+  const to = msg.fromEmail || msg.fromName
+  const selfEmail = msg.accountEmail.toLowerCase()
+  const ccList = replyAll
+    ? [...msg.toList, ...msg.ccList].filter(addr => addr.toLowerCase() !== selfEmail && addr.toLowerCase() !== to.toLowerCase())
+    : []
+  const quoted = (msg.bodyText || msg.snippet || '')
+    .split('\n')
+    .slice(0, 12)
+    .map(line => `> ${line}`)
+    .join('\n')
+  openCompose({
+    accountId: msg.accountId,
+    to,
+    cc: ccList.join(', '),
+    subject,
+    body: `\n\nOn ${formatFullDate(msg.dateMs)}, ${msg.fromName} wrote:\n${quoted}`,
+    inReplyTo: msg.messageId,
+    references: [msg.references, msg.messageId].filter(Boolean).join(' '),
+  })
+}
+
+function forwardSelected(): void {
+  const msg = selectedMessage()
+  if (!msg)
+    return
+  const subject = /^fwd:/i.test(msg.subject) ? msg.subject : `Fwd: ${msg.subject}`
+  openCompose({
+    accountId: msg.accountId,
+    to: '',
+    subject,
+    body: `\n\n---------- Forwarded message ----------\nFrom: ${msg.fromName} <${msg.fromEmail}>\nDate: ${formatFullDate(msg.dateMs)}\nSubject: ${msg.subject}\n\n${msg.bodyText || msg.snippet || ''}`,
+  })
+}
+
+async function submitCompose(): Promise<void> {
+  if (sendingCompose())
+    return
+  sendingCompose.set(true)
+  try {
+    const res = await sendDesktopEmail({
+      accountId: composeAccountId(),
+      to: composeTo(),
+      cc: composeCc(),
+      subject: composeSubject(),
+      text: composeBody(),
+      inReplyTo: composeInReplyTo() || undefined,
+      references: composeReferences() || undefined,
+    })
+    composeOpen.set(false)
+    showToast(`Sent from ${res.from}`)
+    void syncNow(composeAccountId())
+  }
+  catch (err) {
+    showToast(err instanceof Error ? err.message : 'Failed to send email.')
+  }
+  finally {
+    sendingCompose.set(false)
+  }
+}
+
+async function submitQuickReply(): Promise<void> {
+  const msg = selectedMessage()
+  const text = quickReplyDraft().trim()
+  if (!msg || !text || sendingQuickReply())
+    return
+  sendingQuickReply.set(true)
+  try {
+    const subject = /^re:/i.test(msg.subject) ? msg.subject : `Re: ${msg.subject}`
+    const res = await sendDesktopEmail({
+      accountId: msg.accountId,
+      to: msg.fromEmail,
+      subject,
+      text,
+      inReplyTo: msg.messageId || undefined,
+      references: [msg.references, msg.messageId].filter(Boolean).join(' ') || undefined,
+    })
+    quickReplyDraft.set('')
+    showToast(`Replied via ${res.from}`)
+  }
+  catch (err) {
+    showToast(err instanceof Error ? err.message : 'Quick reply failed.')
+  }
+  finally {
+    sendingQuickReply.set(false)
+  }
+}
 
 async function refreshHealth(): Promise<void> {
   if (loadingHealth())
@@ -133,8 +488,31 @@ async function refreshHealth(): Promise<void> {
 
 function openSection(id: string): void {
   const match = destinations.find(d => d.id === id)
-  if (match)
-    activeSection.set(match.id)
+  if (!match)
+    return
+  activeSection.set(match.id)
+  if (match.isMailbox)
+    void loadMessages()
+  else if (match.id === 'console')
+    void refreshHealth()
+  syncMenus()
+}
+
+function selectAccount(id: string): void {
+  activeAccountId.set(id)
+  if (!isMailboxSection())
+    activeSection.set('inbox')
+  void loadMessages()
+}
+
+function setFilter(next: ListFilter): void {
+  listFilter.set(next)
+  void loadMessages()
+}
+
+function updateSearch(next: string): void {
+  searchQuery.set(next)
+  void loadMessages()
 }
 
 function openPath(path: string): void {
@@ -154,6 +532,14 @@ function copySelfHost(): void {
 function syncMenus(): void {
   setNativeAppMenus([
     {
+      title: 'Mail',
+      items: [
+        { id: 'compose-new', label: 'New Message', shortcut: 'cmd+n' },
+        { id: 'sync-all', label: 'Sync All Accounts', shortcut: 'cmd+r' },
+        { id: 'open-accounts', label: 'Accounts…', shortcut: 'cmd+shift+a' },
+      ],
+    },
+    {
       title: 'View',
       items: viewMenuItems(prefs()),
     },
@@ -172,7 +558,16 @@ function syncMenus(): void {
 onMount(() => {
   void setNativeAppearance(appearanceMode())
   syncMenus()
-  void refreshHealth()
+  void (async () => {
+    await loadAccounts()
+    await loadMessages()
+    void syncNow('all')
+  })()
+
+  const stopPolling = startDesktopPolling(() => {
+    if (!syncing() && isMailboxSection())
+      void loadAccounts().then(() => loadMessages())
+  }, 60_000)
 
   const offScheme = onDesktopScheme(next => systemScheme.set(next))
   const offCommand = onDesktopCommand((id) => {
@@ -184,16 +579,26 @@ onMount(() => {
       toolbarController.show()
       return
     }
+    if (id === 'compose-new') {
+      openCompose()
+      return
+    }
+    if (id === 'sync-all') {
+      void syncNow('all')
+      return
+    }
+    if (id === 'open-accounts') {
+      openNativeSettingsWindow('accounts')
+      return
+    }
     if (id === 'open-settings') {
       openNativeSettingsWindow('themes')
       return
     }
     if (id.startsWith('nav-')) {
       const target = id.slice(4) as Section
-      if (destinations.some(d => d.id === target)) {
+      if (destinations.some(d => d.id === target))
         openSection(target)
-        syncMenus()
-      }
       return
     }
     const change = interfaceCommand(id)
@@ -220,6 +625,10 @@ onMount(() => {
       void setNativeAppearance(appearanceMode())
       return
     }
+    if (msg.type === 'mail:accounts') {
+      void loadAccounts().then(() => loadMessages())
+      return
+    }
     if (msg.type === 'mail:connection') {
       mailOrigin.set(loadMailOrigin())
       webmailOrigin.set(loadWebmailOrigin())
@@ -228,6 +637,7 @@ onMount(() => {
   })
 
   onDestroy(() => {
+    stopPolling()
     offScheme()
     offCommand()
     offMessage()
@@ -243,26 +653,117 @@ onMount(() => {
     class="flex-col justify-between px-[10px] py-[12px] w-[240px]"
     :style="resolvedToolbarStyle()"
   >
-    <div data-native="View" class="flex-col gap-[6px] pt-[34px]">
-      <span
-        data-native="Text"
-        class="pb-[4px] px-[10px] font-semibold text-[11px]"
-        :style="theme().caption"
-        text="MAIL"
-      ></span>
-      <DesktopNavItem
-        :for="row in navItems()"
-        :key="row.id"
-        :item="row"
-        :theme="theme()"
-        @select="openSection(row.id)"
-      />
-    </div>
+    <ScrollView class="flex-1">
+      <div data-native="View" class="flex-col gap-[6px] pt-[34px]">
+        <div
+          data-native="Pressable"
+          class="flex-row gap-[8px] items-center justify-center mb-[6px] px-[12px] h-[32px] rounded-[9px]"
+          :style="theme().primary"
+          accessibilityRole="button"
+          accessibilityLabel="Compose new email"
+          @click="openCompose()"
+        >
+          <Icon symbol="square.and.pencil" class="h-[13px] w-[13px]" :style="theme().onPrimary" />
+          <span
+            data-native="Text" class="font-semibold text-[12px]" :style="theme().onPrimary"
+            text="New Message"
+          ></span>
+        </div>
+
+        <span
+          data-native="Text"
+          class="pb-[2px] px-[10px] font-semibold text-[10.5px]"
+          :style="theme().caption"
+          text="MAILBOXES"
+        ></span>
+        <DesktopNavItem
+          :for="row in navItems()"
+          :key="row.id"
+          :item="row"
+          :theme="theme()"
+          @select="openSection(row.id)"
+        />
+
+        <Divider class="my-[6px]" :style="theme().line" />
+
+        <div data-native="View" class="flex-row items-center justify-between pb-[2px] px-[10px]">
+          <span
+            data-native="Text"
+            class="font-semibold text-[10.5px]"
+            :style="theme().caption"
+            text="ACCOUNTS"
+          ></span>
+          <div
+            data-native="Pressable"
+            class="px-[6px] py-[2px] rounded-[6px]"
+            :style="theme().plain"
+            accessibilityRole="button"
+            accessibilityLabel="Manage Mail Accounts"
+            @click="openNativeSettingsWindow('accounts')"
+          >
+            <Icon symbol="plus" class="h-[10px] w-[10px]" :style="theme().caption" />
+          </div>
+        </div>
+
+        <div
+          data-native="Pressable"
+          class="flex-row items-center justify-between px-[10px] h-[28px] rounded-[8px]"
+          :style="activeAccountId() === 'all' ? theme().selected : theme().plain"
+          accessibilityRole="button"
+          @click="selectAccount('all')"
+        >
+          <span
+            data-native="Text" class="font-medium text-[12px]" :style="theme().sidebarText"
+            text="All Accounts"
+          ></span>
+          <span
+            :if="totalUnread() > 0"
+            data-native="Text"
+            class="font-mono text-[11px]"
+            :style="theme().caption"
+            :text="String(totalUnread())"
+          ></span>
+        </div>
+
+        <div
+          :for="acc in inboxAccounts()"
+          :key="acc.id"
+          data-native="Pressable"
+          class="flex-row gap-[8px] items-center justify-between px-[10px] h-[28px] rounded-[8px]"
+          :style="activeAccountId() === acc.id ? theme().selected : theme().plain"
+          accessibilityRole="button"
+          @click="selectAccount(acc.id)"
+        >
+          <div data-native="View" class="flex-1 flex-row gap-[7px] items-center min-w-0">
+            <div
+              data-native="View"
+              class="shrink-0 h-[7px] w-[7px] rounded-full"
+              :style="{ backgroundColor: acc.syncOk ? acc.color : '#e5484d' }"
+            ></div>
+            <span
+              data-native="Text"
+              class="flex-1 min-w-0 text-[12px]"
+              :numberOfLines="1"
+              :style="theme().sidebarText"
+              :text="acc.label"
+            ></span>
+          </div>
+          <span
+            :if="acc.inboxUnread > 0"
+            data-native="Text"
+            class="shrink-0 font-mono text-[11px]"
+            :style="theme().caption"
+            :text="String(acc.inboxUnread)"
+          ></span>
+        </div>
+      </div>
+    </ScrollView>
+
     <div data-native="View" class="flex-col gap-[6px] pt-[8px]">
       <Divider :style="theme().line" />
       <div
         data-native="Pressable"
-        class="flex-row items-center justify-between px-[10px] h-[30px] rounded-[8px]"
+        class="flex-row items-center justify-between px-[10px] h-[28px] rounded-[8px]"
         :style="theme().plain"
         accessibilityRole="button"
         accessibilityLabel="Open Mail Settings"
@@ -270,7 +771,7 @@ onMount(() => {
       >
         <span
           data-native="Text" class="text-[12px]" :style="theme().sidebarText"
-          text="Appearance &amp; Settings"
+          text="Settings &amp; Themes"
         ></span>
         <span
           data-native="Text" class="text-[11px]" :style="theme().caption"
@@ -279,9 +780,9 @@ onMount(() => {
       </div>
       <span
         data-native="Text"
-        class="px-[10px] text-[11px]"
+        class="px-[10px] text-[10.5px]"
         :style="theme().caption"
-        :text="'Mail ' + versionLabel"
+        :text="syncing() ? 'Syncing mail…' : (inboxAccounts().length + ' accounts · Mail ' + versionLabel)"
       ></span>
     </div>
   </div>
@@ -301,46 +802,67 @@ onMount(() => {
   </DesktopTopbar>
 
   <DesktopPane :style="paneStyle()">
+    <!-- Top Header -->
     <div
       data-native="View"
-      class="flex-row items-center justify-between px-[20px] py-[14px]"
+      class="flex-row items-center justify-between px-[18px] py-[11px]"
     >
-      <div data-native="View" class="flex-col gap-[2px]">
+      <div data-native="View" class="flex-col gap-[1px]">
         <span
           data-native="Text"
-          class="font-semibold text-[18px]"
+          class="font-semibold text-[16px]"
           :style="theme().text"
           :text="currentPage().label"
         ></span>
         <span
           data-native="Text"
-          class="text-[12px]"
+          class="text-[11.5px]"
           :style="theme().secondary"
-          :text="mailOrigin()"
+          :text="isMailboxSection() ? (activeAccountLabel() + ' · ' + messages().length + ' messages') : mailOrigin()"
         ></span>
       </div>
+
       <div data-native="View" class="flex-row gap-[8px] items-center">
         <div
+          :if="isMailboxSection()"
           data-native="Pressable"
-          class="px-[12px] py-[6px] rounded-[8px]"
+          class="flex-row gap-[5px] items-center px-[10px] h-[28px] rounded-[8px]"
           :style="theme().button"
           accessibilityRole="button"
-          accessibilityLabel="Refresh server health"
-          @click="refreshHealth()"
+          accessibilityLabel="Sync mail accounts"
+          @click="syncNow(activeAccountId())"
         >
+          <Icon symbol="arrow.clockwise" class="h-[11px] w-[11px]" :style="theme().text" />
           <span
             data-native="Text"
             class="font-medium text-[12px]"
             :style="theme().text"
-            :text="loadingHealth() ? 'Checking…' : 'Refresh'"
+            :text="syncing() ? 'Syncing…' : 'Sync'"
           ></span>
         </div>
         <div
+          :if="isMailboxSection()"
           data-native="Pressable"
-          class="px-[12px] py-[6px] rounded-[8px]"
+          class="flex-row gap-[5px] items-center px-[11px] h-[28px] rounded-[8px]"
           :style="theme().primary"
           accessibilityRole="button"
-          accessibilityLabel="Open webmail"
+          accessibilityLabel="Compose new email"
+          @click="openCompose()"
+        >
+          <Icon symbol="square.and.pencil" class="h-[11px] w-[11px]" :style="theme().onPrimary" />
+          <span
+            data-native="Text"
+            class="font-medium text-[12px]"
+            :style="theme().onPrimary"
+            text="Compose"
+          ></span>
+        </div>
+        <div
+          :if="!isMailboxSection()"
+          data-native="Pressable"
+          class="items-center justify-center px-[11px] h-[28px] rounded-[8px]"
+          :style="theme().primary"
+          accessibilityRole="button"
           @click="openWebmail()"
         >
           <span
@@ -355,97 +877,387 @@ onMount(() => {
 
     <Divider :style="theme().line" />
 
-    <ScrollView class="flex-1 px-[20px] py-[16px]">
-      <div :if="activeSection() === 'inbox'" data-native="View" class="flex-col gap-[14px]">
-        <div data-native="View" class="flex-col gap-[8px] p-[16px] rounded-[12px]" :style="theme().card">
-          <span
-            data-native="Text" class="font-semibold text-[14px]" :style="theme().text"
-            text="Service status"
-          ></span>
-          <span
-            data-native="Text"
-            class="text-[13px]"
-            :style="theme().secondary"
-            :text="health() ? (health()?.statusText + ' · checked at ' + health()?.checkedAt) : 'Checking Mail server health…'"
-          ></span>
-          <span
-            :if="health()?.error"
-            data-native="Text"
-            class="text-[12px]"
-            :style="theme().alert"
-            :text="health()?.error"
-          ></span>
-        </div>
-        <div data-native="View" class="flex-col gap-[8px] p-[16px] rounded-[12px]" :style="theme().card">
-          <span
-            data-native="Text" class="font-semibold text-[14px]" :style="theme().text"
-            text="Email &amp; Calendar"
-          ></span>
-          <span
-            data-native="Text"
-            class="text-[13px]"
-            :style="theme().secondary"
-            text="Launch webmail for your domain, check hosting status, or open Themes to customize all 41 Rex palettes."
-          ></span>
-          <div data-native="View" class="flex-row gap-[8px] pt-[6px]">
-            <div
-              data-native="Pressable"
-              class="px-[12px] py-[7px] rounded-[8px]"
+    <!-- Native SplitView Mailbox View -->
+    <SplitView
+      :if="isMailboxSection()"
+      testID="mail-inbox-split"
+      orientation="horizontal"
+      dividerStyle="thin"
+      autosaveName="mail-inbox-split-v1"
+      class="flex-1 min-h-0"
+    >
+      <!-- Message List Pane -->
+      <View minSize="290" initialSize="360" class="flex-1 flex-col min-w-0">
+        <View class="flex-col gap-[7px] shrink-0 px-[10px] py-[8px] border-b" :style="theme().line">
+          <View class="flex-row gap-[6px] items-center px-[10px] h-[28px] rounded-full" :style="theme().field">
+            <Icon symbol="magnifyingglass" class="h-[11px] w-[11px]" :style="theme().secondary" />
+            <TextInput
+              testID="mail-search"
+              class="flex-1 h-[20px] text-[12px]"
+              :bordered="false"
+              placeholder="Search sender, subject, or body…"
+              :value="searchQuery()"
+              @input="updateSearch(readEventText($event))"
+            />
+            <Pressable
+              :if="searchQuery().length > 0"
+              class="items-center justify-center h-[16px] w-[16px] rounded-full"
               :style="theme().button"
-              accessibilityRole="button"
-              @click="openPath('/plans')"
+              @click="updateSearch('')"
+            >
+              <Icon symbol="xmark" class="h-[8px] w-[8px]" :style="theme().secondary" />
+            </Pressable>
+          </View>
+
+          <View class="flex-row gap-[5px] items-center">
+            <Pressable
+              class="items-center justify-center px-[9px] h-[22px] rounded-full"
+              :style="listFilter() === 'all' ? theme().primary : theme().button"
+              @click="setFilter('all')"
+            >
+              <Text
+                class="font-semibold text-[11px]"
+                :style="listFilter() === 'all' ? theme().onPrimary : theme().text"
+                text="All"
+              />
+            </Pressable>
+            <Pressable
+              class="items-center justify-center px-[9px] h-[22px] rounded-full"
+              :style="listFilter() === 'unread' ? theme().primary : theme().button"
+              @click="setFilter('unread')"
+            >
+              <Text
+                class="font-semibold text-[11px]"
+                :style="listFilter() === 'unread' ? theme().onPrimary : theme().text"
+                text="Unread"
+              />
+            </Pressable>
+            <Pressable
+              class="items-center justify-center px-[9px] h-[22px] rounded-full"
+              :style="listFilter() === 'starred' ? theme().primary : theme().button"
+              @click="setFilter('starred')"
+            >
+              <Text
+                class="font-semibold text-[11px]"
+                :style="listFilter() === 'starred' ? theme().onPrimary : theme().text"
+                text="Starred"
+              />
+            </Pressable>
+          </View>
+        </View>
+
+        <ScrollView class="flex-1">
+          <View class="flex-col gap-[3px] p-[8px]">
+            <View
+              :if="agentError()"
+              class="flex-col gap-[6px] p-[12px] rounded-[10px]"
+              :style="theme().card"
+            >
+              <Text class="font-semibold text-[12px]" :style="theme().alert" :text="agentError()" />
+              <Text class="text-[11px]" :style="theme().secondary" text="Checking local Mail accounts in ~/.config/mail-accounts.env" />
+            </View>
+
+            <View
+              :if="messages().length === 0 && !loadingMessages() && !agentError()"
+              class="flex-col gap-[8px] items-center justify-center px-[16px] py-[48px]"
+            >
+              <Icon symbol="tray" class="h-[24px] w-[24px]" :style="theme().secondary" />
+              <Text class="font-semibold text-[13px] text-center" :style="theme().text" text="No messages here yet" />
+              <Text class="text-[11.5px] text-center" :style="theme().secondary" text="Click Sync to fetch fresh mail or adjust your search filters." />
+              <Pressable class="px-[12px] py-[6px] rounded-full" :style="theme().button" @click="syncNow(activeAccountId())">
+                <Text class="font-medium text-[11.5px]" :style="theme().text" text="Sync Accounts" />
+              </Pressable>
+            </View>
+
+            <Pressable
+              :for="msg in messages()"
+              :key="msg.accountId + ':' + msg.folder + ':' + msg.uid"
+              class="flex-col gap-[3px] px-[10px] py-[9px] rounded-[10px]"
+              :style="selectedKey() === (msg.accountId + ':' + msg.folder + ':' + msg.uid) ? theme().selected : theme().plain"
+              @click="openMessage(msg)"
+            >
+              <View class="flex-row gap-[6px] items-center justify-between">
+                <View class="flex-1 flex-row gap-[6px] items-center min-w-0">
+                  <View
+                    :if="!msg.isRead"
+                    class="shrink-0 h-[7px] w-[7px] rounded-full"
+                    :style="{ backgroundColor: msg.accountColor }"
+                  />
+                  <Text
+                    class="flex-1 min-w-0 text-[12.5px]"
+                    :class="msg.isRead ? 'font-medium' : 'font-semibold'"
+                    :numberOfLines="1"
+                    :style="theme().text"
+                    :text="msg.fromName || msg.fromEmail"
+                  />
+                </View>
+                <View class="flex-row gap-[5px] items-center shrink-0">
+                  <Icon
+                    :if="msg.isStarred" symbol="star.fill" class="h-[10px] w-[10px]"
+                    :style="theme().caution"
+                  />
+                  <Icon
+                    :if="msg.hasAttachments" symbol="paperclip" class="h-[10px] w-[10px]"
+                    :style="theme().secondary"
+                  />
+                  <Text class="text-[10.5px]" :style="theme().secondary" :text="formatRelativeDate(msg.dateMs)" />
+                </View>
+              </View>
+
+              <Text
+                class="text-[12px]"
+                :class="msg.isRead ? 'font-normal' : 'font-semibold'"
+                :numberOfLines="1"
+                :style="theme().text"
+                :text="msg.subject"
+              />
+
+              <View class="flex-row gap-[6px] items-center justify-between">
+                <Text
+                  class="flex-1 min-w-0 text-[11px]"
+                  :numberOfLines="1"
+                  :style="theme().secondary"
+                  :text="msg.snippet || msg.fromEmail"
+                />
+                <View class="flex-row gap-[4px] items-center shrink-0">
+                  <View class="h-[6px] w-[6px] rounded-full" :style="{ backgroundColor: msg.accountColor }" />
+                  <Text class="text-[10px]" :style="theme().caption" :text="msg.accountLabel" />
+                </View>
+              </View>
+            </Pressable>
+          </View>
+        </ScrollView>
+      </View>
+
+      <!-- Message Reader Pane -->
+      <View minSize="380" class="flex-1 flex-col min-w-0">
+        <View
+          :if="!selectedMessage()"
+          class="flex-1 flex-col gap-[10px] items-center justify-center p-[24px]"
+        >
+          <Icon symbol="envelope.open" class="h-[32px] w-[32px]" :style="theme().secondary" />
+          <Text class="font-semibold text-[15px]" :style="theme().text" text="Select a conversation" />
+          <Text class="text-[12.5px] text-center" :style="theme().secondary" text="All your accounts sync into one fast native inbox." />
+        </View>
+
+        <View :if="selectedMessage()" class="flex-1 flex-col min-h-0">
+          <!-- Reader Action Bar -->
+          <View class="flex-row gap-[6px] items-center justify-between px-[16px] py-[8px] border-b" :style="theme().line">
+            <View class="flex-row gap-[6px] items-center">
+              <Pressable class="flex-row gap-[5px] items-center px-[9px] h-[26px] rounded-[7px]" :style="theme().button" @click="replyToSelected(false)">
+                <Icon symbol="arrowshape.turn.up.left" class="h-[11px] w-[11px]" :style="theme().text" />
+                <Text class="font-medium text-[11.5px]" :style="theme().text" text="Reply" />
+              </Pressable>
+              <Pressable class="flex-row gap-[5px] items-center px-[9px] h-[26px] rounded-[7px]" :style="theme().button" @click="replyToSelected(true)">
+                <Icon symbol="arrowshape.turn.up.left.2" class="h-[11px] w-[11px]" :style="theme().text" />
+                <Text class="font-medium text-[11.5px]" :style="theme().text" text="Reply All" />
+              </Pressable>
+              <Pressable class="flex-row gap-[5px] items-center px-[9px] h-[26px] rounded-[7px]" :style="theme().button" @click="forwardSelected()">
+                <Icon symbol="arrowshape.turn.up.right" class="h-[11px] w-[11px]" :style="theme().text" />
+                <Text class="font-medium text-[11.5px]" :style="theme().text" text="Forward" />
+              </Pressable>
+            </View>
+
+            <View class="flex-row gap-[6px] items-center">
+              <Pressable
+                class="items-center justify-center h-[26px] w-[28px] rounded-[7px]"
+                :style="theme().button"
+                accessibilityLabel="Toggle star"
+                @click="selectedMessage() && toggleStar(selectedMessage()!)"
+              >
+                <Icon
+                  :symbol="selectedMessage()?.isStarred ? 'star.fill' : 'star'"
+                  class="h-[12px] w-[12px]"
+                  :style="selectedMessage()?.isStarred ? theme().caution : theme().text"
+                />
+              </Pressable>
+              <Pressable
+                class="items-center justify-center px-[9px] h-[26px] rounded-[7px]"
+                :style="theme().button"
+                @click="selectedMessage() && markReadState(selectedMessage()!, !selectedMessage()!.isRead)"
+              >
+                <Text
+                  class="font-medium text-[11px]"
+                  :style="theme().text"
+                  :text="selectedMessage()?.isRead ? 'Mark Unread' : 'Mark Read'"
+                />
+              </Pressable>
+              <Pressable
+                class="items-center justify-center h-[26px] w-[28px] rounded-[7px]"
+                :style="theme().button"
+                accessibilityLabel="Archive message"
+                @click="moveSelected('archive')"
+              >
+                <Icon symbol="archivebox" class="h-[12px] w-[12px]" :style="theme().text" />
+              </Pressable>
+              <Pressable
+                class="items-center justify-center h-[26px] w-[28px] rounded-[7px]"
+                :style="theme().button"
+                accessibilityLabel="Move to Trash"
+                @click="moveSelected('trash')"
+              >
+                <Icon symbol="trash" class="h-[12px] w-[12px]" :style="theme().alert" />
+              </Pressable>
+            </View>
+          </View>
+
+          <!-- Reader Body -->
+          <ScrollView class="flex-1 px-[20px] py-[16px]">
+            <View class="flex-col gap-[14px]">
+              <Text
+                class="font-semibold text-[18px]"
+                :style="theme().text"
+                :text="selectedMessage()?.subject || '(No subject)'"
+              />
+
+              <View class="flex-row gap-[10px] items-center justify-between p-[12px] rounded-[11px]" :style="theme().card">
+                <View class="flex-1 flex-row gap-[10px] items-center min-w-0">
+                  <View
+                    class="items-center justify-center shrink-0 h-[34px] w-[34px] rounded-full"
+                    :style="{ backgroundColor: selectedMessage()?.accountColor || '#075bb6' }"
+                  >
+                    <Text
+                      class="font-bold text-[12px]"
+                      :style="theme().onPrimary"
+                      :text="initialsFor(selectedMessage()?.fromName || '', selectedMessage()?.fromEmail || '')"
+                    />
+                  </View>
+                  <View class="flex-1 flex-col gap-[2px] min-w-0">
+                    <Text
+                      class="font-semibold text-[13px]"
+                      :numberOfLines="1"
+                      :style="theme().text"
+                      :text="(selectedMessage()?.fromName || '') + (selectedMessage()?.fromEmail ? ' <' + selectedMessage()?.fromEmail + '>' : '')"
+                    />
+                    <Text
+                      class="text-[11.5px]"
+                      :numberOfLines="1"
+                      :style="theme().secondary"
+                      :text="'To: ' + ((selectedMessage()?.toList || []).join(', ') || selectedMessage()?.accountEmail || '')"
+                    />
+                    <Text
+                      :if="(selectedMessage()?.ccList || []).length > 0"
+                      class="text-[11px]"
+                      :numberOfLines="1"
+                      :style="theme().secondary"
+                      :text="'Cc: ' + (selectedMessage()?.ccList || []).join(', ')"
+                    />
+                  </View>
+                </View>
+
+                <View class="flex-col gap-[2px] items-end shrink-0">
+                  <Text class="text-[11px]" :style="theme().secondary" :text="formatFullDate(selectedMessage()?.dateMs || 0)" />
+                  <Text class="font-medium text-[10.5px]" :style="theme().link" :text="selectedMessage()?.accountEmail || ''" />
+                </View>
+              </View>
+
+              <View
+                :if="(selectedMessage()?.attachments || []).length > 0"
+                class="flex-row flex-wrap gap-[6px]"
+              >
+                <View
+                  :for="att in selectedMessage()?.attachments || []"
+                  :key="att.filename + ':' + att.size"
+                  class="flex-row gap-[5px] items-center px-[9px] py-[5px] rounded-[8px]"
+                  :style="theme().button"
+                >
+                  <Icon symbol="paperclip" class="h-[11px] w-[11px]" :style="theme().secondary" />
+                  <Text class="font-medium text-[11px]" :style="theme().text" :text="att.filename" />
+                  <Text class="text-[10px]" :style="theme().secondary" :text="formatBytes(att.size)" />
+                </View>
+              </View>
+
+              <View class="p-[16px] rounded-[12px]" :style="theme().card">
+                <Text
+                  :if="loadingDetail() && !selectedMessage()?.bodyText"
+                  class="text-[12.5px]"
+                  :style="theme().secondary"
+                  text="Loading message body from IMAP…"
+                />
+                <Text
+                  :if="!loadingDetail() || selectedMessage()?.bodyText"
+                  class="text-[13px]"
+                  :style="theme().text"
+                  :text="selectedMessage()?.bodyText || selectedMessage()?.snippet || '(Empty message body)'"
+                />
+              </View>
+            </View>
+          </ScrollView>
+
+          <!-- Inline Quick Reply -->
+          <View class="flex-row gap-[8px] items-center px-[16px] py-[10px] border-t" :style="theme().line">
+            <TextInput
+              :bordered="false"
+              testID="quick-reply-input"
+              class="flex-1 px-[10px] h-[30px] min-w-0 text-[12px] rounded-[8px]"
+              :style="theme().field"
+              :placeholder="'Quick reply to ' + (selectedMessage()?.fromName || selectedMessage()?.fromEmail || 'sender') + '…'"
+              :value="quickReplyDraft()"
+              @input="quickReplyDraft.set(readEventText($event))"
+            />
+            <Pressable
+              class="flex-row gap-[5px] items-center justify-center shrink-0 px-[12px] h-[30px] rounded-[8px]"
+              :style="theme().primary"
+              @click="submitQuickReply()"
+            >
+              <Icon symbol="paperplane.fill" class="h-[11px] w-[11px]" :style="theme().onPrimary" />
+              <Text
+                class="font-semibold text-[11.5px]"
+                :style="theme().onPrimary"
+                :text="sendingQuickReply() ? 'Sending…' : 'Send'"
+              />
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    </SplitView>
+
+    <!-- Hosting & DNS Console Section -->
+    <ScrollView :if="activeSection() === 'console'" class="flex-1 px-[20px] py-[16px]">
+      <div data-native="View" class="flex-col gap-[14px]">
+        <div data-native="View" class="flex-col gap-[8px] p-[16px] rounded-[12px]" :style="theme().card">
+          <div data-native="View" class="flex-row items-center justify-between">
+            <span
+              data-native="Text" class="font-semibold text-[14px]" :style="theme().text"
+              text="Hosted Mail Service"
+            ></span>
+            <div
+              data-native="Pressable" class="px-[10px] py-[5px] rounded-[7px]" :style="theme().button"
+              @click="refreshHealth()"
             >
               <span
-                data-native="Text" class="font-medium text-[12px]" :style="theme().text"
-                text="Hosting options"
-              ></span>
-            </div>
-            <div
-              data-native="Pressable"
-              class="px-[12px] py-[7px] rounded-[8px]"
-              :style="theme().button"
-              accessibilityRole="button"
-              @click="openNativeSettingsWindow('themes')"
-            >
-              <span
-                data-native="Text" class="font-medium text-[12px]" :style="theme().text"
-                text="41 Rex Themes"
+                data-native="Text" class="text-[11.5px]" :style="theme().text"
+                :text="loadingHealth() ? 'Checking…' : 'Refresh'"
               ></span>
             </div>
           </div>
-        </div>
-      </div>
-
-      <div :if="activeSection() === 'mailboxes'" data-native="View" class="flex-col gap-[12px]">
-        <div data-native="View" class="flex-col gap-[8px] p-[16px] rounded-[12px]" :style="theme().card">
-          <span
-            data-native="Text" class="font-semibold text-[14px]" :style="theme().text"
-            text="Hosted Mailboxes"
-          ></span>
           <span
             data-native="Text"
             class="text-[13px]"
             :style="theme().secondary"
-            :text="health()?.signupEnabled ? 'Free hosted signup is open on this server.' : 'Manage personal and team mailboxes from the Mail web console.'"
+            :text="health() ? (health()?.statusText + ' · checked at ' + health()?.checkedAt) : 'Click Refresh to check mail.stacksjs.com health.'"
           ></span>
-          <div data-native="View" class="flex-row gap-[8px] pt-[6px]">
+          <div data-native="View" class="flex-row flex-wrap gap-[8px] pt-[4px]">
             <div
-              data-native="Pressable"
-              class="px-[12px] py-[7px] rounded-[8px]"
-              :style="theme().primary"
-              accessibilityRole="button"
+              data-native="Pressable" class="px-[12px] py-[7px] rounded-[8px]" :style="theme().primary"
               @click="openPath('/billing')"
             >
               <span
                 data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary"
-                text="Manage Mailboxes"
+                text="Mailboxes &amp; Billing"
               ></span>
             </div>
             <div
-              data-native="Pressable"
-              class="px-[12px] py-[7px] rounded-[8px]"
-              :style="theme().button"
-              accessibilityRole="button"
+              data-native="Pressable" class="px-[12px] py-[7px] rounded-[8px]" :style="theme().button"
+              @click="openPath('/domains')"
+            >
+              <span
+                data-native="Text" class="font-medium text-[12px]" :style="theme().text"
+                text="Custom Domain DNS"
+              ></span>
+            </div>
+            <div
+              data-native="Pressable" class="px-[12px] py-[7px] rounded-[8px]" :style="theme().button"
               @click="openPath('/mailbox-invitations')"
             >
               <span
@@ -456,66 +1268,11 @@ onMount(() => {
           </div>
         </div>
       </div>
+    </ScrollView>
 
-      <div :if="activeSection() === 'domains'" data-native="View" class="flex-col gap-[12px]">
-        <div data-native="View" class="flex-col gap-[8px] p-[16px] rounded-[12px]" :style="theme().card">
-          <span
-            data-native="Text" class="font-semibold text-[14px]" :style="theme().text"
-            text="Custom Domain DNS"
-          ></span>
-          <span
-            data-native="Text"
-            class="text-[13px]"
-            :style="theme().secondary"
-            text="Verify ownership TXT records, inspect MX, SPF, DKIM, and DMARC status, and manage domain transfers."
-          ></span>
-          <div data-native="View" class="flex-row gap-[8px] pt-[6px]">
-            <div
-              data-native="Pressable"
-              class="px-[12px] py-[7px] rounded-[8px]"
-              :style="theme().primary"
-              accessibilityRole="button"
-              @click="openPath('/domains')"
-            >
-              <span
-                data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary"
-                text="Open Domain Setup"
-              ></span>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div :if="activeSection() === 'billing'" data-native="View" class="flex-col gap-[12px]">
-        <div data-native="View" class="flex-col gap-[8px] p-[16px] rounded-[12px]" :style="theme().card">
-          <span
-            data-native="Text" class="font-semibold text-[14px]" :style="theme().text"
-            text="Subscriptions &amp; Seats"
-          ></span>
-          <span
-            data-native="Text"
-            class="text-[13px]"
-            :style="theme().secondary"
-            text="Review mailbox seat counts, Stripe checkout status, and billing portal invoices."
-          ></span>
-          <div data-native="View" class="flex-row gap-[8px] pt-[6px]">
-            <div
-              data-native="Pressable"
-              class="px-[12px] py-[7px] rounded-[8px]"
-              :style="theme().primary"
-              accessibilityRole="button"
-              @click="openPath('/billing')"
-            >
-              <span
-                data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary"
-                text="Open Billing"
-              ></span>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div :if="activeSection() === 'self-host'" data-native="View" class="flex-col gap-[12px]">
+    <!-- Self-Host Section -->
+    <ScrollView :if="activeSection() === 'self-host'" class="flex-1 px-[20px] py-[16px]">
+      <div data-native="View" class="flex-col gap-[12px]">
         <div data-native="View" class="flex-col gap-[8px] p-[16px] rounded-[12px]" :style="theme().card">
           <span
             data-native="Text" class="font-semibold text-[14px]" :style="theme().text"
@@ -535,10 +1292,7 @@ onMount(() => {
           </div>
           <div data-native="View" class="flex-row gap-[8px] items-center pt-[4px]">
             <div
-              data-native="Pressable"
-              class="px-[12px] py-[7px] rounded-[8px]"
-              :style="theme().primary"
-              accessibilityRole="button"
+              data-native="Pressable" class="px-[12px] py-[7px] rounded-[8px]" :style="theme().primary"
               @click="copySelfHost()"
             >
               <span
@@ -547,10 +1301,7 @@ onMount(() => {
               ></span>
             </div>
             <div
-              data-native="Pressable"
-              class="px-[12px] py-[7px] rounded-[8px]"
-              :style="theme().button"
-              accessibilityRole="button"
+              data-native="Pressable" class="px-[12px] py-[7px] rounded-[8px]" :style="theme().button"
               @click="openPath('/self-host')"
             >
               <span
@@ -559,15 +1310,107 @@ onMount(() => {
               ></span>
             </div>
             <span
-              :if="copyStatus()"
-              data-native="Text"
-              class="text-[12px]"
-              :style="theme().good"
-              :text="copyStatus()"
+              :if="copyStatus()" data-native="Text" class="text-[12px]"
+              :style="theme().good" :text="copyStatus()"
             ></span>
           </div>
         </div>
       </div>
     </ScrollView>
+
+    <!-- Compose Sheet Overlay -->
+    <View
+      :if="composeOpen()"
+      class="absolute bottom-[20px] left-[20px] right-[20px] top-[52px] items-center justify-center"
+    >
+      <View
+        class="flex-col gap-[10px] p-[18px] w-[580px] border rounded-[14px]"
+        :style="theme().popover"
+      >
+        <View class="flex-row items-center justify-between">
+          <Text class="font-semibold text-[15px]" :style="theme().text" text="New Message" />
+          <Pressable class="items-center justify-center h-[24px] w-[24px] rounded-full" :style="theme().button" @click="composeOpen.set(false)">
+            <Icon symbol="xmark" class="h-[10px] w-[10px]" :style="theme().secondary" />
+          </Pressable>
+        </View>
+
+        <View class="flex-col gap-[6px]">
+          <Text class="font-medium text-[11px]" :style="theme().secondary" text="From" />
+          <View class="flex-row flex-wrap gap-[6px]">
+            <Pressable
+              :for="acc in sendableAccounts()"
+              :key="acc.id"
+              class="px-[9px] py-[5px] rounded-full"
+              :style="composeAccountId() === acc.id ? theme().primary : theme().button"
+              @click="composeAccountId.set(acc.id)"
+            >
+              <Text
+                class="font-medium text-[11px]"
+                :style="composeAccountId() === acc.id ? theme().onPrimary : theme().text"
+                :text="acc.email"
+              />
+            </Pressable>
+          </View>
+        </View>
+
+        <TextInput
+          :bordered="false"
+          class="px-[10px] h-[30px] text-[12.5px] rounded-[8px]"
+          :style="theme().field"
+          placeholder="To (comma-separated emails)"
+          :value="composeTo()"
+          @input="composeTo.set(readEventText($event))"
+        />
+        <TextInput
+          :bordered="false"
+          class="px-[10px] h-[30px] text-[12.5px] rounded-[8px]"
+          :style="theme().field"
+          placeholder="Cc (optional)"
+          :value="composeCc()"
+          @input="composeCc.set(readEventText($event))"
+        />
+        <TextInput
+          :bordered="false"
+          class="px-[10px] h-[30px] text-[12.5px] rounded-[8px]"
+          :style="theme().field"
+          placeholder="Subject"
+          :value="composeSubject()"
+          @input="composeSubject.set(readEventText($event))"
+        />
+        <TextInput
+          :bordered="false"
+          class="px-[10px] py-[8px] h-[150px] text-[12.5px] rounded-[8px]"
+          :style="theme().field"
+          placeholder="Write your message…"
+          :value="composeBody()"
+          @input="composeBody.set(readEventText($event))"
+        />
+
+        <View class="flex-row gap-[8px] items-center justify-end pt-[4px]">
+          <Pressable class="items-center justify-center px-[12px] h-[30px] rounded-[8px]" :style="theme().button" @click="composeOpen.set(false)">
+            <Text class="font-medium text-[12px]" :style="theme().text" text="Discard" />
+          </Pressable>
+          <Pressable class="flex-row gap-[6px] items-center justify-center px-[14px] h-[30px] rounded-[8px]" :style="theme().primary" @click="submitCompose()">
+            <Icon symbol="paperplane.fill" class="h-[11px] w-[11px]" :style="theme().onPrimary" />
+            <Text class="font-semibold text-[12px]" :style="theme().onPrimary" :text="sendingCompose() ? 'Sending…' : 'Send Email'" />
+          </Pressable>
+        </View>
+      </View>
+    </View>
+
+    <!-- Floating Toast -->
+    <View
+      :if="toast()"
+      class="absolute bottom-[16px] left-[20px] right-[20px] items-center justify-center"
+      pointerEvents="box-none"
+    >
+      <View class="flex-row gap-[8px] items-center px-[13px] h-[28px] border rounded-full" :style="theme().popover">
+        <Icon symbol="checkmark.circle.fill" class="h-[12px] w-[12px]" :style="theme().good" />
+        <Text class="font-medium text-[11.5px]" :style="theme().text" :text="toast()" />
+        <Pressable class="items-center justify-center h-[16px] w-[16px] rounded-full" @click="toast.set('')">
+          <Icon symbol="xmark" class="h-[8px] w-[8px]" :style="theme().secondary" />
+        </Pressable>
+      </View>
+    </View>
   </DesktopPane>
 </DesktopWindow>

@@ -186,3 +186,13 @@ export function openExternalUrl(url: string): boolean {
   catch {}
   return false
 }
+
+export function scheduleDesktopTimeout(fn: () => void, ms: number): () => void {
+  const id = setTimeout(fn, ms)
+  return () => clearTimeout(id)
+}
+
+export function startDesktopPolling(fn: () => void, ms: number): () => void {
+  const id = setInterval(fn, ms)
+  return () => clearInterval(id)
+}

@@ -6,11 +6,12 @@ const configuredUrl = (envVars.MAIL_DESKTOP_URL || envVars.APP_URL || '').trim()
 const desktopOrigin = /^https?:\/\//i.test(configuredUrl) ? configuredUrl : 'https://mail.stacksjs.com'
 
 /**
- * Mail native desktop application (Craft + STX).
+ * Mail native desktop application (Craft AppKit + STX + Local IMAP/SMTP Agent).
  *
  * - `macos`: Pure native Craft AppKit host (`resources/native/desktop/Main.stx`
- *   and `Settings.stx`) powered by `@stacksjs/stx/native/desktop` and the 41
- *   Rex design-token palettes.
+ *   and `Settings.stx`) backed by `app/Desktop/NativeAgent.ts` (loopback IMAP/TLS,
+ *   SMTP/TLS, SQLite cache, and `~/.config/mail-accounts.env` auto-discovery) and
+ *   the 41 Rex design-token palettes.
  * - `webview`: Cross-platform Craft webview host for direct & Pantry distribution.
  */
 const config: DesktopConfig = {
@@ -27,16 +28,21 @@ const config: DesktopConfig = {
     nativeScreensDir: 'resources/native/desktop',
     initialScreen: 'Main',
     urlSchemes: ['mailos'],
+    agent: {
+      entry: 'app/Desktop/NativeAgent.ts',
+      appRoutes: false,
+      port: 47911,
+    },
     window: {
-      width: 1180,
-      height: 760,
-      minWidth: 920,
-      minHeight: 580,
+      width: 1220,
+      height: 780,
+      minWidth: 940,
+      minHeight: 600,
       titlebarStyle: 'transparent',
       trafficLights: [18, 18],
     },
     icon: 'resources/assets/images/app-icon.png',
-    sandbox: true,
+    sandbox: false,
     privacy: {
       tracking: false,
       collectedDataTypes: [],
@@ -52,12 +58,12 @@ const config: DesktopConfig = {
     appName: 'Mail',
     appId: 'org.mailos.mail.desktop',
     version: envVars.MACOS_APP_VERSION || '0.1.0',
-    description: 'Native desktop console for Mail: webmail handoff, mailboxes, custom domains, billing, and self-hosting.',
+    description: 'Native desktop email client and console for Mail: unified IMAP/SMTP inbox, custom domains, billing, and self-hosting.',
     homepage: 'https://mail.stacksjs.com',
     icon: 'resources/assets/images/app-icon.png',
     window: {
       title: 'Mail',
-      width: 1200,
+      width: 1220,
       height: 780,
       titlebarHidden: true,
       arguments: [

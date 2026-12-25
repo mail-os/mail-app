@@ -1,8 +1,11 @@
 import { readCraftStorage, writeCraftStorage } from '../desktop-sync'
 
 export const DEFAULT_MAIL_ORIGIN = 'https://mail.stacksjs.com'
+export const DEFAULT_DESKTOP_AGENT_URL = 'http://127.0.0.1:47911'
 const ORIGIN_STORAGE_KEY = 'mail.native.origin.v1'
 const WEBMAIL_STORAGE_KEY = 'mail.native.webmail.v1'
+
+export type MailboxFolder = 'inbox' | 'starred' | 'sent' | 'archive' | 'trash'
 
 export interface MailHealthSnapshot {
   ok: boolean
@@ -13,6 +16,95 @@ export interface MailHealthSnapshot {
   billingEnabled: boolean
   domainsEnabled: boolean
   error?: string
+}
+
+export interface DesktopMailAccount {
+  id: string
+  label: string
+  name: string
+  email: string
+  username: string
+  provider: string
+  imapHost?: string
+  imapPort?: number
+  smtpHost?: string
+  smtpPort?: number
+  sendOnly: boolean
+  color: string
+  source: 'env' | 'local'
+  hasPassword: boolean
+  inboxUnread: number
+  inboxTotal: number
+  starred: number
+  sentTotal: number
+  syncOk: boolean
+  lastSyncedAt: string | null
+  syncError: string | null
+}
+
+export interface DesktopMailAttachment {
+  filename: string
+  contentType: string
+  size: number
+}
+
+export interface DesktopMailMessage {
+  accountId: string
+  accountEmail: string
+  accountLabel: string
+  accountColor: string
+  folder: string
+  role: string
+  uid: number
+  subject: string
+  fromName: string
+  fromEmail: string
+  toList: string[]
+  ccList: string[]
+  date: string
+  dateMs: number
+  messageId: string
+  inReplyTo: string
+  references: string
+  isRead: boolean
+  isStarred: boolean
+  hasAttachments: boolean
+  size: number
+  snippet: string
+  bodyText: string | null
+  attachments: DesktopMailAttachment[]
+}
+
+export function readEventText(event: unknown): string {
+  if (typeof event === 'string')
+    return event
+  if (event && typeof event === 'object') {
+    const obj = event as Record<string, any>
+    if (typeof obj.text === 'string')
+      return obj.text
+    if (typeof obj.value === 'string')
+      return obj.value
+    if (typeof obj.detail?.value === 'string')
+      return obj.detail.value
+    if (typeof obj.target?.value === 'string')
+      return obj.target.value
+  }
+  return ''
+}
+
+export function desktopAgentBaseUrl(): string {
+  try {
+    const g = globalThis as Record<string, any>
+    // Inside Craft AppKit, relative `/api/...` URLs resolve automatically against
+    // the bound loopback `--api-url` with the authenticated `stacks_desktop` cookie.
+    if (g.__stxNativeBridge && typeof g.__stxNativeBridge === 'object')
+      return ''
+    const fromCraft = String(g.craft?.config?.apiUrl ?? '').trim()
+    if (fromCraft)
+      return fromCraft.replace(/\/+$/, '')
+  }
+  catch {}
+  return DEFAULT_DESKTOP_AGENT_URL
 }
 
 export function normalizeOrigin(raw: string): string {
@@ -53,6 +145,200 @@ export function saveWebmailOrigin(origin: string): string {
   const normalized = normalizeOrigin(trimmed)
   writeCraftStorage(WEBMAIL_STORAGE_KEY, normalized)
   return normalized
+}
+
+export function formatRelativeDate(dateMs: number): string {
+  if (!dateMs || !Number.isFinite(dateMs))
+    return ''
+  const now = new Date()
+  const target = new Date(dateMs)
+  const diffMs = now.getTime() - target.getTime()
+  if (diffMs < 60_000)
+    return 'Now'
+  if (diffMs < 3_600_000)
+    return `${Math.max(1, Math.floor(diffMs / 60_000))}m`
+  if (now.toDateString() === target.toDateString())
+    return target.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  if (diffMs < 2 * 86_400_000)
+    return 'Yesterday'
+  if (now.getFullYear() === target.getFullYear())
+    return target.toLocaleDateString([], { month: 'short', day: 'numeric' })
+  return target.toLocaleDateString([], { month: 'short', day: 'numeric', year: '2-digit' })
+}
+
+export function formatFullDate(dateMs: number): string {
+  if (!dateMs || !Number.isFinite(dateMs))
+    return ''
+  return new Date(dateMs).toLocaleString([], {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  })
+}
+
+export function initialsFor(name: string, email: string): string {
+  const source = (name || email || 'M').replace(/["'<>]/g, '').trim()
+  const parts = source.split(/[\s.@_-]+/).filter(Boolean)
+  if (parts.length >= 2)
+    return `${parts[0]![0]!}${parts[1]![0]!}`.toUpperCase()
+  return source.slice(0, 2).toUpperCase() || 'M'
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes < 1024)
+    return `${bytes || 0} B`
+  if (bytes < 1024 * 1024)
+    return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+async function agentRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${desktopAgentBaseUrl()}${path}`, {
+    ...init,
+    headers: {
+      Accept: 'application/json',
+      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(init?.headers ?? {}),
+    },
+    cache: 'no-store',
+  })
+  const data = await res.json().catch(() => ({})) as Record<string, any>
+  if (!res.ok)
+    throw new Error(String(data.error || `Desktop agent returned HTTP ${res.status}`))
+  return data as T
+}
+
+export async function fetchDesktopAccounts(): Promise<{
+  ok: boolean
+  envPath: string
+  envDetected: boolean
+  accounts: DesktopMailAccount[]
+  totalUnread: number
+  totalStarred: number
+  syncing: boolean
+}> {
+  return agentRequest('/api/desktop/accounts')
+}
+
+export async function syncDesktopAccounts(accountId = 'all', limit = 40): Promise<{
+  ok: boolean
+  results: Array<{ accountId: string, ok: boolean, synced: number, error?: string }>
+  accounts: DesktopMailAccount[]
+}> {
+  return agentRequest('/api/desktop/accounts/sync', {
+    method: 'POST',
+    body: JSON.stringify({ accountId, limit }),
+  })
+}
+
+export async function testDesktopAccount(accountId: string): Promise<{
+  ok: boolean
+  accountId: string
+  imap: { ok: boolean, folders?: number, error?: string }
+  smtp: { ok: boolean, error?: string }
+}> {
+  return agentRequest('/api/desktop/accounts/test', {
+    method: 'POST',
+    body: JSON.stringify({ accountId }),
+  })
+}
+
+export async function addDesktopAccount(input: {
+  email: string
+  password: string
+  label?: string
+  name?: string
+  username?: string
+  provider?: string
+  imapHost?: string
+  imapPort?: number
+  smtpHost?: string
+  smtpPort?: number
+}): Promise<{ ok: boolean, account: DesktopMailAccount }> {
+  return agentRequest('/api/desktop/accounts', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+}
+
+export async function removeDesktopAccount(id: string): Promise<{ ok: boolean }> {
+  return agentRequest(`/api/desktop/accounts/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  })
+}
+
+export async function fetchDesktopMessages(params: {
+  account?: string
+  folder?: MailboxFolder
+  q?: string
+  unread?: boolean
+  starred?: boolean
+  limit?: number
+} = {}): Promise<{ ok: boolean, items: DesktopMailMessage[] }> {
+  const qs = new URLSearchParams()
+  if (params.account)
+    qs.set('account', params.account)
+  if (params.folder)
+    qs.set('folder', params.folder)
+  if (params.q && params.q.trim())
+    qs.set('q', params.q.trim())
+  if (params.unread)
+    qs.set('unread', '1')
+  if (params.starred)
+    qs.set('starred', '1')
+  if (params.limit)
+    qs.set('limit', String(params.limit))
+  return agentRequest(`/api/desktop/messages?${qs.toString()}`)
+}
+
+export async function fetchDesktopMessageDetail(
+  accountId: string,
+  uid: number,
+  folder: string,
+): Promise<{ ok: boolean, message: DesktopMailMessage }> {
+  const qs = new URLSearchParams({ folder })
+  return agentRequest(`/api/desktop/messages/${encodeURIComponent(accountId)}/${uid}?${qs.toString()}`)
+}
+
+export async function updateMessageFlags(
+  accountId: string,
+  folder: string,
+  uid: number,
+  patch: { isRead?: boolean, isStarred?: boolean },
+): Promise<{ ok: boolean, accounts: DesktopMailAccount[] }> {
+  return agentRequest('/api/desktop/messages/flags', {
+    method: 'POST',
+    body: JSON.stringify({ accountId, folder, uid, ...patch }),
+  })
+}
+
+export async function moveDesktopMessage(
+  accountId: string,
+  folder: string,
+  uid: number,
+  targetRole: 'archive' | 'trash' | 'inbox',
+): Promise<{ ok: boolean, targetFolder: string, accounts: DesktopMailAccount[] }> {
+  return agentRequest('/api/desktop/messages/move', {
+    method: 'POST',
+    body: JSON.stringify({ accountId, folder, uid, targetRole }),
+  })
+}
+
+export async function sendDesktopEmail(payload: {
+  accountId: string
+  to: string
+  cc?: string
+  subject: string
+  text: string
+  inReplyTo?: string
+  references?: string
+}): Promise<{ ok: boolean, messageId: string, from: string, accepted: string[] }> {
+  return agentRequest('/api/desktop/send', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
 }
 
 export async function fetchMailHealth(origin: string): Promise<MailHealthSnapshot> {

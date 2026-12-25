@@ -18,6 +18,8 @@ describe('Mail native Craft desktop app', () => {
     const config = await loadMacosDesktop(process.cwd(), '0.1.0')
     expect(config).toBeTruthy()
     expect(validateMacosDesktop(config!)).toEqual([])
+    expect(config!.agent?.entry).toBe('app/Desktop/NativeAgent.ts')
+    expect(config!.agent?.port).toBe(47911)
     const screens = macosScreens(config!)
     expect(Object.keys(screens)).toEqual(['Main', 'Settings'])
   })

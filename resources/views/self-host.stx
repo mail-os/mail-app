@@ -33,6 +33,7 @@ const localQuickstartCommand = `(
   IMAP_ENABLED=false CALDAV_ENABLED=false SUBMISSION_PORT=25870 \\
   "$MAIL_BIN" serve --host 127.0.0.1 --port 2525 --disable-tls --enable-auth
 )`
+const desktopInstallCommand = `bun install --frozen-lockfile && bun run desktop:install`
 </script>
 
 @if(measureGuideOpen)
@@ -44,6 +45,7 @@ onMount(() => {
     referrerPolicy: 'no-referrer',
   }).catch(() => {})
 })
+const desktopInstallCommand = `bun install --frozen-lockfile && bun run desktop:install`
 </script>
 @endif
 
@@ -74,6 +76,19 @@ onMount(() => {
     <p>Decide who can administer the server and where to store backups. Keep your existing mailbox while you test sending, receiving, and restoring mail. Change your live MX records after those checks pass.</p>
     <p><a class="mail-text-link" href="https://github.com/mail-os/mail/blob/v0.3.26/docs/DEPLOYMENT.md">Read the deployment guide <span aria-hidden="true">→</span></a></p>
     <p><a class="mail-text-link" href="https://github.com/mail-os/mail/blob/v0.3.26/docs/DEPLOYMENT_RUNBOOK.md">Read the operator runbook <span aria-hidden="true">→</span></a></p>
+  </section>
+
+  <section
+    class="guide-section"
+    aria-labelledby="desktop-app"
+  >
+    <h2 id="desktop-app">Native macOS desktop app</h2>
+    <p>Build and install the pure Craft AppKit Mail app in <code>/Applications/Mail.app</code> with unified IMAP and SMTP sync, local SQLite search, and all 41 Rex themes. It automatically discovers accounts configured in <code>~/.config/mail-accounts.env</code>.</p>
+    <CopyCommand
+      label="Build and install Mail.app on macOS"
+      :command="desktopInstallCommand"
+    />
+    <p><a class="mail-text-link" href="https://github.com/mail-os/mail-app/releases">Download macOS releases <span aria-hidden="true">→</span></a></p>
   </section>
 
   <section
