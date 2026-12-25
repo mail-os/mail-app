@@ -15,9 +15,32 @@ export type FolderRole = 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash' | 'ju
 
 export interface ImapFolder {
   name: string
+  displayName?: string
   delimiter: string
   flags: string[]
   role: FolderRole
+}
+
+/** Decode RFC 3501 §5.1.3 Modified UTF-7 IMAP mailbox names into Unicode display text. */
+export function decodeImapModifiedUtf7(raw: string): string {
+  if (!raw || !raw.includes('&'))
+    return raw
+  return raw.replace(/&([^-]*)-/g, (_match, encoded: string) => {
+    if (encoded === '')
+      return '&'
+    try {
+      const b64 = encoded.replace(/,/g, '/')
+      const padded = b64.length % 4 === 0 ? b64 : b64 + '='.repeat(4 - (b64.length % 4))
+      const buf = Buffer.from(padded, 'base64')
+      let out = ''
+      for (let i = 0; i + 1 < buf.length; i += 2)
+        out += String.fromCharCode((buf[i]! << 8) | buf[i + 1]!)
+      return out || `&${encoded}-`
+    }
+    catch {
+      return `&${encoded}-`
+    }
+  })
 }
 
 export interface ImapMessageSummary {
@@ -101,11 +124,13 @@ export function parseImapListLine(line: string): ImapFolder | null {
   const rawName = match[3] !== undefined ? match[3].replace(/\\([\\"])/g, '$1') : (match[4] || '').trim()
   if (!rawName)
     return null
+  const displayName = decodeImapModifiedUtf7(rawName)
   return {
     name: rawName,
+    displayName,
     delimiter,
     flags,
-    role: classifyFolderRole(rawName, flags),
+    role: classifyFolderRole(displayName, flags),
   }
 }
 
