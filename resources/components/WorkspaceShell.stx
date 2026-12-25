@@ -10,10 +10,7 @@ const shellItems = [
 </script>
 
 <div class="mail-width mail-workspace">
-  <aside
-    class="mail-sidebar"
-    aria-label="Workspace navigation"
-  >
+  <div class="mail-sidebar">
     <p class="mail-sidebar-heading">Workspace</p>
     <nav
       class="mail-sidebar-nav"
@@ -64,7 +61,7 @@ const shellItems = [
         <span>Self-host guide</span>
       </a>
     </nav>
-  </aside>
+  </div>
   <div class="mail-workspace-body">
     <slot />
   </div>

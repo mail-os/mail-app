@@ -4,6 +4,7 @@
 const pageTitle = 'Appearance and themes'
 const pageDescription = 'Choose light, dark, or automatic appearance and pick from 41 Rex palettes shared between Mail web and desktop.'
 const canonicalPath = '/appearance'
+const noindex = true
 const includeThemeSwatches = true
 </script>
 
