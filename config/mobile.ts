@@ -3,16 +3,14 @@ import { env } from '@stacksjs/env'
 
 export default {
   ios: {
-    appName: env.APP_NAME ?? 'Mail App',
-    // A placeholder the App Store rejects on purpose: replace it with your own
-    // reverse-DNS id before the first build you mean to ship.
-    bundleId: 'com.example.mail-app',
-    version: '1.0.0',
+    appName: env.APP_NAME ?? 'Mail',
+    bundleId: 'org.mailos.mail',
+    version: '0.1.0',
     buildNumber: '1',
     deploymentTarget: '16.0',
     url: env.APP_URL,
     darkMode: true,
-    backgroundColor: '#0a0a0a',
+    backgroundColor: '#191b20',
     orientations: ['portrait'],
     capabilities: {
       haptics: true,

@@ -1,0 +1,485 @@
+<script client>
+import type { DesktopNavItemContent } from '@stacksjs/stx/native/desktop'
+import {
+  desktopScheme,
+  getInitialWindowParam,
+  notifyOtherWindows,
+  onDesktopScheme,
+  setNativeAppearance,
+} from '../desktop-sync'
+import {
+  desktopTheme,
+  selectedAppearanceMode,
+  selectedCompactSidebar,
+  selectedShortcutHintMode,
+  selectedSidebarIconMode,
+  selectedTheme,
+  selectedTintWindow,
+  selectAppearanceMode,
+  selectCompactSidebar,
+  selectShortcutHintMode,
+  selectSidebarIconMode,
+  selectTheme,
+  selectTintWindow,
+  sidebarBadge,
+  sidebarIconModeOptions,
+  themeSwatches,
+} from './appearance'
+import type { InterfacePrefs } from './interface'
+import {
+  BEHAVIOR_OPTIONS,
+  dressTheme,
+  ICON_COLOR_OPTIONS,
+  LAYOUT_OPTIONS,
+  loadInterfacePrefs,
+  PANE_OPTIONS,
+  saveInterfacePrefs,
+  STYLE_OPTIONS,
+} from './interface'
+import {
+  loadMailOrigin,
+  loadWebmailOrigin,
+  saveMailOrigin,
+  saveWebmailOrigin,
+} from './mail-client'
+
+const panes = [
+  { id: 'general', label: 'General' },
+  { id: 'interface', label: 'Interface' },
+  { id: 'themes', label: 'Themes' },
+] as const
+
+type SettingsPane = typeof panes[number]['id']
+const initialPane = getInitialWindowParam('pane')
+const activePane = state<SettingsPane>(
+  initialPane === 'interface' || initialPane === 'themes' ? initialPane : 'general',
+)
+
+const systemScheme = state(desktopScheme())
+const appearanceMode = state(selectedAppearanceMode())
+const scheme = derived(() => {
+  const mode = appearanceMode()
+  return mode === 'system' ? systemScheme() : mode
+})
+const lightId = state(selectedTheme('light'))
+const darkId = state(selectedTheme('dark'))
+const activeThemeId = derived(() => (scheme() === 'dark' ? darkId() : lightId()))
+const iconMode = state(selectedSidebarIconMode())
+const shortcutHintMode = state(selectedShortcutHintMode())
+const compactSidebar = state(selectedCompactSidebar())
+const tintWindow = state(selectedTintWindow())
+const prefs = state<InterfacePrefs>(loadInterfacePrefs())
+const theme = derived(() => dressTheme(desktopTheme(scheme(), activeThemeId()), scheme(), {
+  style: prefs().style,
+  paneMaterial: prefs().paneMaterial,
+  tint: tintWindow(),
+}))
+
+const lightSwatches = themeSwatches('light')
+const darkSwatches = themeSwatches('dark')
+
+const originDraft = state(loadMailOrigin())
+const webmailDraft = state(loadWebmailOrigin())
+const saveNote = state('')
+
+const navItems = derived<DesktopNavItemContent[]>(() => panes.map((pane) => {
+  const selected = activePane() === pane.id
+  return {
+    id: pane.id,
+    label: pane.label,
+    selected,
+    current: selected,
+    badge: sidebarBadge(pane.id, scheme(), activeThemeId(), iconMode()),
+  }
+}))
+
+function selectPane(id: string): void {
+  const match = panes.find(p => p.id === id)
+  if (match)
+    activePane.set(match.id)
+}
+
+function broadcastAppearance(): void {
+  notifyOtherWindows({ type: 'mail:appearance' })
+}
+
+function chooseAppearance(mode: 'system' | 'light' | 'dark'): void {
+  const saved = selectAppearanceMode(mode)
+  appearanceMode.set(saved)
+  void setNativeAppearance(saved)
+  broadcastAppearance()
+}
+
+function pickTheme(targetScheme: 'light' | 'dark', id: string): void {
+  selectTheme(targetScheme, id)
+  if (targetScheme === 'light')
+    lightId.set(id)
+  else
+    darkId.set(id)
+  broadcastAppearance()
+}
+
+function updateInterface(change: Partial<InterfacePrefs>): void {
+  prefs.set(saveInterfacePrefs(change))
+}
+
+function toggleTint(): void {
+  const next = !tintWindow()
+  selectTintWindow(next)
+  tintWindow.set(next)
+  broadcastAppearance()
+}
+
+function toggleCompact(): void {
+  const next = !compactSidebar()
+  selectCompactSidebar(next)
+  compactSidebar.set(next)
+  broadcastAppearance()
+}
+
+function pickIconMode(next: typeof sidebarIconModeOptions[number]['value']): void {
+  selectSidebarIconMode(next)
+  iconMode.set(next)
+  broadcastAppearance()
+}
+
+function toggleHints(): void {
+  const next = shortcutHintMode() === 'always' ? 'never' : 'always'
+  selectShortcutHintMode(next)
+  shortcutHintMode.set(next)
+  broadcastAppearance()
+}
+
+function saveEndpoints(): void {
+  originDraft.set(saveMailOrigin(originDraft()))
+  webmailDraft.set(saveWebmailOrigin(webmailDraft()))
+  notifyOtherWindows({ type: 'mail:connection' })
+  saveNote.set('Saved connection settings.')
+}
+
+onMount(() => {
+  const offScheme = onDesktopScheme(next => systemScheme.set(next))
+  onDestroy(offScheme)
+})
+</script>
+
+<DesktopWindow :style="theme().canvas">
+  <div data-native="View" class="flex-col gap-[6px] pt-[42px] px-[10px] py-[12px] w-[196px]">
+    <DesktopNavItem
+      :for="row in navItems()"
+      :key="row.id"
+      :item="row"
+      :theme="theme()"
+      @select="selectPane(row.id)"
+    />
+  </div>
+
+  <DesktopPane :style="theme().pane">
+    <ScrollView class="flex-1 p-[20px]">
+      <div :if="activePane() === 'general'" data-native="View" class="flex-col gap-[14px]">
+        <span
+          data-native="Text" class="font-semibold text-[16px]" :style="theme().text"
+          text="Mail Server Connection"
+        ></span>
+        <div data-native="View" class="flex-col gap-[10px] p-[14px] rounded-[12px]" :style="theme().card">
+          <span
+            data-native="Text" class="font-medium text-[12px]" :style="theme().secondary"
+            text="Mail app URL"
+          ></span>
+          <TextInput
+            class="px-[10px] py-[8px] rounded-[8px]"
+            :style="theme().field"
+            :value="originDraft()"
+            @change="originDraft.set($event)"
+          />
+          <span
+            data-native="Text" class="font-medium text-[12px]" :style="theme().secondary"
+            text="Webmail origin (optional)"
+          ></span>
+          <TextInput
+            class="px-[10px] py-[8px] rounded-[8px]"
+            :style="theme().field"
+            :value="webmailDraft()"
+            @change="webmailDraft.set($event)"
+          />
+          <div data-native="View" class="flex-row gap-[10px] items-center pt-[4px]">
+            <div
+              data-native="Pressable"
+              class="px-[12px] py-[7px] rounded-[8px]"
+              :style="theme().primary"
+              accessibilityRole="button"
+              @click="saveEndpoints()"
+            >
+              <span
+                data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary"
+                text="Save"
+              ></span>
+            </div>
+            <span
+              :if="saveNote()" data-native="Text" class="text-[12px]"
+              :style="theme().good" :text="saveNote()"
+            ></span>
+          </div>
+        </div>
+      </div>
+
+      <div :if="activePane() === 'interface'" data-native="View" class="flex-col gap-[14px]">
+        <span
+          data-native="Text" class="font-semibold text-[16px]" :style="theme().text"
+          text="Interface &amp; Toolbar"
+        ></span>
+
+        <div data-native="View" class="flex-col gap-[10px] p-[14px] rounded-[12px]" :style="theme().card">
+          <span
+            data-native="Text" class="font-medium text-[12px]" :style="theme().secondary"
+            text="Interface style"
+          ></span>
+          <div data-native="View" class="flex-row flex-wrap gap-[8px]">
+            <div
+              :for="opt in STYLE_OPTIONS"
+              :key="opt.value"
+              data-native="Pressable"
+              class="px-[12px] py-[6px] rounded-[8px]"
+              :style="prefs().style === opt.value ? theme().primary : theme().button"
+              accessibilityRole="button"
+              @click="updateInterface({ style: opt.value })"
+            >
+              <span
+                data-native="Text" class="text-[12px]" :style="prefs().style === opt.value ? theme().onPrimary : theme().text"
+                :text="opt.label"
+              ></span>
+            </div>
+          </div>
+
+          <span
+            data-native="Text" class="font-medium text-[12px]" :style="theme().secondary"
+            text="Pane material"
+          ></span>
+          <div data-native="View" class="flex-row flex-wrap gap-[8px]">
+            <div
+              :for="opt in PANE_OPTIONS"
+              :key="opt.value"
+              data-native="Pressable"
+              class="px-[12px] py-[6px] rounded-[8px]"
+              :style="prefs().paneMaterial === opt.value ? theme().primary : theme().button"
+              accessibilityRole="button"
+              @click="updateInterface({ paneMaterial: opt.value })"
+            >
+              <span
+                data-native="Text" class="text-[12px]" :style="prefs().paneMaterial === opt.value ? theme().onPrimary : theme().text"
+                :text="opt.label"
+              ></span>
+            </div>
+          </div>
+
+          <span
+            data-native="Text" class="font-medium text-[12px]" :style="theme().secondary"
+            text="Toolbar position"
+          ></span>
+          <div data-native="View" class="flex-row flex-wrap gap-[8px]">
+            <div
+              :for="opt in LAYOUT_OPTIONS"
+              :key="opt.value"
+              data-native="Pressable"
+              class="px-[12px] py-[6px] rounded-[8px]"
+              :style="prefs().layout === opt.value ? theme().primary : theme().button"
+              accessibilityRole="button"
+              @click="updateInterface({ layout: opt.value })"
+            >
+              <span
+                data-native="Text" class="text-[12px]" :style="prefs().layout === opt.value ? theme().onPrimary : theme().text"
+                :text="opt.label"
+              ></span>
+            </div>
+          </div>
+
+          <span
+            data-native="Text" class="font-medium text-[12px]" :style="theme().secondary"
+            text="Toolbar behavior"
+          ></span>
+          <div data-native="View" class="flex-row flex-wrap gap-[8px]">
+            <div
+              :for="opt in BEHAVIOR_OPTIONS"
+              :key="opt.value"
+              data-native="Pressable"
+              class="px-[12px] py-[6px] rounded-[8px]"
+              :style="prefs().behavior === opt.value ? theme().primary : theme().button"
+              accessibilityRole="button"
+              @click="updateInterface({ behavior: opt.value })"
+            >
+              <span
+                data-native="Text" class="text-[12px]" :style="prefs().behavior === opt.value ? theme().onPrimary : theme().text"
+                :text="opt.label"
+              ></span>
+            </div>
+          </div>
+
+          <span
+            data-native="Text" class="font-medium text-[12px]" :style="theme().secondary"
+            text="Tab icon coloring"
+          ></span>
+          <div data-native="View" class="flex-row flex-wrap gap-[8px]">
+            <div
+              :for="opt in ICON_COLOR_OPTIONS"
+              :key="opt.value"
+              data-native="Pressable"
+              class="px-[12px] py-[6px] rounded-[8px]"
+              :style="prefs().iconColor === opt.value ? theme().primary : theme().button"
+              accessibilityRole="button"
+              @click="updateInterface({ iconColor: opt.value })"
+            >
+              <span
+                data-native="Text" class="text-[12px]" :style="prefs().iconColor === opt.value ? theme().onPrimary : theme().text"
+                :text="opt.label"
+              ></span>
+            </div>
+          </div>
+
+          <div data-native="View" class="flex-row flex-wrap gap-[8px] pt-[4px]">
+            <div
+              data-native="Pressable"
+              class="px-[12px] py-[6px] rounded-[8px]"
+              :style="tintWindow() ? theme().primary : theme().button"
+              accessibilityRole="button"
+              @click="toggleTint()"
+            >
+              <span
+                data-native="Text" class="text-[12px]" :style="tintWindow() ? theme().onPrimary : theme().text"
+                text="Tint window with theme"
+              ></span>
+            </div>
+            <div
+              data-native="Pressable"
+              class="px-[12px] py-[6px] rounded-[8px]"
+              :style="compactSidebar() ? theme().primary : theme().button"
+              accessibilityRole="button"
+              @click="toggleCompact()"
+            >
+              <span
+                data-native="Text" class="text-[12px]" :style="compactSidebar() ? theme().onPrimary : theme().text"
+                text="Compact sidebar"
+              ></span>
+            </div>
+            <div
+              data-native="Pressable"
+              class="px-[12px] py-[6px] rounded-[8px]"
+              :style="shortcutHintMode() === 'always' ? theme().primary : theme().button"
+              accessibilityRole="button"
+              @click="toggleHints()"
+            >
+              <span
+                data-native="Text" class="text-[12px]" :style="shortcutHintMode() === 'always' ? theme().onPrimary : theme().text"
+                text="Show shortcut hints"
+              ></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div :if="activePane() === 'themes'" data-native="View" class="flex-col gap-[14px]">
+        <span
+          data-native="Text" class="font-semibold text-[16px]" :style="theme().text"
+          text="Appearance &amp; 41 Rex Themes"
+        ></span>
+
+        <div data-native="View" class="flex-row gap-[8px]">
+          <div
+            data-native="Pressable"
+            class="px-[12px] py-[6px] rounded-[8px]"
+            :style="appearanceMode() === 'system' ? theme().primary : theme().button"
+            accessibilityRole="button"
+            @click="chooseAppearance('system')"
+          >
+            <span
+              data-native="Text" class="text-[12px]" :style="appearanceMode() === 'system' ? theme().onPrimary : theme().text"
+              text="Auto"
+            ></span>
+          </div>
+          <div
+            data-native="Pressable"
+            class="px-[12px] py-[6px] rounded-[8px]"
+            :style="appearanceMode() === 'light' ? theme().primary : theme().button"
+            accessibilityRole="button"
+            @click="chooseAppearance('light')"
+          >
+            <span
+              data-native="Text" class="text-[12px]" :style="appearanceMode() === 'light' ? theme().onPrimary : theme().text"
+              text="Light"
+            ></span>
+          </div>
+          <div
+            data-native="Pressable"
+            class="px-[12px] py-[6px] rounded-[8px]"
+            :style="appearanceMode() === 'dark' ? theme().primary : theme().button"
+            accessibilityRole="button"
+            @click="chooseAppearance('dark')"
+          >
+            <span
+              data-native="Text" class="text-[12px]" :style="appearanceMode() === 'dark' ? theme().onPrimary : theme().text"
+              text="Dark"
+            ></span>
+          </div>
+        </div>
+
+        <div data-native="View" class="flex-row flex-wrap gap-[8px]">
+          <div
+            :for="opt in sidebarIconModeOptions"
+            :key="opt.value"
+            data-native="Pressable"
+            class="px-[10px] py-[5px] rounded-[8px]"
+            :style="iconMode() === opt.value ? theme().primary : theme().button"
+            accessibilityRole="button"
+            @click="pickIconMode(opt.value)"
+          >
+            <span
+              data-native="Text" class="text-[11px]" :style="iconMode() === opt.value ? theme().onPrimary : theme().text"
+              :text="opt.label"
+            ></span>
+          </div>
+        </div>
+
+        <span
+          data-native="Text" class="font-semibold text-[13px]" :style="theme().secondary"
+          text="Light Themes (14)"
+        ></span>
+        <div data-native="View" class="flex-row flex-wrap gap-[8px]">
+          <div
+            :for="sw in lightSwatches"
+            :key="sw.id"
+            data-native="Pressable"
+            class="px-[10px] py-[8px] rounded-[8px]"
+            :style="lightId() === sw.id ? theme().selected : theme().card"
+            accessibilityRole="button"
+            @click="pickTheme('light', sw.id)"
+          >
+            <span
+              data-native="Text" class="text-[12px]" :style="theme().text"
+              :text="sw.name"
+            ></span>
+          </div>
+        </div>
+
+        <span
+          data-native="Text" class="font-semibold text-[13px]" :style="theme().secondary"
+          text="Dark Themes (27)"
+        ></span>
+        <div data-native="View" class="flex-row flex-wrap gap-[8px]">
+          <div
+            :for="sw in darkSwatches"
+            :key="sw.id"
+            data-native="Pressable"
+            class="px-[10px] py-[8px] rounded-[8px]"
+            :style="darkId() === sw.id ? theme().selected : theme().card"
+            accessibilityRole="button"
+            @click="pickTheme('dark', sw.id)"
+          >
+            <span
+              data-native="Text" class="text-[12px]" :style="theme().text"
+              :text="sw.name"
+            ></span>
+          </div>
+        </div>
+      </div>
+    </ScrollView>
+  </DesktopPane>
+</DesktopWindow>

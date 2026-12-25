@@ -1,0 +1,573 @@
+<script client>
+import type { DesktopNavItemContent } from '@stacksjs/stx/native/desktop'
+import {
+  copyToClipboard,
+  desktopScheme,
+  getAppVersionLabel,
+  onDesktopCommand,
+  onDesktopMessage,
+  onDesktopScheme,
+  openExternalUrl,
+  openNativeSettingsWindow,
+  setNativeAppearance,
+  setNativeAppMenus,
+} from '../desktop-sync'
+import {
+  desktopTheme,
+  selectedAppearanceMode,
+  selectedCompactSidebar,
+  selectedShortcutHintMode,
+  selectedSidebarIconMode,
+  selectedTheme,
+  selectedTintWindow,
+  sidebarBadge,
+} from './appearance'
+import type { InterfacePrefs } from './interface'
+import {
+  createToolbarController,
+  dressTheme,
+  interfaceCommand,
+  interfacePrefsFromMessage,
+  isHorizontal,
+  loadInterfacePrefs,
+  paneInsets,
+  saveInterfacePrefs,
+  tabIconMode,
+  toolbarStyle,
+  viewMenuItems,
+} from './interface'
+import type { MailHealthSnapshot } from './mail-client'
+import {
+  fetchMailHealth,
+  loadMailOrigin,
+  loadWebmailOrigin,
+  SELF_HOST_SNIPPET,
+} from './mail-client'
+
+const destinations = [
+  { id: 'inbox', label: 'Inbox', key: '1' },
+  { id: 'mailboxes', label: 'Mailboxes', key: '2' },
+  { id: 'domains', label: 'Domains', key: '3' },
+  { id: 'billing', label: 'Billing', key: '4' },
+  { id: 'self-host', label: 'Self-Host', key: '5' },
+] as const
+
+type Section = typeof destinations[number]['id']
+const activeSection = state<Section>('inbox')
+const currentPage = derived(() => destinations.find(item => item.id === activeSection()) ?? destinations[0])
+const sidebarVisible = state(true)
+const systemScheme = state(desktopScheme())
+const appearanceMode = state(selectedAppearanceMode())
+const scheme = derived(() => {
+  const mode = appearanceMode()
+  return mode === 'system' ? systemScheme() : mode
+})
+const lightThemeId = state(selectedTheme('light'))
+const darkThemeId = state(selectedTheme('dark'))
+const themeId = derived(() => (scheme() === 'dark' ? darkThemeId() : lightThemeId()))
+const iconMode = state(selectedSidebarIconMode())
+const shortcutHintMode = state(selectedShortcutHintMode())
+const compactSidebar = state(selectedCompactSidebar())
+const tintWindow = state(selectedTintWindow())
+const prefs = state<InterfacePrefs>(loadInterfacePrefs())
+const theme = derived(() => dressTheme(desktopTheme(scheme(), themeId()), scheme(), {
+  style: prefs().style,
+  paneMaterial: prefs().paneMaterial,
+  tint: tintWindow(),
+}))
+
+const horizontal = derived(() => isHorizontal(prefs().layout))
+const autoHides = derived(() => prefs().behavior !== 'always')
+const toolbarRevealed = state(false)
+const toolbarShown = derived(() => (autoHides() ? toolbarRevealed() : sidebarVisible()))
+const toolbarDocked = derived(() => toolbarShown() && !autoHides())
+const paneStyle = derived(() => ({
+  ...theme().pane,
+  ...paneInsets(toolbarDocked() ? prefs().layout : null),
+}))
+const resolvedToolbarStyle = derived(() => toolbarStyle(theme(), scheme(), prefs()))
+const navItems = derived<DesktopNavItemContent[]>(() => destinations.map((item) => {
+  const selected = activeSection() === item.id
+  const badgeMode = tabIconMode(iconMode(), prefs().iconColor, selected)
+  return {
+    id: item.id,
+    label: item.label,
+    selected,
+    current: selected,
+    badge: prefs().showIcons ? sidebarBadge(item.id, scheme(), themeId(), badgeMode) : null,
+    hint: shortcutHintMode() === 'always' ? `⌘${item.key}` : undefined,
+    compact: compactSidebar(),
+    fill: prefs().fillTabs,
+  }
+}))
+
+const mailOrigin = state(loadMailOrigin())
+const webmailOrigin = state(loadWebmailOrigin())
+const health = state<MailHealthSnapshot | null>(null)
+const loadingHealth = state(false)
+const copyStatus = state('')
+const versionLabel = getAppVersionLabel()
+
+const toolbarController = createToolbarController({
+  prefs,
+  shown: toolbarShown,
+  setShown: (shown: boolean) => {
+    if (autoHides())
+      toolbarRevealed.set(shown)
+    else
+      sidebarVisible.set(shown)
+  },
+})
+
+async function refreshHealth(): Promise<void> {
+  if (loadingHealth())
+    return
+  loadingHealth.set(true)
+  try {
+    health.set(await fetchMailHealth(mailOrigin()))
+  }
+  finally {
+    loadingHealth.set(false)
+  }
+}
+
+function openSection(id: string): void {
+  const match = destinations.find(d => d.id === id)
+  if (match)
+    activeSection.set(match.id)
+}
+
+function openPath(path: string): void {
+  openExternalUrl(`${mailOrigin()}${path}`)
+}
+
+function openWebmail(): void {
+  const target = webmailOrigin() || `${mailOrigin()}/plans`
+  openExternalUrl(target)
+}
+
+function copySelfHost(): void {
+  if (copyToClipboard(SELF_HOST_SNIPPET))
+    copyStatus.set('Copied install command.')
+}
+
+function syncMenus(): void {
+  setNativeAppMenus([
+    {
+      title: 'View',
+      items: viewMenuItems(prefs()),
+    },
+    {
+      title: 'Go',
+      items: destinations.map(item => ({
+        id: `nav-${item.id}`,
+        label: item.label,
+        shortcut: `cmd+${item.key}`,
+        checked: activeSection() === item.id,
+      })),
+    },
+  ])
+}
+
+onMount(() => {
+  void setNativeAppearance(appearanceMode())
+  syncMenus()
+  void refreshHealth()
+
+  const offScheme = onDesktopScheme(next => systemScheme.set(next))
+  const offCommand = onDesktopCommand((id) => {
+    if (id === 'toggle-toolbar') {
+      toolbarController.toggle()
+      return
+    }
+    if (id === 'reveal-toolbar') {
+      toolbarController.show()
+      return
+    }
+    if (id === 'open-settings') {
+      openNativeSettingsWindow('themes')
+      return
+    }
+    if (id.startsWith('nav-')) {
+      const target = id.slice(4) as Section
+      if (destinations.some(d => d.id === target)) {
+        openSection(target)
+        syncMenus()
+      }
+      return
+    }
+    const change = interfaceCommand(id)
+    if (change) {
+      prefs.set(saveInterfacePrefs(change))
+      syncMenus()
+    }
+  })
+  const offMessage = onDesktopMessage((msg) => {
+    const nextPrefs = interfacePrefsFromMessage(msg)
+    if (nextPrefs) {
+      prefs.set(nextPrefs)
+      syncMenus()
+      return
+    }
+    if (msg.type === 'mail:appearance') {
+      appearanceMode.set(selectedAppearanceMode())
+      lightThemeId.set(selectedTheme('light'))
+      darkThemeId.set(selectedTheme('dark'))
+      iconMode.set(selectedSidebarIconMode())
+      shortcutHintMode.set(selectedShortcutHintMode())
+      compactSidebar.set(selectedCompactSidebar())
+      tintWindow.set(selectedTintWindow())
+      void setNativeAppearance(appearanceMode())
+      return
+    }
+    if (msg.type === 'mail:connection') {
+      mailOrigin.set(loadMailOrigin())
+      webmailOrigin.set(loadWebmailOrigin())
+      void refreshHealth()
+    }
+  })
+
+  onDestroy(() => {
+    offScheme()
+    offCommand()
+    offMessage()
+    toolbarController.dispose()
+  })
+})
+</script>
+
+<DesktopWindow :style="theme().canvas">
+  <div
+    :if="toolbarShown() && !horizontal()"
+    data-native="View"
+    class="flex-col justify-between px-[10px] py-[12px] w-[240px]"
+    :style="resolvedToolbarStyle()"
+  >
+    <div data-native="View" class="flex-col gap-[6px] pt-[34px]">
+      <span
+        data-native="Text"
+        class="pb-[4px] px-[10px] font-semibold text-[11px]"
+        :style="theme().caption"
+        text="MAIL"
+      ></span>
+      <DesktopNavItem
+        :for="row in navItems()"
+        :key="row.id"
+        :item="row"
+        :theme="theme()"
+        @select="openSection(row.id)"
+      />
+    </div>
+    <div data-native="View" class="flex-col gap-[6px] pt-[8px]">
+      <Divider :style="theme().line" />
+      <div
+        data-native="Pressable"
+        class="flex-row items-center justify-between px-[10px] h-[30px] rounded-[8px]"
+        :style="theme().plain"
+        accessibilityRole="button"
+        accessibilityLabel="Open Mail Settings"
+        @click="openNativeSettingsWindow('themes')"
+      >
+        <span
+          data-native="Text" class="text-[12px]" :style="theme().sidebarText"
+          text="Appearance &amp; Settings"
+        ></span>
+        <span
+          data-native="Text" class="text-[11px]" :style="theme().caption"
+          text="⌘,"
+        ></span>
+      </div>
+      <span
+        data-native="Text"
+        class="px-[10px] text-[11px]"
+        :style="theme().caption"
+        :text="'Mail ' + versionLabel"
+      ></span>
+    </div>
+  </div>
+
+  <DesktopTopbar
+    :if="toolbarShown() && horizontal()"
+    :style="resolvedToolbarStyle()"
+  >
+    <DesktopNavItem
+      :for="row in navItems()"
+      :key="row.id"
+      variant="tab"
+      :item="row"
+      :theme="theme()"
+      @select="openSection(row.id)"
+    />
+  </DesktopTopbar>
+
+  <DesktopPane :style="paneStyle()">
+    <div
+      data-native="View"
+      class="flex-row items-center justify-between px-[20px] py-[14px]"
+    >
+      <div data-native="View" class="flex-col gap-[2px]">
+        <span
+          data-native="Text"
+          class="font-semibold text-[18px]"
+          :style="theme().text"
+          :text="currentPage().label"
+        ></span>
+        <span
+          data-native="Text"
+          class="text-[12px]"
+          :style="theme().secondary"
+          :text="mailOrigin()"
+        ></span>
+      </div>
+      <div data-native="View" class="flex-row gap-[8px] items-center">
+        <div
+          data-native="Pressable"
+          class="px-[12px] py-[6px] rounded-[8px]"
+          :style="theme().button"
+          accessibilityRole="button"
+          accessibilityLabel="Refresh server health"
+          @click="refreshHealth()"
+        >
+          <span
+            data-native="Text"
+            class="font-medium text-[12px]"
+            :style="theme().text"
+            :text="loadingHealth() ? 'Checking…' : 'Refresh'"
+          ></span>
+        </div>
+        <div
+          data-native="Pressable"
+          class="px-[12px] py-[6px] rounded-[8px]"
+          :style="theme().primary"
+          accessibilityRole="button"
+          accessibilityLabel="Open webmail"
+          @click="openWebmail()"
+        >
+          <span
+            data-native="Text"
+            class="font-medium text-[12px]"
+            :style="theme().onPrimary"
+            text="Open Webmail"
+          ></span>
+        </div>
+      </div>
+    </div>
+
+    <Divider :style="theme().line" />
+
+    <ScrollView class="flex-1 px-[20px] py-[16px]">
+      <div :if="activeSection() === 'inbox'" data-native="View" class="flex-col gap-[14px]">
+        <div data-native="View" class="flex-col gap-[8px] p-[16px] rounded-[12px]" :style="theme().card">
+          <span
+            data-native="Text" class="font-semibold text-[14px]" :style="theme().text"
+            text="Service status"
+          ></span>
+          <span
+            data-native="Text"
+            class="text-[13px]"
+            :style="theme().secondary"
+            :text="health() ? (health()?.statusText + ' · checked at ' + health()?.checkedAt) : 'Checking Mail server health…'"
+          ></span>
+          <span
+            :if="health()?.error"
+            data-native="Text"
+            class="text-[12px]"
+            :style="theme().alert"
+            :text="health()?.error"
+          ></span>
+        </div>
+        <div data-native="View" class="flex-col gap-[8px] p-[16px] rounded-[12px]" :style="theme().card">
+          <span
+            data-native="Text" class="font-semibold text-[14px]" :style="theme().text"
+            text="Email &amp; Calendar"
+          ></span>
+          <span
+            data-native="Text"
+            class="text-[13px]"
+            :style="theme().secondary"
+            text="Launch webmail for your domain, check hosting status, or open Themes to customize all 41 Rex palettes."
+          ></span>
+          <div data-native="View" class="flex-row gap-[8px] pt-[6px]">
+            <div
+              data-native="Pressable"
+              class="px-[12px] py-[7px] rounded-[8px]"
+              :style="theme().button"
+              accessibilityRole="button"
+              @click="openPath('/plans')"
+            >
+              <span
+                data-native="Text" class="font-medium text-[12px]" :style="theme().text"
+                text="Hosting options"
+              ></span>
+            </div>
+            <div
+              data-native="Pressable"
+              class="px-[12px] py-[7px] rounded-[8px]"
+              :style="theme().button"
+              accessibilityRole="button"
+              @click="openNativeSettingsWindow('themes')"
+            >
+              <span
+                data-native="Text" class="font-medium text-[12px]" :style="theme().text"
+                text="41 Rex Themes"
+              ></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div :if="activeSection() === 'mailboxes'" data-native="View" class="flex-col gap-[12px]">
+        <div data-native="View" class="flex-col gap-[8px] p-[16px] rounded-[12px]" :style="theme().card">
+          <span
+            data-native="Text" class="font-semibold text-[14px]" :style="theme().text"
+            text="Hosted Mailboxes"
+          ></span>
+          <span
+            data-native="Text"
+            class="text-[13px]"
+            :style="theme().secondary"
+            :text="health()?.signupEnabled ? 'Free hosted signup is open on this server.' : 'Manage personal and team mailboxes from the Mail web console.'"
+          ></span>
+          <div data-native="View" class="flex-row gap-[8px] pt-[6px]">
+            <div
+              data-native="Pressable"
+              class="px-[12px] py-[7px] rounded-[8px]"
+              :style="theme().primary"
+              accessibilityRole="button"
+              @click="openPath('/billing')"
+            >
+              <span
+                data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary"
+                text="Manage Mailboxes"
+              ></span>
+            </div>
+            <div
+              data-native="Pressable"
+              class="px-[12px] py-[7px] rounded-[8px]"
+              :style="theme().button"
+              accessibilityRole="button"
+              @click="openPath('/mailbox-invitations')"
+            >
+              <span
+                data-native="Text" class="font-medium text-[12px]" :style="theme().text"
+                text="Team Invitations"
+              ></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div :if="activeSection() === 'domains'" data-native="View" class="flex-col gap-[12px]">
+        <div data-native="View" class="flex-col gap-[8px] p-[16px] rounded-[12px]" :style="theme().card">
+          <span
+            data-native="Text" class="font-semibold text-[14px]" :style="theme().text"
+            text="Custom Domain DNS"
+          ></span>
+          <span
+            data-native="Text"
+            class="text-[13px]"
+            :style="theme().secondary"
+            text="Verify ownership TXT records, inspect MX, SPF, DKIM, and DMARC status, and manage domain transfers."
+          ></span>
+          <div data-native="View" class="flex-row gap-[8px] pt-[6px]">
+            <div
+              data-native="Pressable"
+              class="px-[12px] py-[7px] rounded-[8px]"
+              :style="theme().primary"
+              accessibilityRole="button"
+              @click="openPath('/domains')"
+            >
+              <span
+                data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary"
+                text="Open Domain Setup"
+              ></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div :if="activeSection() === 'billing'" data-native="View" class="flex-col gap-[12px]">
+        <div data-native="View" class="flex-col gap-[8px] p-[16px] rounded-[12px]" :style="theme().card">
+          <span
+            data-native="Text" class="font-semibold text-[14px]" :style="theme().text"
+            text="Subscriptions &amp; Seats"
+          ></span>
+          <span
+            data-native="Text"
+            class="text-[13px]"
+            :style="theme().secondary"
+            text="Review mailbox seat counts, Stripe checkout status, and billing portal invoices."
+          ></span>
+          <div data-native="View" class="flex-row gap-[8px] pt-[6px]">
+            <div
+              data-native="Pressable"
+              class="px-[12px] py-[7px] rounded-[8px]"
+              :style="theme().primary"
+              accessibilityRole="button"
+              @click="openPath('/billing')"
+            >
+              <span
+                data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary"
+                text="Open Billing"
+              ></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div :if="activeSection() === 'self-host'" data-native="View" class="flex-col gap-[12px]">
+        <div data-native="View" class="flex-col gap-[8px] p-[16px] rounded-[12px]" :style="theme().card">
+          <span
+            data-native="Text" class="font-semibold text-[14px]" :style="theme().text"
+            text="Run Mail Locally"
+          ></span>
+          <span
+            data-native="Text"
+            class="text-[13px]"
+            :style="theme().secondary"
+            text="Install the pinned @stacksjs/mail binary and test local SMTP and webmail delivery before cutting over MX records."
+          ></span>
+          <div data-native="View" class="p-[10px] rounded-[8px]" :style="theme().field">
+            <span
+              data-native="Text" class="font-mono text-[12px]" :style="theme().text"
+              :text="SELF_HOST_SNIPPET"
+            ></span>
+          </div>
+          <div data-native="View" class="flex-row gap-[8px] items-center pt-[4px]">
+            <div
+              data-native="Pressable"
+              class="px-[12px] py-[7px] rounded-[8px]"
+              :style="theme().primary"
+              accessibilityRole="button"
+              @click="copySelfHost()"
+            >
+              <span
+                data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary"
+                text="Copy Install Command"
+              ></span>
+            </div>
+            <div
+              data-native="Pressable"
+              class="px-[12px] py-[7px] rounded-[8px]"
+              :style="theme().button"
+              accessibilityRole="button"
+              @click="openPath('/self-host')"
+            >
+              <span
+                data-native="Text" class="font-medium text-[12px]" :style="theme().text"
+                text="Read Guide"
+              ></span>
+            </div>
+            <span
+              :if="copyStatus()"
+              data-native="Text"
+              class="text-[12px]"
+              :style="theme().good"
+              :text="copyStatus()"
+            ></span>
+          </div>
+        </div>
+      </div>
+    </ScrollView>
+  </DesktopPane>
+</DesktopWindow>
