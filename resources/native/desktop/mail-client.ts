@@ -30,6 +30,7 @@ export interface DesktopMailAccount {
   name: string
   email: string
   username: string
+  authMode?: 'password' | 'xoauth2'
   provider: string
   imapHost?: string
   imapPort?: number
@@ -220,6 +221,7 @@ export interface DesktopPaperTrailItem {
 export interface DesktopMailDraft {
   id: string
   accountId: string
+  fromAlias?: string
   toText: string
   ccText: string
   bccText: string
@@ -227,6 +229,7 @@ export interface DesktopMailDraft {
   body: string
   inReplyTo: string
   references: string
+  attachmentPaths?: string[]
   updatedAt: string
 }
 
@@ -1235,6 +1238,20 @@ export async function removeDesktopAccount(id: string): Promise<{ ok: boolean }>
   return agentRequest(`/api/desktop/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
+export async function startOAuthSignIn(input: {
+  provider: 'gmail' | 'outlook'
+  clientId: string
+  clientSecret?: string
+  emailHint?: string
+  label?: string
+}): Promise<{ ok: boolean, authorizeUrl: string, state: string, redirectUri: string }> {
+  return agentRequest('/api/desktop/oauth/start', { method: 'POST', body: JSON.stringify(input) })
+}
+
+export async function triggerProactiveAutoDrafts(limit = 3): Promise<{ ok: boolean, drafted: number, threadKeys: string[] }> {
+  return agentRequest('/api/desktop/ai/proactive-drafts/run', { method: 'POST', body: JSON.stringify({ limit }) })
+}
+
 export async function fetchDesktopDrafts(): Promise<{ ok: boolean, drafts: DesktopMailDraft[] }> {
   return agentRequest('/api/desktop/drafts')
 }
@@ -1242,6 +1259,7 @@ export async function fetchDesktopDrafts(): Promise<{ ok: boolean, drafts: Deskt
 export async function saveDesktopDraft(input: {
   id?: string
   accountId: string
+  fromAlias?: string
   to: string
   cc?: string
   bcc?: string
@@ -1249,6 +1267,7 @@ export async function saveDesktopDraft(input: {
   body: string
   inReplyTo?: string
   references?: string
+  attachmentPaths?: string[]
 }): Promise<{ ok: boolean, draft: DesktopMailDraft, draftCount: number }> {
   return agentRequest('/api/desktop/drafts', { method: 'POST', body: JSON.stringify(input) })
 }

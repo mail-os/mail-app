@@ -80,10 +80,12 @@ import {
   saveSnippet,
   saveWebmailOrigin,
   saveWorkspacePreferences,
+  startOAuthSignIn,
   syncDesktopAccounts,
   testDesktopAccount,
   toggleGatekeeper,
   toggleMcpServer,
+  triggerProactiveAutoDrafts,
 } from './mail-client'
 
 const panes = [
@@ -289,6 +291,46 @@ async function flipMcpServer(): Promise<void> {
 }
 
 const meetingUrlDraft = state('')
+const oauthProvider = state<'gmail' | 'outlook'>('gmail')
+const oauthClientId = state('')
+const oauthClientSecret = state('')
+const oauthEmailHint = state('')
+const oauthRunning = state(false)
+
+async function runOAuthBrowserSignIn(): Promise<void> {
+  if (!oauthClientId().trim() || oauthRunning()) {
+    accountNote.set('Enter your OAuth Client ID first (Google Cloud or Microsoft Entra desktop client).')
+    return
+  }
+  oauthRunning.set(true)
+  accountNote.set(`Opening ${oauthProvider() === 'gmail' ? 'Google' : 'Microsoft'} OAuth2 PKCE sign-in in your browser...`)
+  try {
+    const res = await startOAuthSignIn({
+      provider: oauthProvider(),
+      clientId: oauthClientId().trim(),
+      clientSecret: oauthClientSecret().trim() || undefined,
+      emailHint: oauthEmailHint().trim() || undefined,
+    })
+    accountNote.set(`Sign-in opened (callback: ${res.redirectUri}). Complete login in browser - Mail will sync automatically.`)
+  }
+  catch (err) {
+    accountNote.set(err instanceof Error ? err.message : 'OAuth2 sign-in failed to start.')
+  }
+  finally {
+    oauthRunning.set(false)
+  }
+}
+
+async function runProactiveAutoDraftsNow(): Promise<void> {
+  aiNote.set('Generating proactive replies for unread priority mail...')
+  try {
+    const res = await triggerProactiveAutoDrafts(3)
+    aiNote.set(res.drafted > 0 ? `Prepared ${res.drafted} proactive reply draft${res.drafted === 1 ? '' : 's'}!` : 'No new unread priority emails needed auto-drafting (enable Proactive Auto-Drafts first).')
+  }
+  catch (err) {
+    aiNote.set(err instanceof Error ? err.message : 'Proactive auto-draft failed.')
+  }
+}
 
 async function runExportBackup(): Promise<void> {
   try {
@@ -733,6 +775,7 @@ onMount(() => {
                 <div data-native="View" class="shrink-0 h-[9px] w-[9px] rounded-full" :style="{ backgroundColor: acc.color }"></div>
                 <span data-native="Text" class="font-semibold text-[13px]" :style="theme().text" :text="acc.label + ' · ' + acc.email"></span>
                 <span data-native="Text" class="px-[6px] py-[1px] text-[10.5px] rounded-full" :style="theme().button" :text="acc.workspace"></span>
+                <span :if="acc.authMode === 'xoauth2'" data-native="Text" class="px-[6px] py-[1px] font-mono text-[10px] rounded-full" :style="theme().selected" text="XOAUTH2"></span>
               </div>
               <span data-native="Text" class="text-[11px]" :style="acc.syncOk ? theme().good : theme().alert" :text="acc.sendOnly ? 'Send-only' : (acc.syncOk ? (acc.inboxUnread + ' unread') : 'Auth check needed')"></span>
             </div>
@@ -801,6 +844,29 @@ onMount(() => {
           <div data-native="View" class="flex-row justify-end pt-[2px]">
             <div data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="theme().primary" @click="submitNewAccount()">
               <span data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary" :text="addingAccount() ? 'Connecting...' : 'Add &amp; Sync'"></span>
+            </div>
+          </div>
+        </div>
+
+        <div data-native="View" class="flex-col gap-[8px] p-[14px] rounded-[12px]" :style="theme().card">
+          <span data-native="Text" class="font-semibold text-[13px]" :style="theme().text" text="Sign in with Google / Microsoft (OAuth2 PKCE + Auto-Refresh)"></span>
+          <span data-native="Text" class="text-[11px]" :style="theme().secondary" text="Uses RFC 7636 PKCE loopback callback (http://127.0.0.1:47911/api/desktop/oauth/callback) and seals refresh tokens in macOS Keychain."></span>
+          <div data-native="View" class="flex-row gap-[6px]">
+            <div data-native="Pressable" class="px-[10px] py-[5px] rounded-[7px]" :style="oauthProvider() === 'gmail' ? theme().primary : theme().button" @click="oauthProvider.set('gmail')">
+              <span data-native="Text" class="text-[11.5px]" :style="oauthProvider() === 'gmail' ? theme().onPrimary : theme().text" text="Gmail / Google Workspace"></span>
+            </div>
+            <div data-native="Pressable" class="px-[10px] py-[5px] rounded-[7px]" :style="oauthProvider() === 'outlook' ? theme().primary : theme().button" @click="oauthProvider.set('outlook')">
+              <span data-native="Text" class="text-[11.5px]" :style="oauthProvider() === 'outlook' ? theme().onPrimary : theme().text" text="Outlook / Microsoft 365"></span>
+            </div>
+          </div>
+          <TextInput :bordered="false" class="px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="OAuth Client ID" :value="oauthClientId()" @input="oauthClientId.set(readEventText($event))" />
+          <div data-native="View" class="flex-row gap-[8px]">
+            <TextInput :bordered="false" class="flex-1 px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Client Secret (optional for PKCE desktop)" :value="oauthClientSecret()" @input="oauthClientSecret.set(readEventText($event))" />
+            <TextInput :bordered="false" class="flex-1 px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Email hint (e.g. you@gmail.com)" :value="oauthEmailHint()" @input="oauthEmailHint.set(readEventText($event))" />
+          </div>
+          <div data-native="View" class="flex-row justify-end pt-[2px]">
+            <div data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="theme().primary" @click="runOAuthBrowserSignIn()">
+              <span data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary" :text="oauthRunning() ? 'Opening Browser...' : 'Sign in via Browser (PKCE)'"></span>
             </div>
           </div>
         </div>
@@ -971,7 +1037,10 @@ onMount(() => {
             </div>
           </div>
 
-          <div data-native="View" class="flex-row justify-end">
+          <div data-native="View" class="flex-row gap-[8px] justify-end">
+            <div data-native="Pressable" class="px-[11px] py-[6px] rounded-[8px]" :style="theme().button" @click="runProactiveAutoDraftsNow()">
+              <span data-native="Text" class="font-medium text-[11.5px]" :style="theme().link" text="Draft Unread Now"></span>
+            </div>
             <div data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="theme().primary" @click="saveAiSettings()">
               <span data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary" text="Save AI Settings"></span>
             </div>

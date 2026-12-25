@@ -147,6 +147,7 @@ import {
   queueScheduledEmail,
   quickLookAttachment,
   readEventText,
+  resolveDeepLink,
   retryScheduledEmail,
   rewriteEmailAi,
   saveContactNote,
@@ -208,6 +209,7 @@ interface PendingOutgoing {
   inReplyTo?: string
   references?: string
   attachmentPaths?: string[]
+  attachmentFiles?: DesktopPickedFile[]
   draftId?: string
   followUpAtMs?: number
   archiveAfter?: boolean
@@ -362,6 +364,7 @@ const threadNoteDraft = state('')
 const aiSummary = state<DesktopThreadSummary | null>(null)
 const aiSummaryExpanded = state(false)
 const aiInstantReplies = state<string[]>([])
+const aiAutoDraft = state('')
 const aiLoading = state(false)
 
 // Contact Insights Sidebar (⌘.)
@@ -546,6 +549,17 @@ const paletteCommands = derived<PaletteCommand[]>(() => {
   const list: PaletteCommand[] = []
   const msg = selectedMessage()
   const liveSnooze = paletteSnoozePreview()
+  const rawPaletteQ = paletteQuery().trim()
+
+  if (/^(?:mailto:|mailos:\/\/)/i.test(rawPaletteQ)) {
+    list.push({
+      id: 'ctx-open-deep-link',
+      title: `Open Deep Link: ${rawPaletteQ.slice(0, 48)}`,
+      subtitle: 'Jump to referenced conversation or compose mailto: message',
+      shortcut: 'Return',
+      run: () => void handleIncomingDeepLink(rawPaletteQ),
+    })
+  }
 
   if (msg && liveSnooze) {
     list.push({
@@ -611,6 +625,8 @@ const paletteCommands = derived<PaletteCommand[]>(() => {
   const q = paletteQuery().trim().toLowerCase()
   if (!q)
     return list.slice(0, 14)
+  if (/^(?:mailto:|mailos:\/\/)/i.test(q))
+    return list.slice(0, 4)
   if (liveSnooze && q.startsWith('snooze '))
     return list.slice(0, 8)
   return list
@@ -909,6 +925,7 @@ async function openMessage(msg: DesktopMailMessage): Promise<void> {
   aiSummary.set(null)
   aiSummaryExpanded.set(false)
   aiInstantReplies.set([])
+  aiAutoDraft.set('')
   calendarConflicts.set([])
   phishingAlert.set(null)
   readingTimeMin.set(0)
@@ -941,6 +958,8 @@ async function openMessage(msg: DesktopMailMessage): Promise<void> {
     messageReceipt.set(res.receipt ?? null)
     if (res.ai?.summary)
       aiSummary.set(res.ai.summary)
+    if (res.ai?.autoDraft)
+      aiAutoDraft.set(res.ai.autoDraft)
     if (res.ai?.instantReplies?.length)
       aiInstantReplies.set(res.ai.instantReplies)
     else
@@ -988,6 +1007,51 @@ async function refreshAiSummary(): Promise<void> {
   }
   finally {
     aiLoading.set(false)
+  }
+}
+
+function openReadyAutoDraft(): void {
+  const msg = selectedMessage()
+  const body = aiAutoDraft().trim()
+  if (!msg || !body)
+    return
+  const subject = /^re:/i.test(msg.subject) ? msg.subject : `Re: ${msg.subject}`
+  openCompose({
+    accountId: msg.accountId,
+    to: msg.fromEmail,
+    subject,
+    body: `${body}${signatureForAccount(msg.accountId)}`,
+    inReplyTo: msg.messageId,
+    references: [msg.references, msg.messageId].filter(Boolean).join(' '),
+  })
+}
+
+async function handleIncomingDeepLink(rawUrl: string): Promise<void> {
+  const trimmed = rawUrl.trim()
+  if (!trimmed)
+    return
+  try {
+    const res = await resolveDeepLink(trimmed)
+    if (res.kind === 'compose') {
+      openCompose({
+        to: res.to || '',
+        cc: res.cc || '',
+        bcc: res.bcc || '',
+        subject: res.subject || '',
+        body: res.body || '',
+      })
+      showToast(`Opened mailto: compose for ${res.to || 'new message'}`)
+    }
+    else if (res.kind === 'message' && res.message) {
+      activeSection.set('inbox')
+      activeCustomFolder.set('')
+      activeLabelId.set('')
+      await openMessage(res.message)
+      showToast(`Opened thread: ${res.message.subject}`)
+    }
+  }
+  catch (err) {
+    showToast(err instanceof Error ? err.message : 'Could not open deep link.')
   }
 }
 
@@ -2016,6 +2080,7 @@ function signatureForAccount(accountId: string): string {
 function openCompose(preset?: {
   draftId?: string
   accountId?: string
+  fromAlias?: string
   to?: string
   cc?: string
   bcc?: string
@@ -2023,6 +2088,7 @@ function openCompose(preset?: {
   body?: string
   inReplyTo?: string
   references?: string
+  attachments?: DesktopPickedFile[]
 }): void {
   const preferred = preset?.accountId
     || (activeAccountId() !== 'all' ? activeAccountId() : '')
@@ -2030,7 +2096,7 @@ function openCompose(preset?: {
     || ''
   composeDraftId.set(preset?.draftId ?? '')
   composeAccountId.set(preferred)
-  composeFromAlias.set('')
+  composeFromAlias.set(preset?.fromAlias ?? '')
   composeTo.set(preset?.to ?? '')
   composeCc.set(preset?.cc ?? '')
   composeBcc.set(preset?.bcc ?? '')
@@ -2041,7 +2107,7 @@ function openCompose(preset?: {
   composeGhostText.set('')
   composeInReplyTo.set(preset?.inReplyTo ?? '')
   composeReferences.set(preset?.references ?? '')
-  composeAttachments.set([])
+  composeAttachments.set(preset?.attachments ?? [])
   contactSuggestions.set([])
   showSnippetPicker.set(false)
   showAiComposeBar.set(false)
@@ -2152,6 +2218,7 @@ function onComposeBodyChanged(next: string): void {
           const res = await saveDesktopDraft({
             id: composeDraftId() || undefined,
             accountId: composeAccountId(),
+            fromAlias: composeFromAlias() || undefined,
             to: composeTo(),
             cc: composeCc(),
             bcc: composeBcc(),
@@ -2159,6 +2226,7 @@ function onComposeBodyChanged(next: string): void {
             body: composeBody(),
             inReplyTo: composeInReplyTo(),
             references: composeReferences(),
+            attachmentPaths: composeAttachments().map(f => f.path),
           })
           composeDraftId.set(res.draft.id)
           draftCount.set(res.draftCount)
@@ -2278,9 +2346,16 @@ function removeComposeAttachment(path: string): void {
 }
 
 function openDraftInCompose(draft: DesktopMailDraft): void {
+  const restoredFiles: DesktopPickedFile[] = (draft.attachmentPaths ?? []).map(p => ({
+    path: p,
+    filename: p.split('/').pop() || p,
+    contentType: 'application/octet-stream',
+    size: 0,
+  }))
   openCompose({
     draftId: draft.id,
     accountId: draft.accountId,
+    fromAlias: draft.fromAlias || '',
     to: draft.toText,
     cc: draft.ccText,
     bcc: draft.bccText,
@@ -2288,11 +2363,12 @@ function openDraftInCompose(draft: DesktopMailDraft): void {
     body: draft.body,
     inReplyTo: draft.inReplyTo,
     references: draft.references,
+    attachments: restoredFiles,
   })
 }
 
 async function saveCurrentDraft(closeAfter = true): Promise<void> {
-  const hasContent = Boolean(composeTo().trim() || composeSubject().trim() || composeBody().trim())
+  const hasContent = Boolean(composeTo().trim() || composeSubject().trim() || composeBody().trim() || composeAttachments().length > 0)
   if (!hasContent) {
     if (closeAfter)
       composeOpen.set(false)
@@ -2302,6 +2378,7 @@ async function saveCurrentDraft(closeAfter = true): Promise<void> {
     const res = await saveDesktopDraft({
       id: composeDraftId() || undefined,
       accountId: composeAccountId(),
+      fromAlias: composeFromAlias() || undefined,
       to: composeTo(),
       cc: composeCc(),
       bcc: composeBcc(),
@@ -2309,6 +2386,7 @@ async function saveCurrentDraft(closeAfter = true): Promise<void> {
       body: composeBody(),
       inReplyTo: composeInReplyTo(),
       references: composeReferences(),
+      attachmentPaths: composeAttachments().map(f => f.path),
     })
     composeDraftId.set(res.draft.id)
     draftCount.set(res.draftCount)
@@ -2351,22 +2429,14 @@ async function loadScheduled(): Promise<void> {
   catch {}
 }
 
-async function scheduleCompose(preset: 'hour' | 'tomorrow_morning' | 'custom'): Promise<void> {
+async function scheduleComposeAt(sendAtMs: number): Promise<void> {
   if (!composeTo().trim()) {
     showToast('Enter at least one recipient in To.')
     return
   }
-  let sendAtMs: number | null = null
-  if (preset === 'custom') {
-    const parsed = await parseNaturalDateRemote(composeScheduleInput())
-    sendAtMs = parsed.dateMs
-    if (!sendAtMs || sendAtMs <= Date.now()) {
-      showToast('Enter a future time like "tomorrow 8am" or "fri 2pm".')
-      return
-    }
-  }
-  else {
-    sendAtMs = computeSchedulePresetMs(preset)
+  if (!Number.isFinite(sendAtMs) || sendAtMs <= Date.now()) {
+    showToast('Choose a future time to schedule this email.')
+    return
   }
   try {
     const res = await queueScheduledEmail({
@@ -2390,6 +2460,26 @@ async function scheduleCompose(preset: 'hour' | 'tomorrow_morning' | 'custom'): 
   catch (err) {
     showToast(err instanceof Error ? err.message : 'Could not schedule email.')
   }
+}
+
+async function scheduleCompose(preset: 'hour' | 'tomorrow_morning' | 'custom'): Promise<void> {
+  if (!composeTo().trim()) {
+    showToast('Enter at least one recipient in To.')
+    return
+  }
+  let sendAtMs: number | null = null
+  if (preset === 'custom') {
+    const parsed = await parseNaturalDateRemote(composeScheduleInput())
+    sendAtMs = parsed.dateMs
+    if (!sendAtMs || sendAtMs <= Date.now()) {
+      showToast('Enter a future time like "tomorrow 8am" or "fri 2pm".')
+      return
+    }
+  }
+  else {
+    sendAtMs = computeSchedulePresetMs(preset)
+  }
+  await scheduleComposeAt(sendAtMs)
 }
 
 async function removeScheduled(id: string): Promise<void> {
@@ -2542,6 +2632,7 @@ function undoPendingSend(): void {
     openCompose({
       draftId: queued.draftId,
       accountId: queued.accountId,
+      fromAlias: queued.fromAlias,
       to: queued.to,
       cc: queued.cc,
       bcc: queued.bcc,
@@ -2549,6 +2640,7 @@ function undoPendingSend(): void {
       body: queued.text,
       inReplyTo: queued.inReplyTo,
       references: queued.references,
+      attachments: queued.attachmentFiles,
     })
   }
   showToast('Send cancelled - message restored')
@@ -2561,6 +2653,7 @@ function submitCompose(archiveAfter = false): void {
   }
   const followDays = composeFollowUpDays()
   const followUpAtMs = followDays > 0 ? Date.now() + followDays * 86_400_000 : undefined
+  const attached = [...composeAttachments()]
   const outgoing: PendingOutgoing = {
     accountId: composeAccountId(),
     fromAlias: composeFromAlias() || undefined,
@@ -2571,7 +2664,8 @@ function submitCompose(archiveAfter = false): void {
     text: composeBody(),
     inReplyTo: composeInReplyTo() || undefined,
     references: composeReferences() || undefined,
-    attachmentPaths: composeAttachments().map(f => f.path),
+    attachmentPaths: attached.map(f => f.path),
+    attachmentFiles: attached,
     draftId: composeDraftId() || undefined,
     followUpAtMs,
     archiveAfter,
@@ -3008,6 +3102,11 @@ onMount(() => {
       const count = Number(data?.count ?? 1)
       showToast(`${count} follow-up reminder${count === 1 ? '' : 's'} due in Mail Home`)
     }
+    else if (event === 'mail:auto-draft-ready') {
+      const sel = selectedMessage()
+      if (sel && sel.threadKey === data?.threadKey)
+        void openMessage(sel)
+    }
   })
 
   const offGlobalHotkey = registerGlobalShortcut('alt+shift+m', () => openCompose())
@@ -3105,9 +3204,14 @@ onMount(() => {
       webmailOrigin.set(loadWebmailOrigin())
       void refreshHealth()
     }
+    else if (msg.type === 'mail:open-url' && typeof msg.url === 'string') {
+      void handleIncomingDeepLink(msg.url)
+    }
   })
 
   onDestroy(() => {
+    if (pendingSend())
+      flushPendingSendNow()
     if (stopSyncPoll)
       stopSyncPoll()
     if (cancelUndoTick)
@@ -3314,6 +3418,9 @@ onMount(() => {
         <div data-native="View" class="flex-row gap-[8px] items-center">
           <span data-native="Text" class="font-semibold text-[16px]" :style="theme().text" :text="activeCustomFolder() || currentPage().label"></span>
           <span :if="focusMode()" data-native="Text" class="px-[7px] py-[2px] font-semibold text-[10px] rounded-full" :style="theme().selected" text="Focus ON"></span>
+          <Pressable :if="activeLabelId()" class="flex-row gap-[4px] items-center px-[8px] py-[2px] rounded-full" :style="theme().selected" @click="selectLabelFilter(activeLabelId())">
+            <Text class="font-medium text-[10.5px]" :style="theme().link" text="Clear Label ×" />
+          </Pressable>
         </div>
         <span
           data-native="Text"
@@ -4064,6 +4171,20 @@ onMount(() => {
                   </View>
                 </View>
 
+                <!-- Proactive Ready AI Auto-Draft Banner -->
+                <View :if="aiAutoDraft()" class="flex-row gap-[8px] items-center justify-between px-[13px] py-[9px] rounded-[11px]" :style="theme().selected">
+                  <View class="flex-1 flex-col gap-[2px] min-w-0">
+                    <View class="flex-row gap-[5px] items-center">
+                      <Icon symbol="sparkles" class="h-[11px] w-[11px]" :style="theme().link" />
+                      <Text class="font-semibold text-[11.5px]" :style="theme().link" text="Proactive AI Reply Ready" />
+                    </View>
+                    <Text class="text-[11.5px]" :numberOfLines="2" :style="theme().text" :text="aiAutoDraft()" />
+                  </View>
+                  <Pressable class="shrink-0 px-[10px] py-[5px] rounded-[7px]" :style="theme().primary" @click="openReadyAutoDraft()">
+                    <Text class="font-semibold text-[11px]" :style="theme().onPrimary" text="Review &amp; Send" />
+                  </Pressable>
+                </View>
+
                 <!-- AI Thread Summary Card -->
                 <View :if="aiSummary()" class="flex-col gap-[5px] px-[13px] py-[10px] rounded-[11px]" :style="theme().card">
                   <View class="flex-row gap-[8px] items-center justify-between">
@@ -4170,6 +4291,13 @@ onMount(() => {
                         <Pressable :if="blk.type === 'cta'" class="flex-row gap-[5px] items-center self-start px-[12px] py-[6px] rounded-[8px]" :style="theme().primary" @click="openCleanLink(blk.url)">
                           <Text class="font-semibold text-[11.5px]" :style="theme().onPrimary" :text="blk.label" />
                           <Icon symbol="arrow.up.right" class="h-[10px] w-[10px]" :style="theme().onPrimary" />
+                        </Pressable>
+                        <Pressable :if="blk.type === 'image'" class="flex-row gap-[7px] items-center justify-between px-[11px] py-[7px] rounded-[9px]" :style="theme().field" @click="openCleanLink(blk.url)">
+                          <View class="flex-1 flex-row gap-[6px] items-center min-w-0">
+                            <Icon symbol="photo" class="shrink-0 h-[12px] w-[12px]" :style="theme().link" />
+                            <Text class="flex-1 text-[11.5px]" :numberOfLines="1" :style="theme().text" :text="blk.alt || 'External Image (blocked for tracker privacy)'" />
+                          </View>
+                          <Text class="shrink-0 font-medium text-[10.5px]" :style="theme().link" text="Open Image" />
                         </Pressable>
                       </View>
                     </View>
@@ -5002,7 +5130,7 @@ onMount(() => {
         <!-- Optimal Send-Time Suggestion (Late Night / Weekend) -->
         <View :if="composeSendTimeHint()?.suggest" class="flex-row gap-[8px] items-center justify-between px-[10px] py-[6px] rounded-[8px]" :style="theme().selected">
           <Text class="text-[11px]" :style="theme().text" :text="composeSendTimeHint()!.label" />
-          <Pressable class="px-[9px] py-[3px] rounded-full" :style="theme().primary" @click="composeScheduleInput.set('tomorrow 8:30am'); scheduleCompose('tomorrow_morning')">
+          <Pressable class="px-[9px] py-[3px] rounded-full" :style="theme().primary" @click="scheduleComposeAt(composeSendTimeHint()!.sendAtMs)">
             <Text class="font-semibold text-[10.5px]" :style="theme().onPrimary" text="Schedule" />
           </Pressable>
         </View>
