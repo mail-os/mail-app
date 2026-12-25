@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import { homedir, tmpdir } from 'node:os'
 import { basename, extname, join } from 'node:path'
 import process from 'node:process'
-import { createSseChannelHub } from '@stacksjs/security'
+import { createSseChannelHub, toSafeCsv } from '@stacksjs/security'
 import type { MailAccountConfig, PublicMailAccount } from './accounts'
 import {
   defaultMailAccountsEnvPath,
@@ -31,12 +31,16 @@ import type { RsvpPartstat } from './calendar-ics'
 import { buildCalendarRsvpIcs, computeAvailableSlots, findInviteConflicts, parseNaturalDate } from './calendar-ics'
 import type { GatekeeperDecision, MessageCategory } from './classifier'
 import {
+  checkAttachmentSizeGuard,
   checkForgottenAttachment,
   checkRecipientGuardrails,
   detectPhishingSignals,
   estimateReadingTimeMin,
+  extractActionItems,
+  extractReceiptSummary,
   inspectAttachmentSafety,
   scanOutgoingTextForSecrets,
+  suggestOptimalSendTime,
 } from './html-blocks'
 import type { FolderRole } from './imap-client'
 import { withImapClient } from './imap-client'
@@ -832,7 +836,107 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         cc: parseRecipientField(body.cc),
         bcc: parseRecipientField(body.bcc),
       })
-      return reply({ ok: true, secrets, forgottenAttachment, ...recipients })
+      const attachmentBytes = Number(body.attachmentBytes || 0)
+      const sizeGuard = checkAttachmentSizeGuard(attachmentBytes)
+      const sendTimeHint = suggestOptimalSendTime()
+      return reply({
+        ok: true,
+        secrets,
+        forgottenAttachment,
+        ...recipients,
+        attachmentTooLarge: sizeGuard.tooLarge,
+        attachmentWarning: sizeGuard.warning,
+        sendTimeHint,
+      })
+    }
+
+    // Labels CRUD & Message Assignment (Superhuman L workflow)
+    if (pathname === '/api/desktop/labels' && request.method === 'GET') {
+      return reply({ ok: true, labels: store.listLabels() })
+    }
+
+    if (pathname === '/api/desktop/labels' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const name = String(body.name || '').trim()
+      if (!name)
+        return reply({ ok: false, error: 'Label name is required.' }, 400)
+      const label = store.saveLabel({
+        id: body.id ? String(body.id) : undefined,
+        name,
+        color: body.color ? String(body.color) : undefined,
+      })
+      return reply({ ok: true, label, labels: store.listLabels() })
+    }
+
+    if (pathname.startsWith('/api/desktop/labels/') && request.method === 'DELETE') {
+      const id = decodeURIComponent(pathname.slice('/api/desktop/labels/'.length))
+      const deleted = store.deleteLabel(id)
+      return reply({ ok: deleted, labels: store.listLabels() }, deleted ? 200 : 404)
+    }
+
+    if (pathname === '/api/desktop/messages/labels' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const accountId = String(body.accountId || '')
+      const folder = String(body.folder || 'INBOX')
+      const uid = Number(body.uid)
+      const labelId = String(body.labelId || '')
+      if (!accountId || !Number.isFinite(uid) || !labelId)
+        return reply({ ok: false, error: 'accountId, uid, and labelId are required.' }, 400)
+      const res = store.toggleMessageLabel(accountId, folder, uid, labelId)
+      return reply({ ok: true, ...res, allLabels: store.listLabels() })
+    }
+
+    // Local-Only Inbox Velocity & Triage Analytics (Zero Telemetry)
+    if (pathname === '/api/desktop/analytics' && request.method === 'GET') {
+      return reply({ ok: true, analytics: store.getInboxAnalytics() })
+    }
+
+    // Paper Trail Structured Receipt Totals & Safe CSV Export (`@stacksjs/security` toSafeCsv)
+    if (pathname === '/api/desktop/paper-trail/summary' && request.method === 'GET') {
+      const accountId = url.searchParams.get('account') || 'all'
+      return reply({ ok: true, ...store.getPaperTrailSummary(accountId) })
+    }
+
+    if (pathname === '/api/desktop/paper-trail/export-csv' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const accountId = String(body.accountId || 'all')
+      const summary = store.getPaperTrailSummary(accountId)
+      const headers = ['Date', 'Merchant', 'Status', 'Currency', 'Amount', 'Invoice #', 'Subject', 'From']
+      const rows = summary.items.map(item => [
+        new Date(item.dateMs).toISOString().slice(0, 10),
+        item.receipt.merchant,
+        item.receipt.status,
+        item.receipt.currency,
+        item.receipt.amount.toFixed(2),
+        item.receipt.invoiceNumber || '',
+        item.subject,
+        item.fromEmail,
+      ])
+      const csv = toSafeCsv(headers, rows)
+      mkdirSync(downloadsDir, { recursive: true })
+      const outPath = uniqueDownloadPath(downloadsDir, `mail-receipts-${new Date().toISOString().slice(0, 7)}.csv`)
+      writeFileSync(outPath, `${csv}\n`, 'utf8')
+      if (process.platform === 'darwin')
+        Bun.spawn(['/usr/bin/open', '-R', outPath], { stdout: 'ignore', stderr: 'ignore' })
+      return reply({ ok: true, count: rows.length, filename: basename(outPath), path: outPath })
+    }
+
+    // Workspace Preferences (Custom Meeting Link for /meet slash command, etc.)
+    if (pathname === '/api/desktop/preferences' && request.method === 'GET') {
+      return reply({
+        ok: true,
+        defaultMeetingUrl: store.getSetting<string>('default_meeting_url', ''),
+      })
+    }
+
+    if (pathname === '/api/desktop/preferences' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      if (body.defaultMeetingUrl !== undefined)
+        store.setSetting('default_meeting_url', String(body.defaultMeetingUrl || '').trim())
+      return reply({
+        ok: true,
+        defaultMeetingUrl: store.getSetting<string>('default_meeting_url', ''),
+      })
     }
 
     // Local Safe Mail MCP Server (`@stacksjs/ai` createMCPServer)
@@ -873,6 +977,23 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       const payload = (body.backup && typeof body.backup === 'object' ? body.backup : body) as Record<string, unknown>
       const summary = store.importPortableBackup(payload)
       return reply({ ok: true, ...summary })
+    }
+
+    if (pathname === '/api/desktop/backup/import-file' && request.method === 'POST') {
+      if (process.platform !== 'darwin')
+        return reply({ ok: false, error: 'File picker requires macOS.' }, 501)
+      const proc = Bun.spawn([
+        '/usr/bin/osascript',
+        '-e',
+        'POSIX path of (choose file with prompt "Choose Mail Setup Backup (.json)" of type {"public.json"})',
+      ], { stdout: 'pipe', stderr: 'ignore' })
+      const picked = (await new Response(proc.stdout).text()).trim()
+      await proc.exited
+      if (!picked || !existsSync(picked))
+        return reply({ ok: false, cancelled: true })
+      const parsed = JSON.parse(readFileSync(picked, 'utf8')) as Record<string, unknown>
+      const summary = store.importPortableBackup(parsed)
+      return reply({ ok: true, filename: basename(picked), ...summary })
     }
 
     // Native macOS Offline Read Aloud (listen to long emails or briefing hands-free!)
@@ -946,6 +1067,8 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       if (!senderEmail)
         return reply({ ok: false, error: 'senderEmail is required.' }, 400)
       const moved = store.sweepSenderMessages(senderEmail, targetRole)
+      if (moved.length > 0)
+        store.recordTriageEvent('sweep', moved.length)
       if (body.alsoBlock)
         store.upsertSenderRule({ senderKey: senderEmail, gatekeeper: 'blocked', autoArchive: true })
       const byAccFolder = new Map<string, { accountId: string, folder: string, targetFolder: string, uids: number[] }>()
@@ -1524,6 +1647,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       const roleParam = (url.searchParams.get('folder') || 'inbox') as FolderRole | 'snoozed' | 'set-aside' | 'feed' | 'paper-trail' | 'all'
       const folderName = url.searchParams.get('folderName') || undefined
       const splitId = url.searchParams.get('split') || undefined
+      const labelId = url.searchParams.get('label') || undefined
       const search = url.searchParams.get('q') || ''
       const unreadOnly = url.searchParams.get('unread') === '1' || url.searchParams.get('unread') === 'true'
       const starredOnly = url.searchParams.get('starred') === '1' || roleParam === 'starred'
@@ -1542,6 +1666,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         role: roleParam,
         folderName,
         splitId,
+        labelId,
         search,
         unreadOnly,
         starredOnly,
@@ -1846,9 +1971,17 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         fromName: cached.fromName,
         fromEmail: cached.fromEmail,
         rawHeaders: cached.rawHeaders,
+        html: cached.bodyHtml,
         authStatus: cached.authStatus,
       })
       const readingTimeMin = estimateReadingTimeMin(cached.bodyText || cached.snippet)
+      const actionItems = extractActionItems(cached.bodyText || cached.snippet || '')
+      const receipt = extractReceiptSummary({
+        subject: cached.subject,
+        fromName: cached.fromName,
+        fromEmail: cached.fromEmail,
+        text: cached.bodyText || cached.snippet || '',
+      })
 
       return reply({
         ok: true,
@@ -1863,6 +1996,8 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         calendarConflicts: conflicts,
         phishing,
         readingTimeMin,
+        actionItems,
+        receipt,
       })
     }
 
@@ -2044,6 +2179,8 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
 
       const targetFolder = customFolder || store.resolveFolderName(accountId, targetRole) || (targetRole === 'archive' ? 'Archive' : targetRole === 'trash' ? 'Trash' : targetRole === 'junk' ? 'Junk' : 'INBOX')
       store.moveCachedMessage(accountId, fromFolder, uid, targetFolder, customFolder ? 'other' : targetRole)
+      if (targetRole === 'archive' || targetRole === 'trash')
+        store.recordTriageEvent(targetRole, 1)
 
       let queued = false
       if (!account.sendOnly && account.password) {

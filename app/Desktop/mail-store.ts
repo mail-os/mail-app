@@ -8,8 +8,8 @@ import type { ParsedCalendarInvite } from './calendar-ics'
 import { parseCalendarInvite } from './calendar-ics'
 import type { GatekeeperDecision, MailRuleDef, MessageCategory, SenderRule, SplitInboxDef } from './classifier'
 import { BUILTIN_SPLITS, classifyMessageCategory, evaluateGatekeeper, extractDomain, matchMailRules, messageMatchesSplit } from './classifier'
-import type { NativeContentBlock, PackageTrackingMatch } from './html-blocks'
-import { buildRichNativeBody } from './html-blocks'
+import type { NativeContentBlock, PackageTrackingMatch, ReceiptSummary } from './html-blocks'
+import { buildRichNativeBody, extractReceiptSummary } from './html-blocks'
 import type { FolderRole, ImapFolder, ImapFullMessage, ImapMessageSummary } from './imap-client'
 import type { MessageAuthStatus, ParsedLink, UnsubscribeInfo } from './mime'
 import { computeThreadKey } from './mime'
@@ -67,6 +67,45 @@ export interface CachedMessage {
   calendarInvite: ParsedCalendarInvite | null
   links: ParsedLink[]
   attachments: Array<{ filename: string, contentType: string, size: number }>
+  labels: Array<{ id: string, name: string, color: string }>
+}
+
+export interface MailLabel {
+  id: string
+  name: string
+  color: string
+  count: number
+}
+
+export interface InboxAnalytics {
+  streakDays: number
+  clearedToday: number
+  cleared7d: number
+  sent7d: number
+  received7d: number
+  medianReplyMinutes: number | null
+  noisySenders: Array<{
+    senderEmail: string
+    senderName: string
+    totalCount: number
+    unreadCount: number
+  }>
+  hourlyBuckets: {
+    morning: number
+    afternoon: number
+    evening: number
+  }
+}
+
+export interface PaperTrailReceiptItem {
+  accountId: string
+  folder: string
+  uid: number
+  date: string
+  dateMs: number
+  subject: string
+  fromEmail: string
+  receipt: ReceiptSummary
 }
 
 export interface LocalDraft {
@@ -232,6 +271,7 @@ export interface ParsedSearchFilter {
   hasImage?: boolean
   hasLink?: boolean
   hasInvite?: boolean
+  label?: string
   excludeFrom?: string[]
   terms: string[]
 }
@@ -276,6 +316,8 @@ export function parseSearchQuery(raw: string): ParsedSearchFilter {
         filter.account = val
       else if (key === 'in' && val)
         filter.folder = val
+      else if (key === 'label' && val)
+        filter.label = val
       else if (key === 'category' && (val === 'people' || val === 'notification' || val === 'newsletter' || val === 'receipt' || val === 'calendar'))
         filter.category = val
       else if (key === 'before' && val) {
@@ -583,7 +625,46 @@ export class MailCacheStore {
         value_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS labels (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        color TEXT NOT NULL DEFAULT '#2563eb',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS message_labels (
+        account_id TEXT NOT NULL,
+        folder TEXT NOT NULL,
+        uid INTEGER NOT NULL,
+        label_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (account_id, folder, uid, label_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_message_labels_label ON message_labels(label_id);
+
+      CREATE TABLE IF NOT EXISTS triage_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        action TEXT NOT NULL,
+        count INTEGER NOT NULL DEFAULT 1,
+        created_ms INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_triage_events_ms ON triage_events(created_ms DESC);
     `)
+
+    // Seed clean default labels on first launch
+    const labelCountRow = this.db.prepare('SELECT COUNT(*) AS c FROM labels').get() as { c?: number } | null
+    if (Number(labelCountRow?.c || 0) === 0) {
+      const nowIso = new Date().toISOString()
+      const seedLabel = this.db.prepare('INSERT OR IGNORE INTO labels (id, name, color, created_at) VALUES (?, ?, ?, ?)')
+      seedLabel.run('lbl-urgent', 'Urgent', '#e11d48', nowIso)
+      seedLabel.run('lbl-waiting', 'Waiting', '#d97706', nowIso)
+      seedLabel.run('lbl-finance', 'Finance', '#059669', nowIso)
+      seedLabel.run('lbl-travel', 'Travel', '#0284c7', nowIso)
+      seedLabel.run('lbl-personal', 'Personal', '#7c3aed', nowIso)
+    }
 
     // Non-destructive column migrations for existing caches
     this.ensureColumn('folders', 'uid_validity', 'INTEGER NOT NULL DEFAULT 0')
@@ -1215,6 +1296,31 @@ export class MailCacheStore {
       calendarInvite: parseJsonObject<ParsedCalendarInvite>(row.calendar_json),
       links: parseJsonArray<ParsedLink>(row.links_json),
       attachments: parseJsonArray<{ filename: string, contentType: string, size: number }>(row.attachments_json),
+      labels: [],
+    }
+  }
+
+  private attachLabelsToMessages(list: CachedMessage[]): void {
+    if (list.length === 0)
+      return
+    const rows = this.db.prepare(`
+      SELECT ml.account_id, ml.folder, ml.uid, l.id, l.name, l.color
+      FROM message_labels ml
+      INNER JOIN labels l ON l.id = ml.label_id
+    `).all() as Array<{ account_id: string, folder: string, uid: number, id: string, name: string, color: string }>
+    if (rows.length === 0)
+      return
+    const byKey = new Map<string, Array<{ id: string, name: string, color: string }>>()
+    for (const r of rows) {
+      const k = `${r.account_id}:${r.folder}:${r.uid}`
+      const arr = byKey.get(k) ?? []
+      arr.push({ id: String(r.id), name: String(r.name), color: String(r.color) })
+      byKey.set(k, arr)
+    }
+    for (const msg of list) {
+      const found = byKey.get(`${msg.accountId}:${msg.folder}:${msg.uid}`)
+      if (found)
+        msg.labels = found
     }
   }
 
@@ -1224,6 +1330,7 @@ export class MailCacheStore {
     role?: FolderRole | 'snoozed' | 'set-aside' | 'feed' | 'paper-trail' | 'all'
     folderName?: string
     splitId?: string
+    labelId?: string
     search?: string
     unreadOnly?: boolean
     starredOnly?: boolean
@@ -1293,6 +1400,14 @@ export class MailCacheStore {
     if (parsedSearch.category) {
       clauses.push('m.category = ?')
       params.push(parsedSearch.category)
+    }
+    if (query.labelId) {
+      clauses.push(`EXISTS (SELECT 1 FROM message_labels ml WHERE ml.account_id = m.account_id AND ml.folder = m.folder AND ml.uid = m.uid AND ml.label_id = ?)`)
+      params.push(query.labelId)
+    }
+    else if (parsedSearch.label) {
+      clauses.push(`EXISTS (SELECT 1 FROM message_labels ml INNER JOIN labels l ON l.id = ml.label_id WHERE ml.account_id = m.account_id AND ml.folder = m.folder AND ml.uid = m.uid AND LOWER(l.name) LIKE ?)`)
+      params.push(`%${parsedSearch.label}%`)
     }
     if (parsedSearch.hasAttachment)
       clauses.push('m.has_attachments = 1')
@@ -1381,6 +1496,7 @@ export class MailCacheStore {
     `).all(...params, fetchLimit) as Array<Record<string, any>>
 
     let mapped = rows.map(row => this.mapRow(row, senderRules))
+    this.attachLabelsToMessages(mapped)
 
     // Apply Split Inbox filtering when active on Inbox
     if (query.splitId && query.splitId !== 'all' && query.role === 'inbox') {
@@ -1437,7 +1553,10 @@ export class MailCacheStore {
       LEFT JOIN thread_meta tm ON tm.account_id = m.account_id AND tm.thread_key = m.thread_key
       WHERE m.account_id = ? AND m.folder = ? AND m.uid = ?
     `).get(accountId, folder, uid) as Record<string, any> | null
-    return row ? this.mapRow(row, this.getSenderRuleMap()) : null
+    const mapped = row ? this.mapRow(row, this.getSenderRuleMap()) : null
+    if (mapped)
+      this.attachLabelsToMessages([mapped])
+    return mapped
   }
 
   getThreadMessages(accountId: string, threadKey: string): CachedMessage[] {
@@ -1457,7 +1576,10 @@ export class MailCacheStore {
 
   findMessageByMessageId(messageId: string): CachedMessage | null {
     const row = this.db.prepare('SELECT * FROM messages WHERE message_id = ? LIMIT 1').get(messageId) as Record<string, any> | null
-    return row ? this.mapRow(row, this.getSenderRuleMap()) : null
+    const mapped = row ? this.mapRow(row, this.getSenderRuleMap()) : null
+    if (mapped)
+      this.attachLabelsToMessages([mapped])
+    return mapped
   }
 
   // Gatekeeper pending queue
@@ -2270,6 +2392,7 @@ export class MailCacheStore {
       rules: this.listMailRules(),
       senderRules,
       savedSearches: this.listSavedSearches(),
+      labels: this.listLabels().map(l => ({ id: l.id, name: l.name, color: l.color })),
       aiConfig: { ...this.getAiConfig(), hasApiKey: false },
     }
   }
@@ -2354,7 +2477,20 @@ export class MailCacheStore {
         }
       }
     }
-    return { importedSplits, importedSnippets, importedRules, importedSenders }
+    let importedLabels = 0
+    if (Array.isArray(raw.labels)) {
+      for (const lb of raw.labels as Array<Record<string, any>>) {
+        if (lb?.name) {
+          this.saveLabel({
+            id: lb.id ? String(lb.id) : undefined,
+            name: String(lb.name),
+            color: lb.color ? String(lb.color) : '#2563eb',
+          })
+          importedLabels++
+        }
+      }
+    }
+    return { importedSplits, importedSnippets, importedRules, importedSenders, importedLabels }
   }
 
   /** Kept for backward compatibility with existing callers/tests. */
@@ -2546,6 +2682,207 @@ export class MailCacheStore {
       }
     }
     return out
+  }
+
+  listLabels(): MailLabel[] {
+    const rows = this.db.prepare(`
+      SELECT l.id, l.name, l.color, COUNT(ml.uid) AS cnt
+      FROM labels l
+      LEFT JOIN message_labels ml ON ml.label_id = l.id
+      GROUP BY l.id
+      ORDER BY l.name ASC
+    `).all() as Array<Record<string, any>>
+    return rows.map(r => ({
+      id: String(r.id),
+      name: String(r.name),
+      color: String(r.color || '#2563eb'),
+      count: Number(r.cnt || 0),
+    }))
+  }
+
+  saveLabel(input: { id?: string, name: string, color?: string }): MailLabel {
+    const name = input.name.trim()
+    const color = (input.color || '#2563eb').trim()
+    const existingByName = this.db.prepare('SELECT id FROM labels WHERE LOWER(name) = LOWER(?)').get(name) as { id?: string } | null
+    const id = input.id?.trim() || existingByName?.id || `lbl-${randomUUID().slice(0, 8)}`
+    this.db.prepare(`
+      INSERT INTO labels (id, name, color, created_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET name = excluded.name, color = excluded.color
+    `).run(id, name, color, new Date().toISOString())
+    return this.listLabels().find(l => l.id === id) ?? { id, name, color, count: 0 }
+  }
+
+  deleteLabel(id: string): boolean {
+    this.db.prepare('DELETE FROM message_labels WHERE label_id = ?').run(id)
+    return Number(this.db.prepare('DELETE FROM labels WHERE id = ?').run(id).changes || 0) > 0
+  }
+
+  toggleMessageLabel(accountId: string, folder: string, uid: number, labelId: string): { assigned: boolean, labels: Array<{ id: string, name: string, color: string }> } {
+    const exists = this.db.prepare(
+      'SELECT 1 AS ok FROM message_labels WHERE account_id = ? AND folder = ? AND uid = ? AND label_id = ?',
+    ).get(accountId, folder, uid, labelId) as { ok?: number } | null
+    if (exists) {
+      this.db.prepare(
+        'DELETE FROM message_labels WHERE account_id = ? AND folder = ? AND uid = ? AND label_id = ?',
+      ).run(accountId, folder, uid, labelId)
+    }
+    else {
+      this.db.prepare(
+        'INSERT OR IGNORE INTO message_labels (account_id, folder, uid, label_id, created_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(accountId, folder, uid, labelId, new Date().toISOString())
+    }
+    const rows = this.db.prepare(`
+      SELECT l.id, l.name, l.color
+      FROM message_labels ml
+      INNER JOIN labels l ON l.id = ml.label_id
+      WHERE ml.account_id = ? AND ml.folder = ? AND ml.uid = ?
+      ORDER BY l.name ASC
+    `).all(accountId, folder, uid) as Array<{ id: string, name: string, color: string }>
+    return {
+      assigned: !exists,
+      labels: rows.map(r => ({ id: String(r.id), name: String(r.name), color: String(r.color) })),
+    }
+  }
+
+  recordTriageEvent(action: string, count = 1): void {
+    if (this.isClosed)
+      return
+    try {
+      this.db.prepare('INSERT INTO triage_events (action, count, created_ms) VALUES (?, ?, ?)').run(action, Math.max(1, count), Date.now())
+    }
+    catch {}
+  }
+
+  getInboxAnalytics(now = Date.now()): InboxAnalytics {
+    const startOfToday = new Date(now)
+    startOfToday.setHours(0, 0, 0, 0)
+    const todayMs = startOfToday.getTime()
+    const sevenDaysAgo = now - 7 * 86_400_000
+    const thirtyDaysAgo = now - 30 * 86_400_000
+
+    const clearedToday = Number((this.db.prepare(
+      `SELECT COALESCE(SUM(count), 0) AS c FROM triage_events WHERE action IN ('archive', 'trash', 'sweep', 'split-done') AND created_ms >= ?`,
+    ).get(todayMs) as { c?: number } | null)?.c || 0)
+
+    const cleared7d = Number((this.db.prepare(
+      `SELECT COALESCE(SUM(count), 0) AS c FROM triage_events WHERE action IN ('archive', 'trash', 'sweep', 'split-done') AND created_ms >= ?`,
+    ).get(sevenDaysAgo) as { c?: number } | null)?.c || 0)
+
+    // Compute consecutive-day triage streak
+    const recentEvRows = this.db.prepare(
+      `SELECT created_ms FROM triage_events WHERE created_ms >= ? ORDER BY created_ms DESC`,
+    ).all(thirtyDaysAgo) as Array<{ created_ms: number }>
+    const activeDays = new Set<string>()
+    for (const r of recentEvRows)
+      activeDays.add(new Date(Number(r.created_ms)).toDateString())
+    let streakDays = 0
+    for (let i = 0; i < 30; i++) {
+      const d = new Date(now - i * 86_400_000).toDateString()
+      if (activeDays.has(d))
+        streakDays++
+      else if (i > 0)
+        break
+    }
+
+    const sent7d = Number((this.db.prepare(`SELECT COUNT(*) AS c FROM messages WHERE role = 'sent' AND date_ms >= ?`).get(sevenDaysAgo) as { c?: number } | null)?.c || 0)
+    const received7d = Number((this.db.prepare(`SELECT COUNT(*) AS c FROM messages WHERE role != 'sent' AND date_ms >= ?`).get(sevenDaysAgo) as { c?: number } | null)?.c || 0)
+
+    // Median reply speed across threads that have both received and sent messages
+    const replyDeltas: number[] = []
+    const sentRows = this.db.prepare(`SELECT account_id, thread_key, date_ms FROM messages WHERE role = 'sent' AND thread_key != '' ORDER BY date_ms DESC LIMIT 80`).all() as Array<{ account_id: string, thread_key: string, date_ms: number }>
+    for (const s of sentRows) {
+      const prev = this.db.prepare(`
+        SELECT MAX(date_ms) AS m FROM messages
+        WHERE account_id = ? AND thread_key = ? AND role != 'sent' AND date_ms < ?
+      `).get(s.account_id, s.thread_key, s.date_ms) as { m?: number | null } | null
+      if (prev?.m) {
+        const diffMin = Math.round((Number(s.date_ms) - Number(prev.m)) / 60_000)
+        if (diffMin >= 1 && diffMin <= 14 * 24 * 60)
+          replyDeltas.push(diffMin)
+      }
+    }
+    replyDeltas.sort((a, b) => a - b)
+    const medianReplyMinutes = replyDeltas.length > 0 ? replyDeltas[Math.floor(replyDeltas.length / 2)]! : null
+
+    // Top 5 noisiest senders in last 30 days (excluding sent)
+    const noisyRows = this.db.prepare(`
+      SELECT LOWER(from_email) AS sender_email, MAX(from_name) AS sender_name,
+        COUNT(*) AS total_count,
+        SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread_count
+      FROM messages
+      WHERE role != 'sent' AND from_email != '' AND date_ms >= ?
+      GROUP BY LOWER(from_email)
+      ORDER BY total_count DESC
+      LIMIT 5
+    `).all(thirtyDaysAgo) as Array<Record<string, any>>
+    const noisySenders = noisyRows.map(r => ({
+      senderEmail: String(r.sender_email),
+      senderName: String(r.sender_name || r.sender_email),
+      totalCount: Number(r.total_count || 0),
+      unreadCount: Number(r.unread_count || 0),
+    }))
+
+    // Arrival time-of-day histogram
+    const arrivalRows = this.db.prepare(`SELECT date_ms FROM messages WHERE role != 'sent' AND date_ms >= ? LIMIT 500`).all(thirtyDaysAgo) as Array<{ date_ms: number }>
+    const hourlyBuckets = { morning: 0, afternoon: 0, evening: 0 }
+    for (const r of arrivalRows) {
+      const h = new Date(Number(r.date_ms)).getHours()
+      if (h >= 5 && h < 12)
+        hourlyBuckets.morning++
+      else if (h >= 12 && h < 18)
+        hourlyBuckets.afternoon++
+      else
+        hourlyBuckets.evening++
+    }
+
+    return {
+      streakDays,
+      clearedToday,
+      cleared7d,
+      sent7d,
+      received7d,
+      medianReplyMinutes,
+      noisySenders,
+      hourlyBuckets,
+    }
+  }
+
+  getPaperTrailSummary(accountId?: string): {
+    items: PaperTrailReceiptItem[]
+    totalsByCurrency: Record<string, number>
+  } {
+    const msgs = this.listMessages({
+      accountId: accountId && accountId !== 'all' ? accountId : undefined,
+      role: 'paper-trail',
+      flat: true,
+      limit: 150,
+    })
+    const items: PaperTrailReceiptItem[] = []
+    const totalsByCurrency: Record<string, number> = {}
+    for (const m of msgs) {
+      const receipt = extractReceiptSummary({
+        subject: m.subject,
+        fromName: m.fromName,
+        fromEmail: m.fromEmail,
+        text: m.bodyText || m.snippet || '',
+      })
+      if (!receipt)
+        continue
+      items.push({
+        accountId: m.accountId,
+        folder: m.folder,
+        uid: m.uid,
+        date: m.date,
+        dateMs: m.dateMs,
+        subject: m.subject,
+        fromEmail: m.fromEmail,
+        receipt,
+      })
+      const delta = receipt.status === 'Refunded' ? -receipt.amount : receipt.amount
+      totalsByCurrency[receipt.currency] = Number(((totalsByCurrency[receipt.currency] || 0) + delta).toFixed(2))
+    }
+    return { items, totalsByCurrency }
   }
 
   close(): void {
