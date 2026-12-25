@@ -1,4 +1,4 @@
-import type { Request as RouteRequest } from '@stacksjs/router'
+import type { EnhancedRequest as RouteRequest } from '@stacksjs/router'
 import { readJsonBody } from '@stacksjs/router'
 import { hostedDomainSetupConfig } from './config'
 import { canSetUpHostedDomain, domainName, inspectDomainDns, ownershipRecord } from './domain-dns'

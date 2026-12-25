@@ -1,4 +1,4 @@
-import type { Request as RouteRequest } from '@stacksjs/router'
+import type { EnhancedRequest as RouteRequest } from '@stacksjs/router'
 import type { Stripe } from '@stacksjs/payments'
 import { authenticatedUser } from '@stacksjs/auth/middleware'
 import { assertSameOriginUrl, manageCheckout, stripe } from '@stacksjs/payments'
@@ -55,9 +55,31 @@ export function billingRoute(action: BillingAction) {
     const token = request._currentAccessToken
     if (token && !token.scopes?.includes('*'))
       return problem(403, 'Sign in with your account to manage billing.')
+    const userId = Number(user.id)
+    const billingRecord = Number.isInteger(userId) ? await User.find(userId) : undefined
+    if (!billingRecord)
+      return problem(401, 'Sign in to your Mail account.')
+
+    const billingUser: BillingUser = {
+      id: billingRecord.id,
+      uuid: user.uuid,
+      name: billingRecord.name,
+      email: user.email,
+      password: billingRecord.password,
+      avatar: billingRecord.avatar,
+      two_factor_secret: billingRecord.two_factor_secret,
+      public_key: billingRecord.public_key,
+      created_at: billingRecord.created_at ?? '',
+      updated_at: billingRecord.updated_at ?? null,
+      stripe_id: typeof user.stripe_id === 'string' ? user.stripe_id : null,
+      update: async (data: Record<string, unknown>) => {
+        await billingRecord.update(data)
+        return billingUser
+      },
+    }
 
     try {
-      return await action(request, config, billingStore(config.database), user.uuid, user.email, user)
+      return await action(request, config, billingStore(config.database), user.uuid, user.email, billingUser)
     }
     catch (error) {
       if (error instanceof RequestBodyError)

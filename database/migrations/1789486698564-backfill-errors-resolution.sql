@@ -1,3 +1,4 @@
+-- qb:generated
 -- #2923 — errors.status meant two things; split the triage half into resolution
 --
 -- Until now one column carried both the HTTP status an error reported and

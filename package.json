@@ -3,7 +3,20 @@
   "type": "module",
   "version": "0.0.0",
   "private": true,
-  "description": "Mail App",
+  "description": "Mail - self-hosted and hosted email and calendar built with Stacks, STX, and Craft",
+  "author": "Chris Breuer <chris@stacksjs.com>",
+  "contributors": [
+    "Chris Breuer <chris@stacksjs.com>"
+  ],
+  "license": "MIT",
+  "homepage": "https://mail.stacksjs.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mail-os/mail-app.git"
+  },
+  "bugs": {
+    "url": "https://github.com/mail-os/mail-app/issues"
+  },
   "engines": {
     "bun": "1.4.4"
   },
@@ -36,11 +49,14 @@
     "make:stack": "./buddy make:stack",
     "key:generate": "./buddy key:generate",
     "commit": "./buddy commit",
-    "release": "./buddy release",
-    "release:patch": "./buddy release --bump patch",
-    "release:calendar": "./buddy release --bump calendar",
-    "release:minor": "./buddy release --bump minor",
-    "release:major": "./buddy release --bump major",
+    "release": "./buddy release --skip-github-release",
+    "release:patch": "./buddy release --bump patch --skip-github-release",
+    "release:calendar": "./buddy release --bump calendar --skip-github-release",
+    "release:minor": "./buddy release --bump minor --skip-github-release",
+    "release:major": "./buddy release --bump major --skip-github-release",
+    "desktop:check": "bun scripts/build-desktop.ts --check-only",
+    "desktop:build": "bun scripts/build-desktop.ts",
+    "desktop:dev": "bun scripts/build-desktop.ts --distribution development --launch",
     "changelog": "./buddy changelog",
     "generate": "./buddy generate",
     "typecheck": "bun run typecheck:app",
@@ -58,15 +74,16 @@
     "probe:integrations": "./buddy integrations:probe"
   },
   "dependencies": {
-    "@stacksjs/actions": "^0.75.643",
-    "@stacksjs/env": "^0.75.643",
+    "@stacksjs/actions": "^0.76.8",
+    "@stacksjs/env": "^0.76.8",
     "@stacksjs/mail": "0.3.26",
-    "@stacksjs/path": "^0.75.643",
-    "@stacksjs/payments": "0.75.693",
-    "@stacksjs/stx": "0.2.908",
-    "@stacksjs/support": "0.75.712",
+    "@stacksjs/path": "^0.76.8",
+    "@stacksjs/payments": "0.76.8",
+    "@stacksjs/stx": "0.2.1084",
+    "@stacksjs/support": "0.76.8",
+    "craft-native": "0.0.605",
     "dns2": "3.1.1",
-    "stacks": "^0.75.643"
+    "stacks": "^0.76.8"
   },
   "workspaces": [
     "storage/framework",
@@ -83,15 +100,12 @@
   },
   "devDependencies": {
     "@actions/expressions": "0.3.61",
-    "@stacksjs/components": "0.2.908",
+    "@stacksjs/components": "0.2.1084",
     "better-dx": "^0.2.39",
-    "bun-plugin-stx": "0.2.908"
+    "bun-plugin-stx": "0.2.1084"
   },
   "overrides": {
-    "ts-images": "https://registry.pantry.dev/ts-images@dccb1f5",
+    "ts-images": "0.2.36",
     "@stacksjs/ts-svg": "0.1.8"
-  },
-  "patchedDependencies": {
-    "@stacksjs/defaults@0.75.643": "patches/@stacksjs%2Fdefaults@0.75.643.patch"
   }
 }
