@@ -1,7 +1,7 @@
 {
   "name": "mail-app",
   "type": "module",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "description": "Mail - self-hosted and hosted email and calendar built with Stacks, STX, and Craft",
   "author": "Chris Breuer <chris@stacksjs.com>",
