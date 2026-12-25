@@ -64,11 +64,26 @@ body {
   font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
 }
 
-/* The built-in Stacks auth pages use neutral utility text over Mail surfaces. */
+/* The built-in Stacks auth pages follow Mail's active Rex theme surfaces and ink. */
 main p.text-neutral-500,
 main :is(input, textarea)[placeholder]::placeholder {
   color: var(--muted);
   opacity: 1;
+}
+
+main [data-stx-auth-card] label,
+main [data-stx-auth-card] label > span,
+main [data-stx-auth-card] .text-neutral-600 {
+  color: var(--ink);
+}
+
+main [data-stx-auth-card] :is(input[type="email"], input[type="password"], input[type="text"], input:not([type]), textarea, select) {
+  background-color: var(--surface);
+  color: var(--ink);
+}
+
+main [data-stx-auth-card] a:not([data-dashboard-button]) {
+  color: var(--accent);
 }
 
 main form :is(input[type="email"], input[type="password"], input[type="text"], input:not([type]), textarea, select):not([aria-invalid="true"]):not(:disabled) {
