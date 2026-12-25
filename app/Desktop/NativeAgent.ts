@@ -265,6 +265,15 @@ async function saveMacosClipboardImage(scratchDir: string): Promise<{ filename: 
   return { filename: basename(outPath), path: outPath, size: stat.size, contentType: 'image/png' }
 }
 
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
 export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
   const dataDir = options.dataDir ?? defaultMailDataDir()
   const downloadsDir = options.downloadsDir ?? join(homedir(), 'Downloads')
@@ -272,7 +281,6 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
   const envPath = options.envPath ?? defaultMailAccountsEnvPath()
   const store = new MailCacheStore(options.dbPath ?? defaultMailCacheDbPath(dataDir))
   const sseHub = createSseChannelHub({ maxBufferPerTenant: 80, maxSubscribersPerTenant: 12, heartbeatIntervalMs: 25_000 })
-  const realtimePool = new ImapRealtimePool()
   const inFlightSync = new Map<string, Promise<{ accountId: string, ok: boolean, synced: number, newUnread: number, error?: string }>>()
   const pendingOAuthFlows = new Map<string, {
     provider: OAuthMailProvider
@@ -319,6 +327,30 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
     catch {
       return account
     }
+  }
+
+  const realtimePool = new ImapRealtimePool(ensureFreshAccount)
+
+  async function withFreshImap<T>(
+    account: MailAccountConfig,
+    fn: Parameters<typeof withImapClient<T>>[1],
+    timeoutMs?: number,
+  ): Promise<T> {
+    const fresh = await ensureFreshAccount(account)
+    return withImapClient(fresh, fn, timeoutMs)
+  }
+
+  async function sendFreshSmtp(
+    account: MailAccountConfig,
+    payload: Parameters<typeof sendSmtpMessage>[1],
+  ) {
+    const fresh = await ensureFreshAccount(account)
+    return sendSmtpMessage(fresh, payload)
+  }
+
+  async function verifyFreshSmtp(account: MailAccountConfig, timeoutMs?: number): Promise<void> {
+    const fresh = await ensureFreshAccount(account)
+    return verifySmtpAccount(fresh, timeoutMs)
   }
 
   async function runProactiveAutoDrafts(limit = 3): Promise<{ drafted: number, threadKeys: string[] }> {
@@ -433,7 +465,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       }
       try {
         const payload = JSON.parse(op.payloadJson) as Record<string, any>
-        await withImapClient(account, async (client) => {
+        await withFreshImap(account, async (client) => {
           if (op.opType === 'flags') {
             if (payload.isRead !== undefined)
               await client.setFlag(payload.folder, payload.uid, '\\Seen', Boolean(payload.isRead))
@@ -490,7 +522,8 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       }
       try {
         const attachments = loadOutgoingAttachments(item.attachmentPaths)
-        const sent = await sendSmtpMessage(account, {
+        const sent = await sendFreshSmtp(account, {
+          fromAlias: item.fromAlias && item.fromAlias.includes('@') ? item.fromAlias : undefined,
           to: parseRecipientField(item.toText),
           cc: parseRecipientField(item.ccText),
           bcc: parseRecipientField(item.bccText),
@@ -505,7 +538,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         if (!account.sendOnly && account.provider === 'custom') {
           const sentFolder = store.resolveFolderName(account.id, 'sent')
           if (sentFolder)
-            void withImapClient(account, client => client.appendMessage(sentFolder, sent.raw)).catch(() => {})
+            void withFreshImap(account, client => client.appendMessage(sentFolder, sent.raw)).catch(() => {})
         }
         emitDesktopEvent('mail:scheduled-sent', { id: item.id, subject: item.subject })
         if (notifyEnabled)
@@ -543,7 +576,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         const prefs = store.getAccountPrefs()[activeAccount.id]
         const quietNow = Boolean(prefs && isInQuietHours(prefs.quietHoursStart, prefs.quietHoursEnd))
 
-        await withImapClient(activeAccount, async (client) => {
+        await withFreshImap(activeAccount, async (client) => {
           const folders = await client.listFolders()
           store.saveFolders(account.id, folders)
 
@@ -825,7 +858,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         const acc = findAccount(g.accountId)
         const target = store.resolveFolderName(g.accountId, 'archive')
         if (acc && target && !acc.sendOnly && acc.password) {
-          void withImapClient(acc, async (client) => {
+          void withFreshImap(acc, async (client) => {
             await client.setFlagBatch(g.folder, g.uids, '\\Seen', true)
             await client.moveMessageBatch(g.folder, g.uids, target)
           }).catch(() => {
@@ -1187,7 +1220,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       for (const g of byAccFolder.values()) {
         const acc = findAccount(g.accountId)
         if (acc && !acc.sendOnly && acc.password) {
-          void withImapClient(acc, client => client.moveMessageBatch(g.folder, g.uids, g.targetFolder)).catch(() => {
+          void withFreshImap(acc, client => client.moveMessageBatch(g.folder, g.uids, g.targetFolder)).catch(() => {
             store.enqueuePendingOp(g.accountId, 'batch_move', { fromFolder: g.folder, uids: g.uids, targetFolder: g.targetFolder })
           })
         }
@@ -1214,7 +1247,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         return reply({ ok: false, error: 'Invite has no organizer address.' }, 400)
       const icsReply = buildCalendarRsvpIcs(invite, account.email, account.name, partstat)
       const statusLabel = partstat === 'ACCEPTED' ? 'Accepted' : partstat === 'TENTATIVE' ? 'Tentative' : 'Declined'
-      await sendSmtpMessage(account, {
+      await sendFreshSmtp(account, {
         to: [target],
         subject: `${statusLabel}: ${invite.summary}`,
         text: `${account.name} ${statusLabel.toLowerCase()} your invitation to "${invite.summary}".`,
@@ -1581,7 +1614,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       }
       pendingOAuthFlows.delete(state)
       if (errParam || !code) {
-        return new Response(`<html><body style="font-family:-apple-system,sans-serif;padding:32px;"><h2>Sign-in cancelled</h2><p>${errParam || 'No authorization code returned.'}</p></body></html>`, {
+        return new Response(`<html><body style="font-family:-apple-system,sans-serif;padding:32px;"><h2>Sign-in cancelled</h2><p>${escapeHtml(errParam || 'No authorization code returned.')}</p></body></html>`, {
           status: 400,
           headers: { 'Content-Type': 'text/html; charset=utf-8' },
         })
@@ -1610,14 +1643,14 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         })
         emitDesktopEvent('mail:sync', { accountId: saved.id })
         void syncAccount(saved, 35).catch(() => {})
-        return new Response(`<html><body style="font-family:-apple-system,sans-serif;padding:32px;"><h2>Connected ${email}</h2><p>Your XOAUTH2 credentials are sealed in macOS Keychain. You can close this tab and return to Mail.</p></body></html>`, {
+        return new Response(`<html><body style="font-family:-apple-system,sans-serif;padding:32px;"><h2>Connected ${escapeHtml(email)}</h2><p>Your XOAUTH2 credentials are sealed in macOS Keychain. You can close this tab and return to Mail.</p></body></html>`, {
           status: 200,
           headers: { 'Content-Type': 'text/html; charset=utf-8' },
         })
       }
       catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
-        return new Response(`<html><body style="font-family:-apple-system,sans-serif;padding:32px;"><h2>OAuth connection failed</h2><p>${msg}</p></body></html>`, {
+        return new Response(`<html><body style="font-family:-apple-system,sans-serif;padding:32px;"><h2>OAuth connection failed</h2><p>${escapeHtml(msg)}</p></body></html>`, {
           status: 500,
           headers: { 'Content-Type': 'text/html; charset=utf-8' },
         })
@@ -1719,7 +1752,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
 
       if (!account.sendOnly) {
         try {
-          const folders = await withImapClient(account, client => client.listFolders(), 15_000)
+          const folders = await withFreshImap(account, client => client.listFolders(), 15_000)
           store.saveFolders(account.id, folders)
           result.imap = { ok: true, folders: folders.length }
         }
@@ -1730,7 +1763,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
 
       if (account.smtpHost) {
         try {
-          await verifySmtpAccount(account, 15_000)
+          await verifyFreshSmtp(account, 15_000)
           result.smtp = { ok: true }
         }
         catch (err) {
@@ -1818,6 +1851,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
 
       const item = store.queueScheduled({
         accountId: account.id,
+        fromAlias: body.fromAlias ? String(body.fromAlias).trim() : undefined,
         toText,
         ccText: String(body.cc || body.ccText || '').trim(),
         bccText: String(body.bcc || body.bccText || '').trim(),
@@ -1849,6 +1883,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         return reply({ ok: false, error: 'Scheduled item not found.' }, 404)
       const draft = store.saveDraft({
         accountId: item.accountId,
+        fromAlias: item.fromAlias,
         toText: item.toText,
         ccText: item.ccText,
         bccText: item.bccText,
@@ -1956,7 +1991,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         if (min <= 1)
           continue
         try {
-          const older = await withImapClient(acc, client => client.fetchOlderHeaders(folderName, min, 30), 20_000)
+          const older = await withFreshImap(acc, client => client.fetchOlderHeaders(folderName, min, 30), 20_000)
           if (older.length > 0) {
             store.upsertSummaries(acc.id, folderName, role, older, { ownAccountEmails: ownEmails, pruneMissing: false })
             loaded += older.length
@@ -2080,7 +2115,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         return reply({ ok: false, error: 'Account not found.' }, 404)
 
       try {
-        const fetched = await withImapClient(account, client => client.fetchRawMessage(folder, uid), 25_000)
+        const fetched = await withFreshImap(account, client => client.fetchRawMessage(folder, uid), 25_000)
         if (!fetched)
           return reply({ ok: false, error: 'Message not found on IMAP server.' }, 404)
         const cached = store.getMessage(accountId, folder, uid)
@@ -2110,7 +2145,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         return reply({ ok: false, error: 'Account not found.' }, 404)
 
       try {
-        const extracted = await withImapClient(account, client => client.fetchAttachment(folder, uid, index), 30_000)
+        const extracted = await withFreshImap(account, client => client.fetchAttachment(folder, uid, index), 30_000)
         if (!extracted)
           return reply({ ok: false, error: 'Attachment not found.' }, 404)
         const safety = inspectAttachmentSafety(extracted.filename, extracted.content)
@@ -2141,7 +2176,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         return reply({ ok: false, error: 'Account not found.' }, 404)
 
       try {
-        const extracted = await withImapClient(account, client => client.fetchAttachment(folder, uid, index), 30_000)
+        const extracted = await withFreshImap(account, client => client.fetchAttachment(folder, uid, index), 30_000)
         if (!extracted)
           return reply({ ok: false, error: 'Attachment not found in message.' }, 404)
         const safety = inspectAttachmentSafety(extracted.filename, extracted.content)
@@ -2170,7 +2205,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       let cached = store.getMessage(accountId, folder, uid)
       if (!cached || cached.bodyText === null) {
         try {
-          const full = await withImapClient(account, client => client.fetchFullMessage(folder, uid), 20_000)
+          const full = await withFreshImap(account, client => client.fetchFullMessage(folder, uid), 20_000)
           if (full) {
             const role = cached?.role ?? 'inbox'
             store.saveFullMessage(accountId, folder, role, full)
@@ -2277,7 +2312,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         }
 
         if (account && !account.sendOnly && account.password) {
-          void withImapClient(account, async (client) => {
+          void withFreshImap(account, async (client) => {
             if (action === 'markRead')
               await client.setFlagBatch(group.folder, group.uids, '\\Seen', true)
             else if (action === 'markUnread')
@@ -2331,7 +2366,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
             list.push(row.uid)
             byFolder.set(row.folder, list)
           }
-          void withImapClient(acc, async (client) => {
+          void withFreshImap(acc, async (client) => {
             for (const [folderName, uids] of byFolder)
               await client.setFlagBatch(folderName, uids, '\\Seen', true)
           }).catch(() => {})
@@ -2353,7 +2388,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         removed += store.clearRole(acc.id, 'trash')
         if (trashFolder && acc.password) {
           try {
-            await withImapClient(acc, client => client.emptyFolder(trashFolder))
+            await withFreshImap(acc, client => client.emptyFolder(trashFolder))
           }
           catch {}
         }
@@ -2378,7 +2413,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       let queued = false
       if (!account.sendOnly && account.password) {
         try {
-          await withImapClient(account, async (client) => {
+          await withFreshImap(account, async (client) => {
             if (isRead !== undefined)
               await client.setFlag(folder, uid, '\\Seen', isRead)
             if (isStarred !== undefined)
@@ -2413,7 +2448,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       let queued = false
       if (!account.sendOnly && account.password) {
         try {
-          await withImapClient(account, client => client.moveMessage(fromFolder, uid, targetFolder), 15_000)
+          await withFreshImap(account, client => client.moveMessage(fromFolder, uid, targetFolder), 15_000)
         }
         catch {
           store.enqueuePendingOp(accountId, 'move', { fromFolder, uid, targetFolder })
@@ -2440,11 +2475,11 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       if (!subject && !text)
         return reply({ ok: false, error: 'Add a subject or message body before sending.' }, 400)
 
+      const fromAlias = typeof body.fromAlias === 'string' && body.fromAlias.includes('@') ? body.fromAlias.trim() : undefined
       try {
         const attachments = loadOutgoingAttachments(body.attachmentPaths)
         const html = body.plainOnly ? undefined : markdownToEmailHtml(text)
-        const fromAlias = typeof body.fromAlias === 'string' && body.fromAlias.includes('@') ? body.fromAlias.trim() : undefined
-        const sent = await sendSmtpMessage(account, {
+        const sent = await sendFreshSmtp(account, {
           fromAlias,
           to,
           cc,
@@ -2481,12 +2516,12 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         if (!account.sendOnly && account.provider === 'custom') {
           const sentFolder = store.resolveFolderName(account.id, 'sent')
           if (sentFolder)
-            void withImapClient(account, client => client.appendMessage(sentFolder, sent.raw)).catch(() => {})
+            void withFreshImap(account, client => client.appendMessage(sentFolder, sent.raw)).catch(() => {})
         }
         return reply({
           ok: true,
           messageId: sent.messageId,
-          from: account.email,
+          from: fromAlias || account.email,
           accepted: sent.accepted,
           draftCount: store.draftCount(),
         })
@@ -2496,6 +2531,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         if (body.queueIfOffline !== false) {
           const queued = store.queueScheduled({
             accountId: account.id,
+            fromAlias,
             toText: to.join(', '),
             ccText: cc.join(', '),
             bccText: bcc.join(', '),
@@ -2511,7 +2547,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
             ok: true,
             queuedOffline: true,
             outboxId: queued.id,
-            from: account.email,
+            from: fromAlias || account.email,
             scheduledCount: store.scheduledCount(),
             warning: `Offline - queued in Outbox to retry automatically (${err instanceof Error ? err.message : 'network error'}).`,
           })

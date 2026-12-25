@@ -17,6 +17,11 @@ export class ImapRealtimePool {
   private stopped = false
   private activeIdle = new Map<string, { client: ImapClient | null, status: IdleWatcherStatus }>()
   private prefetchInFlight = new Set<string>()
+  private resolveAccount: (account: MailAccountConfig) => Promise<MailAccountConfig>
+
+  constructor(resolveAccount?: (account: MailAccountConfig) => Promise<MailAccountConfig>) {
+    this.resolveAccount = resolveAccount ?? (async acc => acc)
+  }
 
   startIdleWatchers(
     accounts: MailAccountConfig[],
@@ -42,11 +47,13 @@ export class ImapRealtimePool {
   ): Promise<void> {
     let backoffMs = 5_000
     while (!this.stopped) {
+      const fresh = await this.resolveAccount(account).catch(() => account)
       const client = new ImapClient({
-        host: account.imapHost!,
-        port: account.imapPort ?? 993,
-        username: account.username,
-        password: account.password,
+        host: fresh.imapHost!,
+        port: fresh.imapPort ?? 993,
+        username: fresh.username,
+        password: fresh.password,
+        authMode: fresh.authMode,
         timeoutMs: 25_000,
       })
       state.client = client
@@ -105,7 +112,8 @@ export class ImapRealtimePool {
 
     let fetchedCount = 0
     try {
-      await withImapClient(account, async (client) => {
+      const fresh = await this.resolveAccount(account).catch(() => account)
+      await withImapClient(fresh, async (client) => {
         for (const item of batch) {
           if (this.stopped)
             break
