@@ -11,12 +11,14 @@ import { BUILTIN_SPLITS, classifyMessageCategory, evaluateGatekeeper, extractDom
 import type { NativeContentBlock, PackageTrackingMatch, ReceiptSummary } from './html-blocks'
 import { buildRichNativeBody, extractReceiptSummary } from './html-blocks'
 import type { FolderRole, ImapFolder, ImapFullMessage, ImapMessageSummary } from './imap-client'
+import { decodeImapModifiedUtf7 } from './imap-client'
 import type { MessageAuthStatus, ParsedLink, UnsubscribeInfo } from './mime'
 import { computeThreadKey } from './mime'
 
 export interface CachedFolder {
   accountId: string
   name: string
+  displayName: string
   role: FolderRole
   delimiter: string
   uidValidity: number
@@ -126,6 +128,7 @@ export interface LocalDraft {
 export interface ScheduledEmail {
   id: string
   accountId: string
+  fromAlias: string
   toText: string
   ccText: string
   bccText: string
@@ -692,6 +695,7 @@ export class MailCacheStore {
     this.ensureColumn('drafts', 'from_alias', `TEXT NOT NULL DEFAULT ''`)
     this.ensureColumn('drafts', 'attachments_json', `TEXT NOT NULL DEFAULT '[]'`)
     this.ensureColumn('scheduled_sends', 'bcc_text', `TEXT NOT NULL DEFAULT ''`)
+    this.ensureColumn('scheduled_sends', 'from_alias', `TEXT NOT NULL DEFAULT ''`)
     this.ensureColumn('scheduled_sends', 'status', `TEXT NOT NULL DEFAULT 'queued'`)
     this.ensureColumn('scheduled_sends', 'retry_count', 'INTEGER NOT NULL DEFAULT 0')
     this.ensureColumn('scheduled_sends', 'last_error', 'TEXT')
@@ -866,6 +870,7 @@ export class MailCacheStore {
     return rows.map(row => ({
       accountId: row.account_id,
       name: row.name,
+      displayName: decodeImapModifiedUtf7(row.name),
       role: row.role,
       delimiter: row.delimiter,
       uidValidity: Number(row.uid_validity || 0),
@@ -879,6 +884,7 @@ export class MailCacheStore {
     return (rows as Array<Record<string, any>>).map(row => ({
       accountId: String(row.account_id),
       name: String(row.name),
+      displayName: decodeImapModifiedUtf7(String(row.name)),
       role: row.role as FolderRole,
       delimiter: String(row.delimiter || '/'),
       uidValidity: Number(row.uid_validity || 0),
@@ -2273,6 +2279,7 @@ export class MailCacheStore {
     return rows.map(row => ({
       id: String(row.id),
       accountId: String(row.account_id),
+      fromAlias: String(row.from_alias || ''),
       toText: String(row.to_text),
       ccText: String(row.cc_text || ''),
       bccText: String(row.bcc_text || ''),
@@ -2291,6 +2298,7 @@ export class MailCacheStore {
 
   queueScheduled(input: {
     accountId: string
+    fromAlias?: string
     toText: string
     ccText?: string
     bccText?: string
@@ -2303,15 +2311,17 @@ export class MailCacheStore {
   }): ScheduledEmail {
     const id = randomUUID()
     const createdAt = new Date().toISOString()
+    const fromAlias = (input.fromAlias || '').trim()
     const attachmentPaths = input.attachmentPaths ?? []
     this.db.prepare(`
       INSERT INTO scheduled_sends (
-        id, account_id, to_text, cc_text, bcc_text, subject, body, in_reply_to, references_hdr,
+        id, account_id, from_alias, to_text, cc_text, bcc_text, subject, body, in_reply_to, references_hdr,
         attachments_json, send_at_ms, status, retry_count, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?)
     `).run(
       id,
       input.accountId,
+      fromAlias,
       input.toText,
       input.ccText || '',
       input.bccText || '',
@@ -2326,6 +2336,7 @@ export class MailCacheStore {
     return {
       id,
       accountId: input.accountId,
+      fromAlias,
       toText: input.toText,
       ccText: input.ccText || '',
       bccText: input.bccText || '',

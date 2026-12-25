@@ -236,6 +236,7 @@ export interface DesktopMailDraft {
 export interface DesktopScheduledEmail {
   id: string
   accountId: string
+  fromAlias?: string
   toText: string
   ccText: string
   bccText: string
@@ -351,6 +352,7 @@ export interface DesktopHubFile {
 export interface DesktopCustomFolder {
   accountId: string
   name: string
+  displayName?: string
   role: string
   delimiter: string
 }
@@ -1282,6 +1284,7 @@ export async function fetchScheduledEmails(): Promise<{ ok: boolean, items: Desk
 
 export async function queueScheduledEmail(input: {
   accountId: string
+  fromAlias?: string
   to: string
   cc?: string
   bcc?: string

@@ -533,7 +533,7 @@ const moveFolderTargets = derived(() => {
     .filter(f => !accId || f.accountId === accId)
     .map(f => ({
       id: `folder:${f.accountId}:${f.name}`,
-      label: f.name,
+      label: f.displayName || f.name,
       subtitle: 'Custom IMAP folder',
       role: 'archive' as const,
       folderName: f.name,
@@ -2441,6 +2441,7 @@ async function scheduleComposeAt(sendAtMs: number): Promise<void> {
   try {
     const res = await queueScheduledEmail({
       accountId: composeAccountId(),
+      fromAlias: composeFromAlias() || undefined,
       to: composeTo().trim(),
       cc: composeCc().trim() || undefined,
       bcc: composeBcc().trim() || undefined,
@@ -3373,7 +3374,7 @@ onMount(() => {
             @click="openCustomFolder(fld)"
           >
             <Icon symbol="folder" class="h-[11px] w-[11px]" :style="theme().caption" />
-            <span data-native="Text" class="flex-1 min-w-0 text-[11.5px]" :numberOfLines="1" :style="theme().sidebarText" :text="fld.name"></span>
+            <span data-native="Text" class="flex-1 min-w-0 text-[11.5px]" :numberOfLines="1" :style="theme().sidebarText" :text="fld.displayName || fld.name"></span>
           </div>
         </div>
       </div>
