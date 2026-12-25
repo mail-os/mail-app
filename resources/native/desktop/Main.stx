@@ -57,11 +57,15 @@ import type {
   DesktopCustomFolder,
   DesktopFreeSlot,
   DesktopHubFile,
+  DesktopInboxAnalytics,
+  DesktopLabel,
   DesktopMailAccount,
   DesktopMailDraft,
   DesktopMailMessage,
+  DesktopPaperTrailItem,
   DesktopPhishingAssessment,
   DesktopPickedFile,
+  DesktopReceiptSummary,
   DesktopSavedSearch,
   DesktopScheduledEmail,
   DesktopSenderBundle,
@@ -83,18 +87,21 @@ import {
   bundleMessagesBySender,
   cancelScheduledEmail,
   checkComposeGuardrails,
+  cleanExternalUrl,
   completeGhostTextAi,
   computeSchedulePresetMs,
   computeSnoozePresetMs,
   dateGroupLabel,
   decideGatekeeper,
   deleteDesktopDraft,
+  deleteLabel,
   deleteSavedSearch,
   dismissFollowUp,
   downloadAttachment,
   emptyTrash,
   expandSnippetVariables,
   exportMessageEml,
+  exportPaperTrailCsv,
   fetchCalendarAgenda,
   fetchCatchUpDigest,
   fetchContactProfile,
@@ -106,14 +113,18 @@ import {
   fetchDesktopMessages,
   fetchFilesHub,
   fetchGatekeeper,
+  fetchInboxAnalytics,
   fetchInstantRepliesAi,
+  fetchLabels,
   fetchMailHealth,
   fetchMailHomeBriefing,
+  fetchPaperTrailSummary,
   fetchSavedSearches,
   fetchScheduledEmails,
   fetchSnippets,
   fetchSplits,
   fetchSubscriptions,
+  fetchWorkspacePreferences,
   formatBytes,
   formatFullDate,
   formatRelativeDate,
@@ -140,6 +151,7 @@ import {
   rewriteEmailAi,
   saveContactNote,
   saveDesktopDraft,
+  saveLabel,
   saveMailRule,
   saveSmartSearch,
   saveThreadMeta,
@@ -154,6 +166,7 @@ import {
   summarizeThreadAi,
   sweepSenderMessages,
   syncDesktopAccounts,
+  toggleMessageLabel,
   translateEmailAi,
   updateMessageFlags,
 } from './mail-client'
@@ -216,6 +229,7 @@ const activeSection = state<Section>('inbox')
 const activeWorkspace = state<AccountWorkspace>('all')
 const activeAccountId = state<string>('all')
 const activeCustomFolder = state<string>('')
+const activeLabelId = state<string>('')
 const activeSplitId = state<string>('important')
 const listFilter = state<ListFilter>('all')
 const searchQuery = state('')
@@ -287,8 +301,11 @@ const gatekeeperEnabled = state(false)
 const gatekeeperPending = state<DesktopMailMessage[]>([])
 const gatekeeperExpanded = state(false)
 
-// Special Views Data (Briefing, Feed, Files Hub, Subscriptions, Calendar)
+// Special Views Data (Briefing, Analytics, Paper Trail, Feed, Files Hub, Subscriptions, Calendar)
 const briefing = state<DesktopBriefing | null>(null)
+const inboxAnalytics = state<DesktopInboxAnalytics | null>(null)
+const paperTrailItems = state<DesktopPaperTrailItem[]>([])
+const paperTrailTotals = state<Record<string, number>>({})
 const catchUpDigest = state<DesktopCatchUpDigest | null>(null)
 const loadingCatchUp = state(false)
 const feedItems = state<DesktopMailMessage[]>([])
@@ -296,6 +313,8 @@ const hubFiles = state<DesktopHubFile[]>([])
 const filesSearch = state('')
 const subscriptions = state<DesktopSubscription[]>([])
 const savedSearches = state<DesktopSavedSearch[]>([])
+const labels = state<DesktopLabel[]>([])
+const defaultMeetingUrl = state('')
 const calendarOpen = state(false)
 const calendarEvents = state<DesktopCalendarInvite[]>([])
 const calendarFreeSlots = state<DesktopFreeSlot[]>([])
@@ -325,6 +344,8 @@ const downloadingIdx = state(-1)
 const calendarConflicts = state<DesktopCalendarInvite[]>([])
 const phishingAlert = state<DesktopPhishingAssessment | null>(null)
 const readingTimeMin = state(0)
+const messageActionItems = state<string[]>([])
+const messageReceipt = state<DesktopReceiptSummary | null>(null)
 const showTranslateBar = state(false)
 const translatedText = state('')
 const translatedLang = state('English')
@@ -398,17 +419,21 @@ const composeForgottenAtt = state(false)
 const composeExternalDomains = state<string[]>([])
 const composeLargeReplyAll = state(false)
 const composeTotalRecipients = state(0)
+const composeAttachmentWarning = state('')
+const composeSendTimeHint = state<{ suggest: boolean, label: string, sendAtMs: number } | null>(null)
 const composeAutoSaveStatus = state('')
 let cancelGhostTimer: (() => void) | null = null
 let cancelDraftSaveTimer: (() => void) | null = null
 
-// Overlays: Command Palette (⌘K), Move-to-Folder (V), Ask AI (⌘⇧K), Cheat Sheet (?)
+// Overlays: Command Palette (⌘K), Move-to-Folder (V), Label Picker (L), Ask AI (⌘⇧K), Cheat Sheet (?)
 const paletteOpen = state(false)
 const paletteQuery = state('')
 const paletteIdx = state(0)
 const paletteSnoozePreview = state<{ dateMs: number, formatted: string } | null>(null)
 const moveFolderOpen = state(false)
 const moveFolderQuery = state('')
+const labelPickerOpen = state(false)
+const labelPickerQuery = state('')
 const askAiOpen = state(false)
 const askAiQuery = state('')
 const askAiAnswer = state('')
@@ -425,11 +450,29 @@ const copyStatus = state('')
 const versionLabel = getAppVersionLabel()
 
 const activeAccountLabel = derived(() => {
+  if (activeLabelId()) {
+    const lbl = labels().find(l => l.id === activeLabelId())
+    return lbl ? `Label: ${lbl.name}` : 'Label'
+  }
   if (activeCustomFolder())
     return activeCustomFolder()
   if (activeAccountId() === 'all')
     return activeWorkspace() === 'all' ? 'All Accounts' : `${activeWorkspace().toUpperCase()} Workspace`
   return accounts().find(a => a.id === activeAccountId())?.email ?? 'All Accounts'
+})
+
+const filteredLabels = derived(() => {
+  const q = labelPickerQuery().trim().toLowerCase()
+  if (!q)
+    return labels()
+  return labels().filter(l => l.name.toLowerCase().includes(q))
+})
+
+const paperTrailTotalsText = derived(() => {
+  const entries = Object.entries(paperTrailTotals())
+  if (entries.length === 0)
+    return ''
+  return entries.map(([cur, val]) => `${cur === 'EUR' ? '€' : cur === 'GBP' ? '£' : '$'}${val.toFixed(2)} ${cur}`).join(' · ')
 })
 
 const navItems = derived<DesktopNavItemContent[]>(() => destinations.map((item) => {
@@ -517,6 +560,7 @@ const paletteCommands = derived<PaletteCommand[]>(() => {
   if (msg) {
     list.push(
       { id: 'ctx-done', title: 'Mark Done / Archive Conversation', subtitle: msg.subject, shortcut: 'E', run: () => void moveSelected('archive', false) },
+      { id: 'ctx-label', title: 'Apply / Create Colored Labels...', subtitle: 'Tag conversation with multiple colored labels', shortcut: 'L', run: () => openLabelPicker() },
       { id: 'ctx-move', title: 'Move to Folder...', subtitle: 'Move conversation to Inbox, Archive, Trash, or custom IMAP folder', shortcut: 'V', run: () => openMoveFolder() },
       { id: 'ctx-snooze', title: 'Snooze / Remind Me...', subtitle: 'Hide until later today, tomorrow, or type "snooze fri 9am"', shortcut: 'H', run: () => showSnoozeMenu.set(true) },
       { id: 'ctx-pin', title: msg.isPinned ? 'Unpin Conversation' : 'Pin to Top of Inbox', subtitle: msg.subject, shortcut: 'S', run: () => void togglePin(msg, false) },
@@ -671,12 +715,14 @@ async function loadAccounts(): Promise<void> {
 
 async function loadWorkspaceExtras(): Promise<void> {
   try {
-    const [sp, gk, fld, snips, saved] = await Promise.all([
+    const [sp, gk, fld, snips, saved, lbls, wprefs] = await Promise.all([
       fetchSplits(activeAccountId()),
       fetchGatekeeper(activeAccountId()),
       fetchCustomFolders(activeAccountId()),
       fetchSnippets(),
       fetchSavedSearches(),
+      fetchLabels(),
+      fetchWorkspacePreferences(),
     ])
     splits.set(sp.splits)
     splitCounts.set(sp.counts)
@@ -685,8 +731,98 @@ async function loadWorkspaceExtras(): Promise<void> {
     customFolders.set(fld.folders)
     snippets.set(snips.snippets)
     savedSearches.set(saved.searches)
+    labels.set(lbls.labels)
+    defaultMeetingUrl.set(wprefs.defaultMeetingUrl || '')
   }
   catch {}
+}
+
+async function loadPaperTrailTotals(): Promise<void> {
+  try {
+    const res = await fetchPaperTrailSummary(activeAccountId())
+    paperTrailItems.set(res.items)
+    paperTrailTotals.set(res.totalsByCurrency)
+  }
+  catch {}
+}
+
+async function runExportPaperTrailCsv(): Promise<void> {
+  try {
+    const res = await exportPaperTrailCsv(activeAccountId())
+    showToast(`Exported ${res.count} receipts to Downloads/${res.filename}`)
+  }
+  catch (err) {
+    showToast(err instanceof Error ? err.message : 'Receipt CSV export failed.')
+  }
+}
+
+function openLabelPicker(): void {
+  if (!selectedMessage()) {
+    showToast('Select a conversation to label.')
+    return
+  }
+  labelPickerQuery.set('')
+  labelPickerOpen.set(true)
+}
+
+function selectLabelFilter(labelId: string): void {
+  activeLabelId.set(activeLabelId() === labelId ? '' : labelId)
+  activeCustomFolder.set('')
+  activeSection.set('inbox')
+  void loadMessages(false)
+}
+
+async function toggleLabelOnSelected(labelId: string): Promise<void> {
+  const msg = selectedMessage()
+  if (!msg)
+    return
+  try {
+    const res = await toggleMessageLabel(msg.accountId, msg.folder, msg.uid, labelId)
+    labels.set(res.allLabels)
+    const key = messageKey(msg)
+    selectedMessage.set({ ...msg, labels: res.labels })
+    messages.set(messages().map(item => (messageKey(item) === key ? { ...item, labels: res.labels } : item)))
+    showToast(res.assigned ? 'Applied label' : 'Removed label')
+  }
+  catch (err) {
+    showToast(err instanceof Error ? err.message : 'Could not update label.')
+  }
+}
+
+async function createAndApplyLabel(): Promise<void> {
+  const name = labelPickerQuery().trim()
+  if (!name)
+    return
+  const palette = ['#2563eb', '#7c3aed', '#0d9488', '#d97706', '#e11d48', '#059669', '#0284c7']
+  const color = palette[labels().length % palette.length]!
+  try {
+    const res = await saveLabel({ name, color })
+    labels.set(res.labels)
+    labelPickerQuery.set('')
+    if (selectedMessage())
+      await toggleLabelOnSelected(res.label.id)
+    showToast(`Created & applied label "${res.label.name}"`)
+  }
+  catch (err) {
+    showToast(err instanceof Error ? err.message : 'Could not create label.')
+  }
+}
+
+async function removeLabelDef(id: string): Promise<void> {
+  try {
+    const res = await deleteLabel(id)
+    labels.set(res.labels)
+    if (activeLabelId() === id) {
+      activeLabelId.set('')
+      void loadMessages(false)
+    }
+    showToast('Deleted label')
+  }
+  catch {}
+}
+
+function openCleanLink(url: string): void {
+  openExternalUrl(cleanExternalUrl(url))
 }
 
 async function loadMessages(preserveSelection = true): Promise<void> {
@@ -698,9 +834,10 @@ async function loadMessages(preserveSelection = true): Promise<void> {
     const res = await fetchDesktopMessages({
       account: activeAccountId(),
       workspace: activeWorkspace(),
-      folder: activeCustomFolder() ? undefined : folder,
+      folder: activeCustomFolder() || activeLabelId() ? undefined : folder,
       folderName: activeCustomFolder() || undefined,
-      split: folder === 'inbox' && !activeCustomFolder() && !searchQuery().trim() ? activeSplitId() : undefined,
+      split: folder === 'inbox' && !activeCustomFolder() && !activeLabelId() && !searchQuery().trim() ? activeSplitId() : undefined,
+      label: activeLabelId() || undefined,
       q: searchQuery(),
       unread: listFilter() === 'unread',
       starred: listFilter() === 'starred' || folder === 'starred',
@@ -710,6 +847,8 @@ async function loadMessages(preserveSelection = true): Promise<void> {
     messages.set(res.items)
     if (res.splitCounts)
       splitCounts.set(res.splitCounts)
+    if (folder === 'paper-trail')
+      void loadPaperTrailTotals()
     agentError.set('')
 
     const current = selectedMessage()
@@ -773,6 +912,8 @@ async function openMessage(msg: DesktopMailMessage): Promise<void> {
   calendarConflicts.set([])
   phishingAlert.set(null)
   readingTimeMin.set(0)
+  messageActionItems.set([])
+  messageReceipt.set(null)
   showTranslateBar.set(false)
   translatedText.set('')
   if (isSpeaking()) {
@@ -796,6 +937,8 @@ async function openMessage(msg: DesktopMailMessage): Promise<void> {
     calendarConflicts.set(res.calendarConflicts ?? [])
     phishingAlert.set(res.phishing ?? null)
     readingTimeMin.set(res.readingTimeMin ?? 0)
+    messageActionItems.set(res.actionItems ?? [])
+    messageReceipt.set(res.receipt ?? null)
     if (res.ai?.summary)
       aiSummary.set(res.ai.summary)
     if (res.ai?.instantReplies?.length)
@@ -1910,13 +2053,34 @@ function openCompose(preset?: {
   composeExternalDomains.set([])
   composeLargeReplyAll.set(false)
   composeTotalRecipients.set(0)
+  composeAttachmentWarning.set('')
+  composeSendTimeHint.set(null)
   composeAutoSaveStatus.set('')
   composeOpen.set(true)
 }
 
 function onComposeBodyChanged(next: string): void {
-  // Inline `;shortcut ` auto-expansion for snippets
+  // Inline Compose slash commands: `/meet `, `/times `, `/intro `, `/summary `
   let resolved = next
+  if (/(?:^|\s)\/meet\s$/i.test(resolved)) {
+    const link = defaultMeetingUrl() || 'https://cal.com/'
+    resolved = resolved.replace(/\/meet\s$/i, `${link} `)
+    showToast(defaultMeetingUrl() ? 'Inserted your /meet link' : 'Inserted placeholder link - customize in Settings -> General')
+  }
+  else if (/(?:^|\s)\/times\s$/i.test(resolved)) {
+    resolved = resolved.replace(/\/times\s$/i, '')
+    void insertAvailableTimesIntoCompose()
+  }
+  else if (/(?:^|\s)\/intro\s$/i.test(resolved)) {
+    resolved = resolved.replace(/\/intro\s$/i, 'Moving you to Bcc to save your inbox - thanks for the intro! ')
+    showToast('Expanded /intro template')
+  }
+  else if (/(?:^|\s)\/summary\s$/i.test(resolved) && aiSummary()?.tldr) {
+    resolved = resolved.replace(/\/summary\s$/i, `${aiSummary()!.tldr} `)
+    showToast('Inserted thread summary')
+  }
+
+  // Inline `;shortcut ` auto-expansion for snippets
   const trigMatch = resolved.match(/(?:^|\s);([a-z0-9_-]{2,24})\s$/i)
   if (trigMatch) {
     const key = trigMatch[1]!.toLowerCase()
@@ -1966,17 +2130,21 @@ function onComposeBodyChanged(next: string): void {
       if (!composeOpen())
         return
       try {
+        const attachmentBytes = composeAttachments().reduce((sum, f) => sum + (f.size || 0), 0)
         const guard = await checkComposeGuardrails(composeSubject(), composeBody(), composeAttachments().length, {
           accountId: composeAccountId(),
           to: composeTo(),
           cc: composeCc(),
           bcc: composeBcc(),
+          attachmentBytes,
         })
         composeGuardSecrets.set(guard.secrets)
         composeForgottenAtt.set(guard.forgottenAttachment)
         composeExternalDomains.set(guard.externalDomains)
         composeLargeReplyAll.set(guard.largeReplyAll)
         composeTotalRecipients.set(guard.totalRecipients)
+        composeAttachmentWarning.set(guard.attachmentWarning || '')
+        composeSendTimeHint.set(guard.sendTimeHint ?? null)
       }
       catch {}
       if (composeTo().trim() || composeSubject().trim() || composeBody().trim().length > 8) {
@@ -2472,7 +2640,9 @@ async function jumpToCitation(c: { accountId: string, folder: string, uid: numbe
 async function loadSpecialSection(id: Section): Promise<void> {
   if (id === 'briefing') {
     try {
-      briefing.set(await fetchMailHomeBriefing())
+      const [b, an] = await Promise.all([fetchMailHomeBriefing(), fetchInboxAnalytics()])
+      briefing.set(b)
+      inboxAnalytics.set(an.analytics)
     }
     catch {}
   }
@@ -2524,6 +2694,7 @@ function openSection(id: string): void {
     return
   activeSection.set(match.id)
   activeCustomFolder.set('')
+  activeLabelId.set('')
   selectMode.set(false)
   selectedKeys.set([])
   if (match.kind === 'mailbox')
@@ -2623,7 +2794,7 @@ function handleGlobalKey(ev: KeyEventPayload): void {
   const action = shortcutRouter.resolve(ev, {
     editingText: editingTextInput(),
     composeOpen: composeOpen(),
-    overlayOpen: paletteOpen() || moveFolderOpen() || askAiOpen() || cheatSheetOpen(),
+    overlayOpen: paletteOpen() || moveFolderOpen() || labelPickerOpen() || askAiOpen() || cheatSheetOpen(),
   })
   if (!action)
     return
@@ -2633,6 +2804,8 @@ function handleGlobalKey(ev: KeyEventPayload): void {
       paletteOpen.set(false)
     else if (moveFolderOpen())
       moveFolderOpen.set(false)
+    else if (labelPickerOpen())
+      labelPickerOpen.set(false)
     else if (askAiOpen())
       askAiOpen.set(false)
     else if (cheatSheetOpen())
@@ -2649,6 +2822,8 @@ function handleGlobalKey(ev: KeyEventPayload): void {
     stepSelection(-1)
   else if (action === 'archive')
     void moveSelected('archive', false)
+  else if (action === 'label-message')
+    openLabelPicker()
   else if (action === 'move-folder')
     openMoveFolder()
   else if (action === 'print-thread')
@@ -3043,6 +3218,25 @@ onMount(() => {
           <span :if="!focusMode() && acc.inboxUnread > 0" data-native="Text" class="shrink-0 font-mono text-[11px]" :style="theme().caption" :text="String(acc.inboxUnread)"></span>
         </div>
 
+        <!-- Colored Multi-Labels -->
+        <div :if="labels().length > 0" data-native="View" class="flex-col gap-[2px] pt-[6px]">
+          <span data-native="Text" class="pb-[2px] px-[10px] font-semibold text-[10px]" :style="theme().caption" text="LABELS"></span>
+          <div
+            :for="lbl in labels()"
+            :key="lbl.id"
+            data-native="Pressable"
+            class="flex-row gap-[7px] items-center justify-between px-[10px] h-[25px] rounded-[7px]"
+            :style="activeLabelId() === lbl.id ? theme().selected : theme().plain"
+            @click="selectLabelFilter(lbl.id)"
+          >
+            <div data-native="View" class="flex-1 flex-row gap-[7px] items-center min-w-0">
+              <div data-native="View" class="shrink-0 h-[7px] w-[7px] rounded-full" :style="{ backgroundColor: lbl.color }"></div>
+              <span data-native="Text" class="flex-1 min-w-0 text-[11.5px]" :numberOfLines="1" :style="theme().sidebarText" :text="lbl.name"></span>
+            </div>
+            <span :if="lbl.count > 0" data-native="Text" class="shrink-0 font-mono text-[10.5px]" :style="theme().caption" :text="String(lbl.count)"></span>
+          </div>
+        </div>
+
         <!-- Saved Smart Searches -->
         <div :if="savedSearches().length > 0" data-native="View" class="flex-col gap-[2px] pt-[6px]">
           <span data-native="Text" class="pb-[2px] px-[10px] font-semibold text-[10px]" :style="theme().caption" text="SAVED SEARCHES"></span>
@@ -3253,6 +3447,25 @@ onMount(() => {
           </View>
         </View>
       </View>
+    </View>
+
+    <!-- Paper Trail Receipt Totals & Accounting CSV Export Bar -->
+    <View
+      :if="activeSection() === 'paper-trail'"
+      class="flex-row gap-[8px] items-center justify-between px-[14px] py-[7px] border-b"
+      :style="theme().card"
+    >
+      <View class="flex-row gap-[8px] items-center">
+        <Icon symbol="doc.text.magnifyingglass" class="h-[12px] w-[12px]" :style="theme().link" />
+        <Text
+          class="font-semibold text-[12px]"
+          :style="theme().text"
+          :text="paperTrailItems().length > 0 ? ('Paper Trail: ' + paperTrailItems().length + ' parsed receipts · ' + paperTrailTotalsText()) : 'Paper Trail: Receipts, invoices & order confirmations'"
+        />
+      </View>
+      <Pressable class="px-[10px] py-[4px] rounded-full" :style="theme().primary" @click="runExportPaperTrailCsv()">
+        <Text class="font-semibold text-[11px]" :style="theme().onPrimary" text="Export Receipts CSV" />
+      </Pressable>
     </View>
 
     <!-- Hey Focus & Reply Stack Banner (Set Aside rapid-fire triage) -->
@@ -3540,6 +3753,19 @@ onMount(() => {
                     </View>
                   </View>
 
+                  <!-- Inline Colored Label Pills -->
+                  <View :if="(msg.labels || []).length > 0" class="flex-row flex-wrap gap-[4px] pt-[2px]">
+                    <View
+                      :for="lb in msg.labels || []"
+                      :key="lb.id"
+                      class="flex-row gap-[3px] items-center px-[6px] py-[1px] rounded-full"
+                      :style="theme().button"
+                    >
+                      <View class="h-[5px] w-[5px] rounded-full" :style="{ backgroundColor: lb.color }" />
+                      <Text class="font-medium text-[9.5px]" :style="theme().text" :text="lb.name" />
+                    </View>
+                  </View>
+
                   <!-- Inline Attachment Chips in Cozy Density -->
                   <View :if="density() === 'cozy' && msg.attachments.length > 0" class="flex-row flex-wrap gap-[4px] pt-[3px]">
                     <View :for="att in msg.attachments.slice(0, 2)" :key="att.filename" class="flex-row gap-[3px] items-center px-[6px] py-[2px] rounded-[5px]" :style="theme().button">
@@ -3606,6 +3832,9 @@ onMount(() => {
                 </Pressable>
                 <Pressable class="items-center justify-center px-[7px] h-[26px] rounded-[7px]" :style="isSpeaking() ? theme().selected : theme().button" @click="toggleSpeakSelected()">
                   <Text class="font-medium text-[10.5px]" :style="isSpeaking() ? theme().link : theme().text" :text="isSpeaking() ? 'Stop' : 'Listen'" />
+                </Pressable>
+                <Pressable class="items-center justify-center px-[7px] h-[26px] rounded-[7px]" :style="theme().button" @click="openLabelPicker()">
+                  <Text class="font-medium text-[10.5px]" :style="theme().text" text="Label" />
                 </Pressable>
                 <Pressable class="items-center justify-center px-[7px] h-[26px] rounded-[7px]" :style="theme().button" @click="openMoveFolder()">
                   <Text class="font-medium text-[10.5px]" :style="theme().text" text="Move" />
@@ -3688,6 +3917,15 @@ onMount(() => {
                     <View class="flex-row flex-wrap gap-[8px] items-center">
                       <Text :if="selectedMessage()?.customTitle" class="text-[11px]" :style="theme().caption" :text="'Original subject: ' + selectedMessage()?.subject" />
                       <Text :if="readingTimeMin() > 0" class="text-[11px]" :style="theme().caption" :text="readingTimeMin() + ' min read'" />
+                      <View
+                        :for="lb in selectedMessage()?.labels || []"
+                        :key="lb.id"
+                        class="flex-row gap-[4px] items-center px-[7px] py-[2px] rounded-full"
+                        :style="theme().button"
+                      >
+                        <View class="h-[6px] w-[6px] rounded-full" :style="{ backgroundColor: lb.color }" />
+                        <Text class="font-medium text-[10px]" :style="theme().text" :text="lb.name" />
+                      </View>
                     </View>
                   </View>
                   <View class="flex-row flex-wrap gap-[5px] items-center shrink-0">
@@ -3764,9 +4002,35 @@ onMount(() => {
                     <Icon symbol="shippingbox.fill" class="h-[13px] w-[13px]" :style="theme().link" />
                     <Text class="font-semibold text-[12px]" :style="theme().text" :text="(selectedMessage()?.tracking?.carrier || '') + ' Package · ' + (selectedMessage()?.tracking?.code || '')" />
                   </View>
-                  <Pressable class="px-[10px] py-[4px] rounded-[7px]" :style="theme().button" @click="selectedMessage()?.tracking?.url && openExternalUrl(selectedMessage()!.tracking!.url)">
+                  <Pressable class="px-[10px] py-[4px] rounded-[7px]" :style="theme().button" @click="selectedMessage()?.tracking?.url && openCleanLink(selectedMessage()!.tracking!.url)">
                     <Text class="font-medium text-[11px]" :style="theme().link" text="Track Package" />
                   </Pressable>
+                </View>
+
+                <!-- Structured Receipt / Invoice Card -->
+                <View :if="messageReceipt()" class="flex-row items-center justify-between px-[14px] py-[9px] rounded-[11px]" :style="theme().card">
+                  <View class="flex-row gap-[8px] items-center">
+                    <Icon symbol="creditcard.fill" class="h-[13px] w-[13px]" :style="theme().good" />
+                    <Text
+                      class="font-semibold text-[12.5px]"
+                      :style="theme().text"
+                      :text="messageReceipt()!.merchant + ' · ' + messageReceipt()!.formattedAmount + ' · ' + messageReceipt()!.status + (messageReceipt()!.invoiceNumber ? (' · #' + messageReceipt()!.invoiceNumber) : '')"
+                    />
+                  </View>
+                  <Pressable class="px-[9px] py-[4px] rounded-[7px]" :style="theme().button" @click="openSection('paper-trail')">
+                    <Text class="font-medium text-[10.5px]" :style="theme().link" text="Paper Trail" />
+                  </Pressable>
+                </View>
+
+                <!-- Detected Action Items & Deadlines Card -->
+                <View :if="messageActionItems().length > 0" class="flex-col gap-[5px] px-[14px] py-[10px] rounded-[11px]" :style="theme().card">
+                  <View class="flex-row items-center justify-between">
+                    <Text class="font-semibold text-[10.5px]" :style="theme().caption" text="ACTION ITEMS &amp; REQUESTS DETECTED" />
+                    <Pressable class="px-[7px] py-[2px] rounded-[6px]" :style="theme().button" @click="copyToClipboard(messageActionItems().map(x => '- [ ] ' + x).join('\n')) && showToast('Copied action items checklist')">
+                      <Text class="text-[10px]" :style="theme().link" text="Copy Checklist" />
+                    </Pressable>
+                  </View>
+                  <Text :for="act in messageActionItems()" :key="act" class="text-[11.5px]" :style="theme().text" :text="'[ ] ' + act" />
                 </View>
 
                 <!-- Calendar Invite (.ics) Card with Conflict Check & RFC 5546 RSVP -->
@@ -3903,7 +4167,7 @@ onMount(() => {
                             <Text class="font-semibold text-[11.5px]" :style="theme().text" :text="row.value" />
                           </View>
                         </View>
-                        <Pressable :if="blk.type === 'cta'" class="flex-row gap-[5px] items-center self-start px-[12px] py-[6px] rounded-[8px]" :style="theme().primary" @click="openExternalUrl(blk.url)">
+                        <Pressable :if="blk.type === 'cta'" class="flex-row gap-[5px] items-center self-start px-[12px] py-[6px] rounded-[8px]" :style="theme().primary" @click="openCleanLink(blk.url)">
                           <Text class="font-semibold text-[11.5px]" :style="theme().onPrimary" :text="blk.label" />
                           <Icon symbol="arrow.up.right" class="h-[10px] w-[10px]" :style="theme().onPrimary" />
                         </Pressable>
@@ -3928,7 +4192,7 @@ onMount(() => {
                 <View :if="(selectedMessage()?.links || []).length > 0" class="flex-col gap-[5px]">
                   <Text class="font-semibold text-[10px]" :style="theme().caption" text="LINKS IN MESSAGE" />
                   <View class="flex-row flex-wrap gap-[5px]">
-                    <Pressable :for="lnk in selectedMessage()?.links || []" :key="lnk.url" class="flex-row gap-[5px] items-center px-[9px] py-[4px] rounded-full" :style="theme().button" @click="openExternalUrl(lnk.url)">
+                    <Pressable :for="lnk in selectedMessage()?.links || []" :key="lnk.url" class="flex-row gap-[5px] items-center px-[9px] py-[4px] rounded-full" :style="theme().button" @click="openCleanLink(lnk.url)">
                       <Icon symbol="arrow.up.right.square" class="h-[10px] w-[10px]" :style="theme().link" />
                       <Text class="font-medium text-[11px]" :style="theme().link" :text="lnk.label" />
                     </Pressable>
@@ -4125,6 +4389,41 @@ onMount(() => {
           <View :if="catchUpDigest()!.fyi.length > 0" class="flex-col gap-[4px]">
             <Text class="font-semibold text-[10.5px]" :style="theme().caption" text="FYI SUMMARY" />
             <Text :for="line in catchUpDigest()!.fyi" :key="line" class="text-[11.5px]" :style="theme().secondary" :text="'- ' + line" />
+          </View>
+        </View>
+
+        <!-- Local-Only Inbox Velocity & Noisy Senders Insights (Zero Telemetry) -->
+        <View :if="inboxAnalytics()" class="flex-col gap-[10px] p-[15px] rounded-[12px]" :style="theme().card">
+          <Text class="font-semibold text-[11px]" :style="theme().caption" text="PRIVATE INBOX VELOCITY (LOCAL ONLY)" />
+          <View class="flex-row flex-wrap gap-[8px]">
+            <View class="flex-1 flex-col gap-[2px] p-[10px] rounded-[9px]" :style="theme().field">
+              <Text class="font-bold text-[16px]" :style="theme().link" :text="String(inboxAnalytics()!.streakDays) + 'd'" />
+              <Text class="text-[10.5px]" :style="theme().secondary" text="Triage Streak" />
+            </View>
+            <View class="flex-1 flex-col gap-[2px] p-[10px] rounded-[9px]" :style="theme().field">
+              <Text class="font-bold text-[16px]" :style="theme().good" :text="String(inboxAnalytics()!.clearedToday)" />
+              <Text class="text-[10.5px]" :style="theme().secondary" text="Cleared Today" />
+            </View>
+            <View class="flex-1 flex-col gap-[2px] p-[10px] rounded-[9px]" :style="theme().field">
+              <Text class="font-bold text-[16px]" :style="theme().text" :text="String(inboxAnalytics()!.cleared7d)" />
+              <Text class="text-[10.5px]" :style="theme().secondary" text="Cleared (7d)" />
+            </View>
+            <View class="flex-1 flex-col gap-[2px] p-[10px] rounded-[9px]" :style="theme().field">
+              <Text class="font-bold text-[16px]" :style="theme().text" :text="inboxAnalytics()!.medianReplyMinutes !== null ? (inboxAnalytics()!.medianReplyMinutes + 'm') : '-'" />
+              <Text class="text-[10.5px]" :style="theme().secondary" text="Median Reply" />
+            </View>
+          </View>
+          <View :if="inboxAnalytics()!.noisySenders.length > 0" class="flex-col gap-[5px] pt-[4px]">
+            <Text class="font-semibold text-[10px]" :style="theme().caption" text="TOP NOISIEST SENDERS (30D)" />
+            <View :for="ns in inboxAnalytics()!.noisySenders" :key="ns.senderEmail" class="flex-row gap-[8px] items-center justify-between px-[9px] py-[6px] rounded-[8px]" :style="theme().field">
+              <View class="flex-1 flex-col min-w-0">
+                <Text class="font-medium text-[12px]" :numberOfLines="1" :style="theme().text" :text="ns.senderName" />
+                <Text class="text-[10.5px]" :numberOfLines="1" :style="theme().secondary" :text="ns.senderEmail + ' · ' + ns.totalCount + ' emails (' + ns.unreadCount + ' unread)'" />
+              </View>
+              <Pressable class="shrink-0 px-[8px] py-[4px] rounded-[6px]" :style="theme().button" @click="sweepSender(ns.senderEmail, 'archive', true)">
+                <Text class="font-medium text-[10.5px]" :style="theme().alert" text="Sweep &amp; Block" />
+              </Pressable>
+            </View>
           </View>
         </View>
 
@@ -4443,6 +4742,53 @@ onMount(() => {
       </View>
     </View>
 
+    <!-- Colored Multi-Label Picker Overlay (L) -->
+    <View :if="labelPickerOpen()" class="absolute bottom-[20px] left-[20px] right-[20px] top-[52px] items-center justify-start pt-[28px]">
+      <View class="flex-col gap-[8px] p-[14px] w-[420px] border rounded-[14px]" :style="theme().popover">
+        <View class="flex-row items-center justify-between">
+          <Text class="font-semibold text-[13.5px]" :style="theme().text" text="Apply Labels (L)" />
+          <Pressable class="px-[6px] py-[2px] rounded-[6px]" :style="theme().button" @click="labelPickerOpen.set(false)">
+            <Text class="text-[10.5px]" :style="theme().secondary" text="Esc" />
+          </Pressable>
+        </View>
+        <View class="flex-row gap-[6px]">
+          <TextInput
+            :bordered="false"
+            class="flex-1 px-[10px] h-[30px] text-[12.5px] rounded-[8px]"
+            :style="theme().field"
+            placeholder="Filter labels or type new label name + Return..."
+            :value="labelPickerQuery()"
+            @focus="editingTextInput.set(true)"
+            @blur="editingTextInput.set(false)"
+            @input="labelPickerQuery.set(readEventText($event))"
+            @submit="filteredLabels().length > 0 && labelPickerQuery().trim().toLowerCase() === filteredLabels()[0]!.name.toLowerCase() ? toggleLabelOnSelected(filteredLabels()[0]!.id) : createAndApplyLabel()"
+          />
+          <Pressable :if="labelPickerQuery().trim().length > 0" class="items-center justify-center px-[10px] h-[30px] rounded-[8px]" :style="theme().primary" @click="createAndApplyLabel()">
+            <Text class="font-semibold text-[11px]" :style="theme().onPrimary" text="+ Create" />
+          </Pressable>
+        </View>
+        <ScrollView class="max-h-[260px]">
+          <View class="flex-col gap-[3px]">
+            <View
+              :for="lb in filteredLabels()"
+              :key="lb.id"
+              class="flex-row gap-[6px] items-center justify-between px-[10px] py-[6px] rounded-[8px]"
+              :style="(selectedMessage()?.labels || []).some(x => x.id === lb.id) ? theme().selected : theme().plain"
+            >
+              <Pressable class="flex-1 flex-row gap-[8px] items-center min-w-0" @click="toggleLabelOnSelected(lb.id)">
+                <View class="shrink-0 h-[9px] w-[9px] rounded-full" :style="{ backgroundColor: lb.color }" />
+                <Text class="flex-1 font-medium text-[12.5px]" :numberOfLines="1" :style="theme().text" :text="lb.name" />
+                <Icon :if="(selectedMessage()?.labels || []).some(x => x.id === lb.id)" symbol="checkmark" class="h-[11px] w-[11px]" :style="theme().link" />
+              </Pressable>
+              <Pressable class="items-center justify-center h-[18px] w-[18px] rounded-[4px]" @click="removeLabelDef(lb.id)">
+                <Icon symbol="trash" class="h-[9px] w-[9px]" :style="theme().caption" />
+              </Pressable>
+            </View>
+          </View>
+        </ScrollView>
+      </View>
+    </View>
+
     <!-- Ask AI Modal (⇧⌘K) -->
     <View :if="askAiOpen()" class="absolute bottom-[20px] left-[20px] right-[20px] top-[52px] items-center justify-start pt-[24px]">
       <View class="flex-col gap-[10px] p-[16px] w-[580px] border rounded-[14px]" :style="theme().popover">
@@ -4625,7 +4971,7 @@ onMount(() => {
               <Text class="text-[10.5px]" :style="theme().text" text="Link" />
             </Pressable>
           </View>
-          <Text class="text-[10px]" :style="theme().caption" :text="composeWordCount() + ' words · type ;shortcut + space to expand snippets'" />
+          <Text class="text-[10px]" :style="theme().caption" :text="composeWordCount() + ' words · ;snippet or /meet /times /intro'" />
         </View>
 
         <!-- Multiline Live Markdown Editor + Native Ghost-Text AI Completion (Tab to accept!) -->
@@ -4636,7 +4982,7 @@ onMount(() => {
           :ghostText="composeGhostText()"
           class="px-[10px] py-[8px] h-[145px] text-[12.5px] rounded-[8px]"
           :style="theme().field"
-          placeholder="Write your message in Markdown (Tab accepts AI ghost-text)..."
+          placeholder="Write your message in Markdown (Tab accepts AI ghost-text, /meet or ;snippet expands)..."
           :value="composeBody()"
           @focus="editingTextInput.set(true)"
           @blur="editingTextInput.set(false)"
@@ -4644,12 +4990,21 @@ onMount(() => {
           @accept-completion="acceptGhostCompletion()"
         />
 
-        <!-- Outbound Secret-Leak, Forgotten Attachment & External Recipient Guardrails (@stacksjs/security) -->
-        <View :if="composeGuardSecrets().length > 0 || composeForgottenAtt() || composeExternalDomains().length > 0 || composeLargeReplyAll()" class="flex-col gap-[3px] px-[10px] py-[7px] rounded-[8px]" :style="theme().card">
+        <!-- Outbound Secret-Leak, Forgotten Attachment, External Recipient & Size Guardrails (@stacksjs/security) -->
+        <View :if="composeGuardSecrets().length > 0 || composeForgottenAtt() || composeExternalDomains().length > 0 || composeLargeReplyAll() || composeAttachmentWarning()" class="flex-col gap-[3px] px-[10px] py-[7px] rounded-[8px]" :style="theme().card">
           <Text :if="composeGuardSecrets().length > 0" class="font-semibold text-[11px]" :style="theme().alert" :text="'Secret Leak Warning: detected ' + composeGuardSecrets().join(', ') + ' in your draft!'" />
           <Text :if="composeForgottenAtt()" class="font-medium text-[11px]" :style="theme().caution" text="Did you forget to attach a file? Your message mentions an attachment." />
           <Text :if="composeExternalDomains().length > 0" class="font-medium text-[11px]" :style="theme().caution" :text="'External recipients: ' + composeExternalDomains().join(', ')" />
           <Text :if="composeLargeReplyAll()" class="font-semibold text-[11px]" :style="theme().alert" :text="'Large Reply-All Warning: sending to ' + composeTotalRecipients() + ' recipients'" />
+          <Text :if="composeAttachmentWarning()" class="font-semibold text-[11px]" :style="theme().alert" :text="composeAttachmentWarning()" />
+        </View>
+
+        <!-- Optimal Send-Time Suggestion (Late Night / Weekend) -->
+        <View :if="composeSendTimeHint()?.suggest" class="flex-row gap-[8px] items-center justify-between px-[10px] py-[6px] rounded-[8px]" :style="theme().selected">
+          <Text class="text-[11px]" :style="theme().text" :text="composeSendTimeHint()!.label" />
+          <Pressable class="px-[9px] py-[3px] rounded-full" :style="theme().primary" @click="composeScheduleInput.set('tomorrow 8:30am'); scheduleCompose('tomorrow_morning')">
+            <Text class="font-semibold text-[10.5px]" :style="theme().onPrimary" text="Schedule" />
+          </Pressable>
         </View>
 
         <!-- Attached Files -->

@@ -65,6 +65,8 @@ import {
   fetchMcpStatus,
   fetchSnippets,
   fetchSplits,
+  fetchWorkspacePreferences,
+  importBackupFromFile,
   loadMailOrigin,
   loadWebmailOrigin,
   probeLocalAi,
@@ -77,6 +79,7 @@ import {
   saveMailRule,
   saveSnippet,
   saveWebmailOrigin,
+  saveWorkspacePreferences,
   syncDesktopAccounts,
   testDesktopAccount,
   toggleGatekeeper,
@@ -285,6 +288,8 @@ async function flipMcpServer(): Promise<void> {
   catch {}
 }
 
+const meetingUrlDraft = state('')
+
 async function runExportBackup(): Promise<void> {
   try {
     const res = await exportBackupToFile()
@@ -292,6 +297,32 @@ async function runExportBackup(): Promise<void> {
   }
   catch (err) {
     saveNote.set(err instanceof Error ? err.message : 'Backup export failed.')
+  }
+}
+
+async function runImportBackup(): Promise<void> {
+  try {
+    const res = await importBackupFromFile()
+    if (res.cancelled)
+      return
+    saveNote.set(`Imported ${res.filename}: ${res.importedSnippets ?? 0} snippets, ${res.importedSplits ?? 0} splits, ${res.importedRules ?? 0} rules, ${res.importedLabels ?? 0} labels`)
+    notifyOtherWindows({ type: 'mail:accounts' })
+    notifyOtherWindows({ type: 'mail:snippets' })
+  }
+  catch (err) {
+    saveNote.set(err instanceof Error ? err.message : 'Backup import failed.')
+  }
+}
+
+async function saveMeetingUrl(): Promise<void> {
+  try {
+    const res = await saveWorkspacePreferences({ defaultMeetingUrl: meetingUrlDraft().trim() })
+    meetingUrlDraft.set(res.defaultMeetingUrl)
+    saveNote.set(res.defaultMeetingUrl ? 'Saved default meeting link for /meet.' : 'Cleared default meeting link.')
+    notifyOtherWindows({ type: 'mail:accounts' })
+  }
+  catch (err) {
+    saveNote.set(err instanceof Error ? err.message : 'Could not save meeting link.')
   }
 }
 
@@ -584,8 +615,10 @@ function selectPane(id: string): void {
     void reloadRules()
   else if (match.id === 'ai')
     void reloadAi()
-  else if (match.id === 'general')
+  else if (match.id === 'general') {
     void reloadDiagnostics()
+    void fetchWorkspacePreferences().then(p => meetingUrlDraft.set(p.defaultMeetingUrl)).catch(() => {})
+  }
 }
 
 function broadcastAppearance(): void {
@@ -990,12 +1023,26 @@ onMount(() => {
               <div data-native="Pressable" class="px-[9px] py-[4px] rounded-[7px]" :style="theme().button" @click="runExportBackup()">
                 <span data-native="Text" class="text-[11px]" :style="theme().link" text="Export Setup (.json)"></span>
               </div>
+              <div data-native="Pressable" class="px-[9px] py-[4px] rounded-[7px]" :style="theme().button" @click="runImportBackup()">
+                <span data-native="Text" class="text-[11px]" :style="theme().text" text="Import Setup"></span>
+              </div>
               <div data-native="Pressable" class="px-[9px] py-[4px] rounded-[7px]" :style="theme().button" @click="reloadDiagnostics()">
                 <span data-native="Text" class="text-[11px]" :style="theme().text" text="Refresh"></span>
               </div>
             </div>
           </div>
           <span data-native="Text" class="font-mono text-[11px]" :style="theme().secondary" :text="diagSummary() || 'Loading diagnostics...'"></span>
+        </div>
+
+        <div data-native="View" class="flex-col gap-[8px] p-[14px] rounded-[12px]" :style="theme().card">
+          <span data-native="Text" class="font-semibold text-[13px]" :style="theme().text" text="Default Meeting Link (Compose /meet Slash Command)"></span>
+          <span data-native="Text" class="text-[11px]" :style="theme().secondary" text="Type /meet + space while composing to drop your Zoom, Google Meet, or Cal.com booking link."></span>
+          <div data-native="View" class="flex-row gap-[8px]">
+            <TextInput :bordered="false" class="flex-1 px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="https://cal.com/you/30min or https://meet.google.com/..." :value="meetingUrlDraft()" @input="meetingUrlDraft.set(readEventText($event))" />
+            <div data-native="Pressable" class="items-center justify-center px-[12px] h-[28px] rounded-[8px]" :style="theme().primary" @click="saveMeetingUrl()">
+              <span data-native="Text" class="font-medium text-[11.5px]" :style="theme().onPrimary" text="Save Link"></span>
+            </div>
+          </div>
         </div>
 
         <div data-native="View" class="flex-col gap-[10px] p-[14px] rounded-[12px]" :style="theme().card">
