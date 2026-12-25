@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, extname, join } from 'node:path'
 import process from 'node:process'
+import { createSseChannelHub } from '@stacksjs/security'
 import type { MailAccountConfig, PublicMailAccount } from './accounts'
 import {
   defaultMailAccountsEnvPath,
@@ -10,11 +11,29 @@ import {
   saveLocalAccount,
   toPublicAccount,
 } from './accounts'
+import type { DesktopAiConfig } from './ai-service'
+import {
+  askAiOverEmails,
+  buildLocalVoiceStyle,
+  completeEmailGhostText,
+  discoverLocalAi,
+  generateAutoDraft,
+  generateInstantReplies,
+  loadAiApiKey,
+  rewriteEmailText,
+  saveAiApiKey,
+  summarizeThreadWithAi,
+} from './ai-service'
+import type { RsvpPartstat } from './calendar-ics'
+import { buildCalendarRsvpIcs, computeAvailableSlots, findInviteConflicts, parseNaturalDate } from './calendar-ics'
+import type { GatekeeperDecision, MessageCategory } from './classifier'
+import { checkForgottenAttachment, inspectAttachmentSafety, scanOutgoingTextForSecrets } from './html-blocks'
 import type { FolderRole } from './imap-client'
 import { withImapClient } from './imap-client'
+import { ImapRealtimePool } from './imap-pool'
 import { defaultMailCacheDbPath, MailCacheStore } from './mail-store'
 import type { OutgoingAttachment } from './mime'
-import { guessContentType, sanitizeDownloadFilename } from './mime'
+import { computeThreadKey, guessContentType, markdownToEmailHtml, sanitizeDownloadFilename } from './mime'
 import { sendSmtpMessage, verifySmtpAccount } from './smtp-client'
 
 export interface MailDesktopAgentOptions {
@@ -24,6 +43,7 @@ export interface MailDesktopAgentOptions {
   downloadsDir?: string
   autoSyncOnBoot?: boolean
   enableNotifications?: boolean
+  enableIdlePush?: boolean
 }
 
 export interface AccountSummaryResponse extends PublicMailAccount {
@@ -34,6 +54,11 @@ export interface AccountSummaryResponse extends PublicMailAccount {
   junkTotal: number
   trashTotal: number
   signature: string
+  workspace: 'work' | 'personal' | 'other'
+  displayName: string
+  aliases: string[]
+  quietHoursStart: string
+  quietHoursEnd: string
   syncOk: boolean
   lastSyncedAt: string | null
   syncError: string | null
@@ -51,17 +76,31 @@ function defaultMailDataDir(): string {
   return join(home, '.local', 'share', 'mail-app')
 }
 
-function json(data: unknown, status = 200): Response {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: {
-      'Content-Type': 'application/json',
-      'Cache-Control': 'private, no-store',
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Accept',
-    },
-  })
+function isAllowedLoopbackOrigin(origin: string | null): boolean {
+  if (!origin || origin === 'null')
+    return true
+  try {
+    const parsed = new URL(origin)
+    return parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost'
+  }
+  catch {
+    return false
+  }
+}
+
+function json(data: unknown, status = 200, requestOrigin?: string | null): Response {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'Cache-Control': 'private, no-store',
+    'X-Content-Type-Options': 'nosniff',
+  }
+  if (requestOrigin && isAllowedLoopbackOrigin(requestOrigin) && requestOrigin !== 'null') {
+    headers['Access-Control-Allow-Origin'] = requestOrigin
+    headers.Vary = 'Origin'
+    headers['Access-Control-Allow-Methods'] = 'GET, POST, DELETE, OPTIONS'
+    headers['Access-Control-Allow-Headers'] = 'Content-Type, Accept, Authorization'
+  }
+  return new Response(JSON.stringify(data), { status, headers })
 }
 
 async function readJsonBody(request: Request): Promise<Record<string, any>> {
@@ -93,6 +132,17 @@ function uniqueDownloadPath(dir: string, filename: string): string {
     n++
   }
   return candidate
+}
+
+function isInQuietHours(start: string, end: string, now = new Date()): boolean {
+  if (!start || !end || !/^\d{2}:\d{2}$/.test(start) || !/^\d{2}:\d{2}$/.test(end))
+    return false
+  const [sh, sm] = start.split(':').map(Number)
+  const [eh, em] = end.split(':').map(Number)
+  const cur = now.getHours() * 60 + now.getMinutes()
+  const s = sh! * 60 + sm!
+  const e = eh! * 60 + em!
+  return s <= e ? (cur >= s && cur <= e) : (cur >= s || cur <= e)
 }
 
 function notifyMacosNewMail(title: string, subtitle: string, body: string): void {
@@ -165,16 +215,49 @@ async function pickMacosFiles(): Promise<Array<{ filename: string, path: string,
   return picked
 }
 
+async function saveMacosClipboardImage(scratchDir: string): Promise<{ filename: string, path: string, size: number, contentType: string } | null> {
+  if (process.platform !== 'darwin')
+    return null
+  mkdirSync(scratchDir, { recursive: true })
+  const outPath = join(scratchDir, `screenshot-${Date.now()}.png`)
+  const script = `
+    try
+      set imgData to the clipboard as «class PNGf»
+      set outFile to open for access POSIX file "${outPath.replace(/"/g, '\\"')}" with write permission
+      set eof outFile to 0
+      write imgData to outFile
+      close access outFile
+      return "OK"
+    on error
+      return "NONE"
+    end try
+  `
+  const proc = Bun.spawn(['/usr/bin/osascript', '-e', script], { stdout: 'pipe', stderr: 'pipe' })
+  const [code, stdout] = await Promise.all([proc.exited, new Response(proc.stdout).text()])
+  if (code !== 0 || stdout.trim() !== 'OK' || !existsSync(outPath))
+    return null
+  const stat = statSync(outPath)
+  if (stat.size <= 0)
+    return null
+  return { filename: basename(outPath), path: outPath, size: stat.size, contentType: 'image/png' }
+}
+
 export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
   const dataDir = options.dataDir ?? defaultMailDataDir()
   const downloadsDir = options.downloadsDir ?? join(homedir(), 'Downloads')
   mkdirSync(dataDir, { recursive: true })
   const envPath = options.envPath ?? defaultMailAccountsEnvPath()
   const store = new MailCacheStore(options.dbPath ?? defaultMailCacheDbPath(dataDir))
+  const sseHub = createSseChannelHub({ maxBufferPerTenant: 80, maxSubscribersPerTenant: 12, heartbeatIntervalMs: 25_000 })
+  const realtimePool = new ImapRealtimePool()
   const inFlightSync = new Map<string, Promise<{ accountId: string, ok: boolean, synced: number, newUnread: number, error?: string }>>()
   const notifyEnabled = options.enableNotifications ?? (options.autoSyncOnBoot === true)
   let backgroundTimer: ReturnType<typeof setInterval> | null = null
   let schedulerTimer: ReturnType<typeof setInterval> | null = null
+
+  function emitDesktopEvent(event: string, data: unknown): void {
+    sseHub.publish('desktop', event, data)
+  }
 
   function getAccounts(): MailAccountConfig[] {
     return loadDiscoveredAccounts({ envPath, dataDir })
@@ -184,42 +267,110 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
     return getAccounts().find(acc => acc.id === id)
   }
 
+  function ownAccountEmailsSet(): Set<string> {
+    return new Set(getAccounts().map(a => a.email.trim().toLowerCase()).filter(Boolean))
+  }
+
+  async function flushPendingImapOps(): Promise<number> {
+    const ops = store.listPendingOps(30)
+    let flushed = 0
+    for (const op of ops) {
+      if (op.retryCount >= 8)
+        continue
+      const account = findAccount(op.accountId)
+      if (!account || account.sendOnly || !account.password) {
+        store.markPendingOpDone(op.id)
+        continue
+      }
+      try {
+        const payload = JSON.parse(op.payloadJson) as Record<string, any>
+        await withImapClient(account, async (client) => {
+          if (op.opType === 'flags') {
+            if (payload.isRead !== undefined)
+              await client.setFlag(payload.folder, payload.uid, '\\Seen', Boolean(payload.isRead))
+            if (payload.isStarred !== undefined)
+              await client.setFlag(payload.folder, payload.uid, '\\Flagged', Boolean(payload.isStarred))
+          }
+          else if (op.opType === 'move') {
+            await client.moveMessage(payload.fromFolder, payload.uid, payload.targetFolder)
+          }
+          else if (op.opType === 'batch_flags') {
+            await client.setFlagBatch(payload.folder, payload.uids, payload.flag, Boolean(payload.enabled))
+          }
+          else if (op.opType === 'batch_move') {
+            await client.moveMessageBatch(payload.fromFolder, payload.uids, payload.targetFolder)
+          }
+        }, 15_000)
+        store.markPendingOpDone(op.id)
+        flushed++
+      }
+      catch (err) {
+        store.markPendingOpFailed(op.id, err instanceof Error ? err.message : String(err))
+      }
+    }
+    if (flushed > 0)
+      emitDesktopEvent('mail:queue-flushed', { flushed })
+    return flushed
+  }
+
   async function processScheduledAndSnoozed(): Promise<void> {
     const woken = store.wakeDueSnoozed()
-    if (woken.length > 0 && notifyEnabled) {
-      const first = woken[0]!
-      notifyMacosNewMail('Mail', 'Snoozed message returned', `${first.fromName}: ${first.subject}`)
+    if (woken.length > 0) {
+      emitDesktopEvent('mail:snooze-woke', { count: woken.length })
+      if (notifyEnabled) {
+        const first = woken[0]!
+        notifyMacosNewMail('Mail', 'Snoozed message returned', `${first.fromName}: ${first.subject}`)
+      }
     }
 
-    const due = store.takeDueScheduled()
+    const dueFollowUps = store.wakeDueFollowUps()
+    if (dueFollowUps.length > 0) {
+      emitDesktopEvent('mail:followup-due', { count: dueFollowUps.length })
+      if (notifyEnabled) {
+        const first = dueFollowUps[0]!
+        notifyMacosNewMail('Mail', 'Follow-up reminder', `No reply yet: ${first.subject}`)
+      }
+    }
+
+    const due = store.claimDueScheduled()
     for (const item of due) {
       const account = findAccount(item.accountId)
-      if (!account)
+      if (!account) {
+        store.markScheduledFailed(item.id, 'Sender account not found.')
         continue
+      }
       try {
         const attachments = loadOutgoingAttachments(item.attachmentPaths)
         const sent = await sendSmtpMessage(account, {
           to: parseRecipientField(item.toText),
           cc: parseRecipientField(item.ccText),
+          bcc: parseRecipientField(item.bccText),
           subject: item.subject || '(No subject)',
           text: item.body,
+          html: markdownToEmailHtml(item.body),
           inReplyTo: item.inReplyTo || undefined,
           references: item.references || undefined,
           attachments,
         })
+        store.markScheduledSent(item.id)
         if (!account.sendOnly && account.provider === 'custom') {
           const sentFolder = store.resolveFolderName(account.id, 'sent')
           if (sentFolder)
             void withImapClient(account, client => client.appendMessage(sentFolder, sent.raw)).catch(() => {})
         }
+        emitDesktopEvent('mail:scheduled-sent', { id: item.id, subject: item.subject })
         if (notifyEnabled)
           notifyMacosNewMail('Mail', `Scheduled email sent (${account.label})`, item.subject || item.toText)
       }
-      catch {}
+      catch (err) {
+        store.markScheduledFailed(item.id, err instanceof Error ? err.message : String(err))
+      }
     }
+
+    await flushPendingImapOps().catch(() => {})
   }
 
-  async function syncAccount(account: MailAccountConfig, limit = 40): Promise<{
+  async function syncAccount(account: MailAccountConfig, limit = 50): Promise<{
     accountId: string
     ok: boolean
     synced: number
@@ -238,6 +389,10 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       try {
         let synced = 0
         let newUnread = 0
+        const ownEmails = ownAccountEmailsSet()
+        const prefs = store.getAccountPrefs()[account.id]
+        const quietNow = Boolean(prefs && isInQuietHours(prefs.quietHoursStart, prefs.quietHoursEnd))
+
         await withImapClient(account, async (client) => {
           const folders = await client.listFolders()
           store.saveFolders(account.id, folders)
@@ -247,13 +402,13 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
           ]
           const sent = folders.find(f => f.role === 'sent')
           if (sent)
-            targets.push({ name: sent.name, role: 'sent', max: Math.min(limit, 25) })
+            targets.push({ name: sent.name, role: 'sent', max: Math.min(limit, 30) })
           const drafts = folders.find(f => f.role === 'drafts')
           if (drafts)
             targets.push({ name: drafts.name, role: 'drafts', max: Math.min(limit, 15) })
           const archive = folders.find(f => f.role === 'archive')
           if (archive && archive.name !== 'INBOX')
-            targets.push({ name: archive.name, role: 'archive', max: Math.min(limit, 20) })
+            targets.push({ name: archive.name, role: 'archive', max: Math.min(limit, 25) })
           const junk = folders.find(f => f.role === 'junk')
           if (junk)
             targets.push({ name: junk.name, role: 'junk', max: Math.min(limit, 15) })
@@ -263,12 +418,15 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
 
           for (const target of targets) {
             try {
+              const sel = await client.selectFolder(target.name)
+              store.updateFolderUidValidity(account.id, target.name, sel.uidValidity)
               const summaries = await client.fetchRecentHeaders(target.name, target.max)
-              const fresh = store.upsertSummaries(account.id, target.name, target.role, summaries)
+              const fresh = store.upsertSummaries(account.id, target.name, target.role, summaries, { ownAccountEmails: ownEmails })
               synced += summaries.length
               if (fresh.length > 0) {
                 newUnread += fresh.length
-                if (notifyEnabled) {
+                emitDesktopEvent('mail:new', { accountId: account.id, count: fresh.length, subject: fresh[0]!.subject })
+                if (notifyEnabled && !quietNow) {
                   const first = fresh[0]!
                   const subtitle = fresh.length === 1
                     ? `${first.fromName} (${account.label})`
@@ -281,6 +439,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
           }
         })
         store.setSyncStatus(account.id, true, null)
+        emitDesktopEvent('mail:sync', { accountId: account.id, synced, newUnread })
         return { accountId: account.id, ok: true, synced, newUnread }
       }
       catch (err) {
@@ -297,7 +456,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
     return task
   }
 
-  async function syncAllAccounts(limit = 40): Promise<Array<{
+  async function syncAllAccounts(limit = 50): Promise<Array<{
     accountId: string
     ok: boolean
     synced: number
@@ -329,15 +488,23 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         trashTotal: 0,
       }
       const s = statuses[acc.id]
+      const p = prefs[acc.id]
       return {
         ...toPublicAccount(acc),
+        color: p?.color || acc.color,
+        name: p?.displayName || acc.name,
         inboxUnread: c.inboxUnread,
         inboxTotal: c.inboxTotal,
         starred: c.starred,
         sentTotal: c.sentTotal,
         junkTotal: c.junkTotal,
         trashTotal: c.trashTotal,
-        signature: prefs[acc.id]?.signature ?? '',
+        signature: p?.signature ?? '',
+        workspace: p?.workspace ?? 'work',
+        displayName: p?.displayName ?? acc.name,
+        aliases: p?.aliases ?? [],
+        quietHoursStart: p?.quietHoursStart ?? '',
+        quietHoursEnd: p?.quietHoursEnd ?? '',
         syncOk: s ? s.ok : true,
         lastSyncedAt: s?.lastSyncedAt ?? null,
         syncError: s?.error ?? null,
@@ -347,27 +514,46 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
 
   if (options.autoSyncOnBoot) {
     setTimeout(() => {
-      void syncAllAccounts(35).catch(() => {})
-    }, 400)
+      void syncAllAccounts(45).then(() => {
+        if (options.enableIdlePush !== false) {
+          realtimePool.startIdleWatchers(getAccounts(), async (acc) => {
+            await syncAccount(acc, 25)
+          })
+        }
+      }).catch(() => {})
+    }, 350)
     backgroundTimer = setInterval(() => {
       if (inFlightSync.size === 0)
-        void syncAllAccounts(30).catch(() => {})
+        void syncAllAccounts(35).catch(() => {})
     }, 120_000)
     schedulerTimer = setInterval(() => {
       void processScheduledAndSnoozed().catch(() => {})
-    }, 30_000)
+    }, 25_000)
   }
 
   const handler = async (request: Request): Promise<Response> => {
+    const origin = request.headers.get('origin')
+    if (!isAllowedLoopbackOrigin(origin))
+      return json({ ok: false, error: 'Cross-origin request blocked by Mail desktop security policy.' }, 403)
+
     if (request.method === 'OPTIONS')
-      return new Response(null, { status: 204, headers: json({}).headers })
+      return new Response(null, { status: 204, headers: json({}, 200, origin).headers })
 
     const url = new URL(request.url)
     const pathname = url.pathname
+    const reply = (data: unknown, status = 200) => json(data, status, origin)
+
+    // Real-time SSE push stream powered by `@stacksjs/security`
+    if (pathname === '/api/desktop/events' && request.method === 'GET') {
+      return sseHub.createResponse('desktop', {
+        lastEventId: request.headers.get('last-event-id'),
+        signal: request.signal,
+      })
+    }
 
     if (pathname === '/api/desktop/health' && request.method === 'GET') {
       const accounts = buildAccountSummaries()
-      return json({
+      return reply({
         ok: true,
         service: 'mail-desktop-agent',
         envPath,
@@ -378,13 +564,26 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         draftCount: store.draftCount(),
         snoozedCount: store.snoozedCount(),
         scheduledCount: store.scheduledCount(),
+        setAsideCount: store.setAsideCount(),
+        pendingOps: store.pendingOpsCount(),
+        gatekeeperEnabled: store.isGatekeeperEnabled(),
+        gatekeeperPending: store.listGatekeeperPending().length,
         syncing: inFlightSync.size > 0,
+      })
+    }
+
+    if (pathname === '/api/desktop/diagnostics' && request.method === 'GET') {
+      return reply({
+        ok: true,
+        store: store.diagnostics(),
+        idle: realtimePool.statuses(),
+        sseSubscribers: sseHub.subscriberCount('desktop'),
       })
     }
 
     if (pathname === '/api/desktop/accounts' && request.method === 'GET') {
       const accounts = buildAccountSummaries()
-      return json({
+      return reply({
         ok: true,
         envPath,
         envDetected: existsSync(envPath),
@@ -394,6 +593,11 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         draftCount: store.draftCount(),
         snoozedCount: store.snoozedCount(),
         scheduledCount: store.scheduledCount(),
+        setAsideCount: store.setAsideCount(),
+        pendingOps: store.pendingOpsCount(),
+        gatekeeperEnabled: store.isGatekeeperEnabled(),
+        gatekeeperPending: store.listGatekeeperPending().length,
+        splitCounts: store.splitUnreadCounts(),
         syncing: inFlightSync.size > 0,
       })
     }
@@ -402,20 +606,504 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       const body = await readJsonBody(request)
       const accountId = String(body.accountId || '').trim()
       if (!accountId || !findAccount(accountId))
-        return json({ ok: false, error: 'Account not found.' }, 404)
-      store.saveAccountSignature(accountId, String(body.signature ?? ''))
-      return json({ ok: true, accounts: buildAccountSummaries() })
+        return reply({ ok: false, error: 'Account not found.' }, 404)
+      store.saveAccountPrefs(accountId, {
+        ...(body.signature !== undefined ? { signature: String(body.signature) } : {}),
+        ...(body.workspace !== undefined ? { workspace: body.workspace } : {}),
+        ...(body.displayName !== undefined ? { displayName: String(body.displayName) } : {}),
+        ...(body.color !== undefined ? { color: String(body.color) } : {}),
+        ...(Array.isArray(body.aliases) ? { aliases: body.aliases.map(String) } : {}),
+        ...(body.quietHoursStart !== undefined ? { quietHoursStart: String(body.quietHoursStart) } : {}),
+        ...(body.quietHoursEnd !== undefined ? { quietHoursEnd: String(body.quietHoursEnd) } : {}),
+      })
+      return reply({ ok: true, accounts: buildAccountSummaries() })
     }
 
+    if (pathname === '/api/desktop/folders' && request.method === 'GET') {
+      const accountId = url.searchParams.get('account') || 'all'
+      return reply({ ok: true, folders: store.listCustomFolders(accountId) })
+    }
+
+    // Splits CRUD & Mark-Split-Done
+    if (pathname === '/api/desktop/splits' && request.method === 'GET') {
+      const accountId = url.searchParams.get('account') || 'all'
+      return reply({
+        ok: true,
+        splits: store.listSplits(),
+        counts: store.splitUnreadCounts(accountId),
+      })
+    }
+
+    if (pathname === '/api/desktop/splits' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      if (!String(body.name || '').trim())
+        return reply({ ok: false, error: 'Split name is required.' }, 400)
+      const split = store.saveCustomSplit({
+        id: body.id ? String(body.id) : '',
+        name: String(body.name),
+        icon: body.icon ? String(body.icon) : 'sparkles',
+        categories: Array.isArray(body.categories) ? body.categories : undefined,
+        senders: Array.isArray(body.senders) ? body.senders.map(String) : undefined,
+        domains: Array.isArray(body.domains) ? body.domains.map(String) : undefined,
+        keywords: Array.isArray(body.keywords) ? body.keywords.map(String) : undefined,
+        onlyVip: Boolean(body.onlyVip),
+        autoArchive: Boolean(body.autoArchive),
+      })
+      return reply({ ok: true, split, splits: store.listSplits() })
+    }
+
+    if (pathname.startsWith('/api/desktop/splits/') && pathname.endsWith('/mark-done') && request.method === 'POST') {
+      const splitId = decodeURIComponent(pathname.slice('/api/desktop/splits/'.length, -'/mark-done'.length))
+      const body = await readJsonBody(request)
+      const accountId = String(body.accountId || 'all')
+      const items = store.listMessages({ accountId, role: 'inbox', splitId, flat: true, limit: 200 })
+      let archived = 0
+      const byAccFolder = new Map<string, { accountId: string, folder: string, uids: number[] }>()
+      for (const m of items) {
+        const target = store.resolveFolderName(m.accountId, 'archive') || 'Archive'
+        store.moveCachedMessage(m.accountId, m.folder, m.uid, target, 'archive')
+        store.updateFlags(m.accountId, target, m.uid, { isRead: true })
+        archived++
+        const k = `${m.accountId}::${m.folder}`
+        const g = byAccFolder.get(k) ?? { accountId: m.accountId, folder: m.folder, uids: [] }
+        g.uids.push(m.uid)
+        byAccFolder.set(k, g)
+      }
+      for (const g of byAccFolder.values()) {
+        const acc = findAccount(g.accountId)
+        const target = store.resolveFolderName(g.accountId, 'archive')
+        if (acc && target && !acc.sendOnly && acc.password) {
+          void withImapClient(acc, async (client) => {
+            await client.setFlagBatch(g.folder, g.uids, '\\Seen', true)
+            await client.moveMessageBatch(g.folder, g.uids, target)
+          }).catch(() => {
+            store.enqueuePendingOp(g.accountId, 'batch_move', { fromFolder: g.folder, uids: g.uids, targetFolder: target })
+          })
+        }
+      }
+      return reply({ ok: true, archived, accounts: buildAccountSummaries(), splitCounts: store.splitUnreadCounts(accountId) })
+    }
+
+    if (pathname.startsWith('/api/desktop/splits/') && request.method === 'DELETE') {
+      const id = decodeURIComponent(pathname.slice('/api/desktop/splits/'.length))
+      return reply({ ok: store.deleteCustomSplit(id), splits: store.listSplits() })
+    }
+
+    // Spark Gatekeeper
+    if (pathname === '/api/desktop/gatekeeper' && request.method === 'GET') {
+      const accountId = url.searchParams.get('account') || 'all'
+      return reply({
+        ok: true,
+        enabled: store.isGatekeeperEnabled(),
+        pending: store.listGatekeeperPending(accountId),
+      })
+    }
+
+    if (pathname === '/api/desktop/gatekeeper/toggle' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const enabled = store.setGatekeeperEnabled(Boolean(body.enabled))
+      return reply({ ok: true, enabled })
+    }
+
+    if (pathname === '/api/desktop/gatekeeper/decide' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const senderKey = String(body.senderKey || body.email || '').trim().toLowerCase()
+      const decision = String(body.decision || 'approved') as GatekeeperDecision
+      const categoryOverride = body.categoryOverride ? String(body.categoryOverride) as MessageCategory : undefined
+      if (!senderKey)
+        return reply({ ok: false, error: 'Sender email or @domain is required.' }, 400)
+      const rule = store.upsertSenderRule({
+        senderKey,
+        gatekeeper: decision,
+        categoryOverride,
+        isVip: body.isVip !== undefined ? Boolean(body.isVip) : undefined,
+        autoArchive: body.autoArchive !== undefined ? Boolean(body.autoArchive) : undefined,
+        customSplitId: body.customSplitId !== undefined ? body.customSplitId : undefined,
+      })
+      return reply({
+        ok: true,
+        rule,
+        pending: store.listGatekeeperPending(),
+        accounts: buildAccountSummaries(),
+      })
+    }
+
+    // Contacts & Insights Sidebar
     if (pathname === '/api/desktop/contacts' && request.method === 'GET') {
       const q = url.searchParams.get('q') || ''
       const limit = Math.min(Math.max(Number.parseInt(url.searchParams.get('limit') || '10', 10) || 10, 1), 30)
-      return json({ ok: true, contacts: store.searchContacts(q, limit) })
+      return reply({ ok: true, contacts: store.searchContacts(q, limit) })
+    }
+
+    if (pathname === '/api/desktop/contacts/profile' && request.method === 'GET') {
+      const email = url.searchParams.get('email') || ''
+      if (!email.trim())
+        return reply({ ok: false, error: 'Email is required.' }, 400)
+      return reply({ ok: true, profile: store.getContactProfile(email) })
+    }
+
+    if (pathname === '/api/desktop/contacts/note' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const email = String(body.email || '').trim()
+      if (!email)
+        return reply({ ok: false, error: 'Email is required.' }, 400)
+      store.saveContactNote(email, String(body.note ?? ''))
+      return reply({ ok: true, profile: store.getContactProfile(email) })
+    }
+
+    // Subscriptions & Files Hub
+    if (pathname === '/api/desktop/subscriptions' && request.method === 'GET') {
+      const accountId = url.searchParams.get('account') || 'all'
+      return reply({ ok: true, subscriptions: store.listSubscriptions(accountId) })
+    }
+
+    if (pathname === '/api/desktop/files' && request.method === 'GET') {
+      const accountId = url.searchParams.get('account') || 'all'
+      const q = url.searchParams.get('q') || ''
+      return reply({ ok: true, files: store.listFilesHub(accountId, q) })
+    }
+
+    // Natural-language Date Parser (Snooze / Send Later / Follow-Up)
+    if (pathname === '/api/desktop/parse-date' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const parsed = parseNaturalDate(String(body.text || ''))
+      return reply({
+        ok: Boolean(parsed),
+        dateMs: parsed ? parsed.getTime() : null,
+        iso: parsed ? parsed.toISOString() : null,
+        formatted: parsed ? parsed.toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : null,
+      })
+    }
+
+    // Compose Guardrails (Secret Leak Scanner + Forgotten Attachment Check)
+    if (pathname === '/api/desktop/compose/guardrails' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const text = String(body.text || '')
+      const subject = String(body.subject || '')
+      const attachmentCount = Number(body.attachmentCount || 0)
+      const secrets = scanOutgoingTextForSecrets(`${subject}\n${text}`)
+      const forgottenAttachment = checkForgottenAttachment(text, attachmentCount)
+      return reply({ ok: true, secrets, forgottenAttachment })
+    }
+
+    // Calendar Agenda, Free Slots & RFC 5546 RSVP
+    if (pathname === '/api/desktop/calendar/agenda' && request.method === 'GET') {
+      const events = store.listCalendarInvites(14)
+      return reply({ ok: true, events, freeSlots: computeAvailableSlots(events) })
+    }
+
+    if (pathname === '/api/desktop/calendar/rsvp' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const account = findAccount(String(body.accountId || ''))
+      const msg = store.getMessage(String(body.accountId || ''), String(body.folder || 'INBOX'), Number(body.uid))
+      const partstat = String(body.partstat || 'ACCEPTED').toUpperCase() as RsvpPartstat
+      if (!account || !msg?.calendarInvite)
+        return reply({ ok: false, error: 'Calendar invite or account not found.' }, 404)
+      const invite = msg.calendarInvite
+      const target = invite.organizerEmail || msg.fromEmail
+      if (!target)
+        return reply({ ok: false, error: 'Invite has no organizer address.' }, 400)
+      const icsReply = buildCalendarRsvpIcs(invite, account.email, account.name, partstat)
+      const statusLabel = partstat === 'ACCEPTED' ? 'Accepted' : partstat === 'TENTATIVE' ? 'Tentative' : 'Declined'
+      await sendSmtpMessage(account, {
+        to: [target],
+        subject: `${statusLabel}: ${invite.summary}`,
+        text: `${account.name} ${statusLabel.toLowerCase()} your invitation to "${invite.summary}".`,
+        calendarIcs: icsReply,
+        inReplyTo: msg.messageId || undefined,
+      })
+      return reply({ ok: true, status: partstat, sentTo: target })
+    }
+
+    // Snippets, Rules, Follow-ups, Saved Searches
+    if (pathname === '/api/desktop/snippets' && request.method === 'GET')
+      return reply({ ok: true, snippets: store.listSnippets() })
+
+    if (pathname === '/api/desktop/snippets' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      if (!String(body.name || '').trim())
+        return reply({ ok: false, error: 'Snippet name is required.' }, 400)
+      const snippet = store.saveSnippet({
+        id: body.id ? String(body.id) : undefined,
+        name: String(body.name).trim(),
+        shortcut: String(body.shortcut || '').trim().toLowerCase(),
+        subject: String(body.subject || ''),
+        body: String(body.body || ''),
+        toDefault: String(body.toDefault || ''),
+        ccDefault: String(body.ccDefault || ''),
+      })
+      return reply({ ok: true, snippet, snippets: store.listSnippets() })
+    }
+
+    if (pathname.startsWith('/api/desktop/snippets/') && request.method === 'DELETE') {
+      const id = decodeURIComponent(pathname.slice('/api/desktop/snippets/'.length))
+      return reply({ ok: store.deleteSnippet(id), snippets: store.listSnippets() })
+    }
+
+    if (pathname === '/api/desktop/rules' && request.method === 'GET')
+      return reply({ ok: true, rules: store.listMailRules() })
+
+    if (pathname === '/api/desktop/rules' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const rule = store.saveMailRule({
+        id: body.id ? String(body.id) : undefined,
+        name: String(body.name || 'Rule').trim(),
+        enabled: body.enabled !== false,
+        matchFrom: body.matchFrom ? String(body.matchFrom) : undefined,
+        matchDomain: body.matchDomain ? String(body.matchDomain) : undefined,
+        matchSubject: body.matchSubject ? String(body.matchSubject) : undefined,
+        actionCategory: body.actionCategory,
+        actionSplitId: body.actionSplitId,
+        actionArchive: Boolean(body.actionArchive),
+        actionPin: Boolean(body.actionPin),
+        actionMarkRead: Boolean(body.actionMarkRead),
+        actionMute: Boolean(body.actionMute),
+      })
+      return reply({ ok: true, rule, rules: store.listMailRules() })
+    }
+
+    if (pathname.startsWith('/api/desktop/rules/') && request.method === 'DELETE') {
+      const id = decodeURIComponent(pathname.slice('/api/desktop/rules/'.length))
+      return reply({ ok: store.deleteMailRule(id), rules: store.listMailRules() })
+    }
+
+    if (pathname === '/api/desktop/follow-ups' && request.method === 'GET')
+      return reply({ ok: true, items: store.listFollowUps() })
+
+    if (pathname === '/api/desktop/follow-ups' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const remindAtMs = Number(body.remindAtMs)
+      if (!Number.isFinite(remindAtMs) || remindAtMs <= Date.now())
+        return reply({ ok: false, error: 'Choose a future follow-up time.' }, 400)
+      const item = store.createFollowUp({
+        accountId: String(body.accountId || ''),
+        threadKey: String(body.threadKey || computeThreadKey({ subject: String(body.subject || '') })),
+        subject: String(body.subject || '(No subject)'),
+        recipientEmail: String(body.recipientEmail || ''),
+        remindAtMs,
+      })
+      return reply({ ok: true, item, items: store.listFollowUps() })
+    }
+
+    if (pathname.startsWith('/api/desktop/follow-ups/') && request.method === 'DELETE') {
+      const id = decodeURIComponent(pathname.slice('/api/desktop/follow-ups/'.length))
+      return reply({ ok: store.dismissFollowUp(id), items: store.listFollowUps() })
+    }
+
+    if (pathname === '/api/desktop/saved-searches' && request.method === 'GET')
+      return reply({ ok: true, searches: store.listSavedSearches() })
+
+    if (pathname === '/api/desktop/saved-searches' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      if (!String(body.name || '').trim() || !String(body.query || '').trim())
+        return reply({ ok: false, error: 'Name and query are required.' }, 400)
+      const item = store.saveSearch(String(body.name), String(body.query))
+      return reply({ ok: true, item, searches: store.listSavedSearches() })
+    }
+
+    if (pathname.startsWith('/api/desktop/saved-searches/') && request.method === 'DELETE') {
+      const id = decodeURIComponent(pathname.slice('/api/desktop/saved-searches/'.length))
+      return reply({ ok: store.deleteSavedSearch(id), searches: store.listSavedSearches() })
+    }
+
+    // AI Suite powered by `@stacksjs/ai`
+    if (pathname === '/api/desktop/ai/config' && request.method === 'GET') {
+      const cfg = store.getAiConfig()
+      return reply({ ok: true, config: cfg })
+    }
+
+    if (pathname === '/api/desktop/ai/config' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      let hasApiKey = store.getAiConfig().hasApiKey
+      if (typeof body.apiKey === 'string' && body.apiKey.trim()) {
+        const sealed = saveAiApiKey(body.apiKey.trim())
+        if (sealed)
+          store.setSetting('ai_api_key_sealed', sealed)
+        hasApiKey = true
+      }
+      const next = store.saveAiConfig({
+        ...(body.enabled !== undefined ? { enabled: Boolean(body.enabled) } : {}),
+        ...(body.provider ? { provider: body.provider as DesktopAiConfig['provider'] } : {}),
+        ...(body.model !== undefined ? { model: String(body.model).trim() } : {}),
+        ...(body.baseUrl !== undefined ? { baseUrl: String(body.baseUrl).trim() } : {}),
+        ...(body.autoSummarize !== undefined ? { autoSummarize: Boolean(body.autoSummarize) } : {}),
+        ...(body.instantReplies !== undefined ? { instantReplies: Boolean(body.instantReplies) } : {}),
+        ...(body.ghostComplete !== undefined ? { ghostComplete: Boolean(body.ghostComplete) } : {}),
+        ...(body.autoDrafts !== undefined ? { autoDrafts: Boolean(body.autoDrafts) } : {}),
+        ...(body.voiceStyleNotes !== undefined ? { voiceStyleNotes: String(body.voiceStyleNotes) } : {}),
+        hasApiKey,
+      })
+      return reply({ ok: true, config: next })
+    }
+
+    if (pathname === '/api/desktop/ai/probe' && request.method === 'GET') {
+      const probe = await discoverLocalAi()
+      return reply({ ok: true, probe })
+    }
+
+    if (pathname === '/api/desktop/ai/summarize' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const accountId = String(body.accountId || '')
+      const folder = String(body.folder || 'INBOX')
+      const uid = Number(body.uid)
+      const msg = store.getMessage(accountId, folder, uid)
+      if (!msg)
+        return reply({ ok: false, error: 'Message not found.' }, 404)
+      const cachedAi = store.getThreadAiCache(msg.threadKey, msg.uid)
+      if (cachedAi?.summary && !body.force)
+        return reply({ ok: true, summary: cachedAi.summary, cached: true })
+      const thread = store.getThreadMessages(accountId, msg.threadKey)
+      const list = thread.length > 0 ? thread : [msg]
+      const cfg = store.getAiConfig()
+      const apiKey = loadAiApiKey(store.getSetting<string>('ai_api_key_sealed', ''))
+      const summary = await summarizeThreadWithAi(
+        cfg,
+        apiKey,
+        msg.subject,
+        list.map(m => ({ fromName: m.fromName, date: m.date, text: m.bodyText || m.snippet })),
+      )
+      store.saveThreadAiCache({ threadKey: msg.threadKey, latestUid: msg.uid, summary })
+      return reply({ ok: true, summary, cached: false })
+    }
+
+    if (pathname === '/api/desktop/ai/instant-replies' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const msg = store.getMessage(String(body.accountId || ''), String(body.folder || 'INBOX'), Number(body.uid))
+      if (!msg)
+        return reply({ ok: false, error: 'Message not found.' }, 404)
+      const cachedAi = store.getThreadAiCache(msg.threadKey, msg.uid)
+      if (cachedAi && cachedAi.instantReplies.length > 0 && !body.force)
+        return reply({ ok: true, replies: cachedAi.instantReplies, cached: true })
+      const cfg = store.getAiConfig()
+      const apiKey = loadAiApiKey(store.getSetting<string>('ai_api_key_sealed', ''))
+      const voice = cfg.voiceStyleNotes || buildLocalVoiceStyle(store.getSentBodySamples(10))
+      const replies = await generateInstantReplies(cfg, apiKey, msg.subject, msg.fromName, msg.bodyText || msg.snippet, voice)
+      store.saveThreadAiCache({ threadKey: msg.threadKey, latestUid: msg.uid, instantReplies: replies })
+      return reply({ ok: true, replies, cached: false })
+    }
+
+    if (pathname === '/api/desktop/ai/auto-draft' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const msg = store.getMessage(String(body.accountId || ''), String(body.folder || 'INBOX'), Number(body.uid))
+      if (!msg)
+        return reply({ ok: false, error: 'Message not found.' }, 404)
+      const cfg = store.getAiConfig()
+      const apiKey = loadAiApiKey(store.getSetting<string>('ai_api_key_sealed', ''))
+      const voice = cfg.voiceStyleNotes || buildLocalVoiceStyle(store.getSentBodySamples(10))
+      try {
+        const draft = await generateAutoDraft(
+          cfg,
+          apiKey,
+          msg.subject,
+          msg.fromName,
+          msg.bodyText || msg.snippet,
+          voice,
+          String(body.instruction || ''),
+        )
+        store.saveThreadAiCache({ threadKey: msg.threadKey, latestUid: msg.uid, autoDraft: draft })
+        return reply({ ok: true, draft })
+      }
+      catch (err) {
+        return reply({ ok: false, error: err instanceof Error ? err.message : 'Could not generate AI draft.' }, 502)
+      }
+    }
+
+    if (pathname === '/api/desktop/ai/rewrite' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const cfg = store.getAiConfig()
+      const apiKey = loadAiApiKey(store.getSetting<string>('ai_api_key_sealed', ''))
+      try {
+        const text = await rewriteEmailText(
+          cfg,
+          apiKey,
+          String(body.text || ''),
+          body.mode || 'shorter',
+          String(body.instruction || ''),
+        )
+        return reply({ ok: true, text })
+      }
+      catch (err) {
+        return reply({ ok: false, error: err instanceof Error ? err.message : 'AI rewrite failed.' }, 502)
+      }
+    }
+
+    if (pathname === '/api/desktop/ai/complete' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const cfg = store.getAiConfig()
+      const apiKey = loadAiApiKey(store.getSetting<string>('ai_api_key_sealed', ''))
+      const completion = await completeEmailGhostText(cfg, apiKey, {
+        before: String(body.before || ''),
+        after: String(body.after || ''),
+        context: String(body.context || ''),
+      })
+      return reply({ ok: true, completion })
+    }
+
+    if (pathname === '/api/desktop/ai/ask' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const question = String(body.question || '').trim()
+      if (!question)
+        return reply({ ok: false, error: 'Ask a question about your emails.' }, 400)
+      const keywords = question
+        .toLowerCase()
+        .replace(/[^a-z0-9@\s.-]/g, ' ')
+        .split(/\s+/)
+        .filter(w => w.length > 2 && !['what', 'when', 'where', 'who', 'did', 'the', 'from', 'about', 'with', 'that', 'this', 'have', 'for', 'are', 'was', 'all', 'find', 'show', 'emails', 'email', 'mail'].includes(w))
+        .slice(0, 4)
+        .join(' ')
+      const candidates = store.listMessages({
+        accountId: body.accountId ? String(body.accountId) : 'all',
+        role: 'all',
+        search: keywords,
+        limit: 12,
+      })
+      const cfg = store.getAiConfig()
+      const apiKey = loadAiApiKey(store.getSetting<string>('ai_api_key_sealed', ''))
+      const result = await askAiOverEmails(
+        cfg,
+        apiKey,
+        question,
+        candidates.map(m => ({
+          accountId: m.accountId,
+          folder: m.folder,
+          uid: m.uid,
+          subject: m.subject,
+          fromName: m.fromName,
+          fromEmail: m.fromEmail,
+          date: m.date,
+          text: m.bodyText || m.snippet,
+        })),
+      )
+      return reply({ ok: true, ...result })
+    }
+
+    // Mail Home Briefing & Commitments
+    if (pathname === '/api/desktop/ai/briefing' && request.method === 'GET') {
+      const importantUnread = store.listMessages({ role: 'inbox', splitId: 'important', unreadOnly: true, limit: 10 })
+      const followUps = store.listFollowUps()
+      const events = store.listCalendarInvites(2)
+      const topPriority = importantUnread
+        .sort((a, b) => Number(b.isVip || b.isPinned) - Number(a.isVip || a.isPinned) || b.dateMs - a.dateMs)
+        .slice(0, 3)
+      return reply({
+        ok: true,
+        topPriority,
+        waitingOnYou: importantUnread.filter(m => /\?/.test(`${m.subject} ${m.snippet}`)).slice(0, 4),
+        waitingOnOthers: followUps.slice(0, 5),
+        todayEvents: events.slice(0, 5),
+        unreadImportantCount: importantUnread.length,
+        setAsideCount: store.setAsideCount(),
+      })
     }
 
     if (pathname === '/api/desktop/pick-files' && request.method === 'POST') {
       const files = await pickMacosFiles()
-      return json({ ok: true, files })
+      return reply({ ok: true, files })
+    }
+
+    if (pathname === '/api/desktop/clipboard-image' && request.method === 'POST') {
+      const file = await saveMacosClipboardImage(join(dataDir, 'clipboard'))
+      return reply({ ok: Boolean(file), file })
     }
 
     if (pathname === '/api/desktop/accounts' && request.method === 'POST') {
@@ -423,9 +1111,9 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       const email = String(body.email || '').trim()
       const password = String(body.password || '')
       if (!email || !email.includes('@'))
-        return json({ ok: false, error: 'A valid email address is required.' }, 400)
+        return reply({ ok: false, error: 'A valid email address is required.' }, 400)
       if (!password)
-        return json({ ok: false, error: 'An account or app password is required.' }, 400)
+        return reply({ ok: false, error: 'An account or app password is required.' }, 400)
 
       const saved = saveLocalAccount(dataDir, {
         label: body.label ? String(body.label) : undefined,
@@ -439,21 +1127,21 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         smtpHost: body.smtpHost ? String(body.smtpHost) : undefined,
         smtpPort: body.smtpPort ? Number(body.smtpPort) : undefined,
       })
-      const syncResult = await syncAccount(saved, 30)
-      return json({ ok: true, account: toPublicAccount(saved), sync: syncResult })
+      const syncResult = await syncAccount(saved, 35)
+      return reply({ ok: true, account: toPublicAccount(saved), sync: syncResult })
     }
 
     if (pathname.startsWith('/api/desktop/accounts/') && request.method === 'DELETE') {
       const id = decodeURIComponent(pathname.slice('/api/desktop/accounts/'.length))
       const removed = removeLocalAccount(dataDir, id)
-      return json({ ok: removed }, removed ? 200 : 404)
+      return reply({ ok: removed }, removed ? 200 : 404)
     }
 
     if (pathname === '/api/desktop/accounts/test' && request.method === 'POST') {
       const body = await readJsonBody(request)
       const account = findAccount(String(body.accountId || ''))
       if (!account)
-        return json({ ok: false, error: 'Account not found.' }, 404)
+        return reply({ ok: false, error: 'Account not found.' }, 404)
 
       const result: { imap: { ok: boolean, folders?: number, error?: string }, smtp: { ok: boolean, error?: string } } = {
         imap: { ok: account.sendOnly },
@@ -480,40 +1168,44 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
           result.smtp = { ok: false, error: err instanceof Error ? err.message : String(err) }
         }
       }
-      return json({ ok: result.imap.ok && result.smtp.ok, accountId: account.id, ...result })
+      return reply({ ok: result.imap.ok && result.smtp.ok, accountId: account.id, ...result })
     }
 
     if (pathname === '/api/desktop/accounts/sync' && request.method === 'POST') {
       const body = await readJsonBody(request)
-      const limit = Math.min(Math.max(Number(body.limit || 40), 5), 100)
+      const limit = Math.min(Math.max(Number(body.limit || 50), 5), 120)
       if (body.accountId && body.accountId !== 'all') {
         const account = findAccount(String(body.accountId))
         if (!account)
-          return json({ ok: false, error: 'Account not found.' }, 404)
+          return reply({ ok: false, error: 'Account not found.' }, 404)
         const result = await syncAccount(account, limit)
-        return json({
+        return reply({
           ok: result.ok,
           results: [result],
           accounts: buildAccountSummaries(),
           draftCount: store.draftCount(),
           snoozedCount: store.snoozedCount(),
           scheduledCount: store.scheduledCount(),
+          setAsideCount: store.setAsideCount(),
+          splitCounts: store.splitUnreadCounts(),
         })
       }
       const results = await syncAllAccounts(limit)
-      return json({
+      return reply({
         ok: results.every(r => r.ok),
         results,
         accounts: buildAccountSummaries(),
         draftCount: store.draftCount(),
         snoozedCount: store.snoozedCount(),
         scheduledCount: store.scheduledCount(),
+        setAsideCount: store.setAsideCount(),
+        splitCounts: store.splitUnreadCounts(),
       })
     }
 
     // Drafts CRUD
     if (pathname === '/api/desktop/drafts' && request.method === 'GET')
-      return json({ ok: true, drafts: store.listDrafts() })
+      return reply({ ok: true, drafts: store.listDrafts() })
 
     if (pathname === '/api/desktop/drafts' && request.method === 'POST') {
       const body = await readJsonBody(request)
@@ -522,40 +1214,42 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         accountId: String(body.accountId || ''),
         toText: String(body.to || body.toText || ''),
         ccText: String(body.cc || body.ccText || ''),
+        bccText: String(body.bcc || body.bccText || ''),
         subject: String(body.subject || ''),
         body: String(body.body || body.text || ''),
         inReplyTo: String(body.inReplyTo || ''),
         references: String(body.references || ''),
       })
-      return json({ ok: true, draft, draftCount: store.draftCount() })
+      return reply({ ok: true, draft, draftCount: store.draftCount() })
     }
 
     if (pathname.startsWith('/api/desktop/drafts/') && request.method === 'DELETE') {
       const id = decodeURIComponent(pathname.slice('/api/desktop/drafts/'.length))
       const deleted = store.deleteDraft(id)
-      return json({ ok: deleted, draftCount: store.draftCount() }, deleted ? 200 : 404)
+      return reply({ ok: deleted, draftCount: store.draftCount() }, deleted ? 200 : 404)
     }
 
     // Scheduled Send Queue
     if (pathname === '/api/desktop/scheduled' && request.method === 'GET')
-      return json({ ok: true, items: store.listScheduled() })
+      return reply({ ok: true, items: store.listScheduled() })
 
     if (pathname === '/api/desktop/scheduled' && request.method === 'POST') {
       const body = await readJsonBody(request)
       const account = findAccount(String(body.accountId || ''))
       if (!account)
-        return json({ ok: false, error: 'Select a sender account.' }, 400)
+        return reply({ ok: false, error: 'Select a sender account.' }, 400)
       const toText = String(body.to || body.toText || '').trim()
       if (!toText)
-        return json({ ok: false, error: 'Enter at least one recipient in To.' }, 400)
+        return reply({ ok: false, error: 'Enter at least one recipient in To.' }, 400)
       const sendAtMs = Number(body.sendAtMs)
       if (!Number.isFinite(sendAtMs) || sendAtMs <= Date.now())
-        return json({ ok: false, error: 'Choose a future send time.' }, 400)
+        return reply({ ok: false, error: 'Choose a future send time.' }, 400)
 
       const item = store.queueScheduled({
         accountId: account.id,
         toText,
         ccText: String(body.cc || body.ccText || '').trim(),
+        bccText: String(body.bcc || body.bccText || '').trim(),
         subject: String(body.subject || '').trim() || '(No subject)',
         body: String(body.text || body.body || ''),
         inReplyTo: body.inReplyTo ? String(body.inReplyTo) : undefined,
@@ -565,32 +1259,47 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       })
       if (body.draftId)
         store.deleteDraft(String(body.draftId))
-      return json({ ok: true, item, scheduledCount: store.scheduledCount(), draftCount: store.draftCount() })
+      return reply({ ok: true, item, scheduledCount: store.scheduledCount(), draftCount: store.draftCount() })
     }
 
     if (pathname.startsWith('/api/desktop/scheduled/') && request.method === 'DELETE') {
       const id = decodeURIComponent(pathname.slice('/api/desktop/scheduled/'.length))
       const deleted = store.deleteScheduled(id)
-      return json({ ok: deleted, scheduledCount: store.scheduledCount() }, deleted ? 200 : 404)
+      return reply({ ok: deleted, scheduledCount: store.scheduledCount() }, deleted ? 200 : 404)
     }
 
+    // Messages List with Workspace, Split Inbox, Custom Folder, FTS5, and Conversation Grouping
     if (pathname === '/api/desktop/messages' && request.method === 'GET') {
       const accountId = url.searchParams.get('account') || 'all'
-      const roleParam = (url.searchParams.get('folder') || 'inbox') as FolderRole | 'snoozed' | 'all'
+      const workspace = url.searchParams.get('workspace') || 'all'
+      const roleParam = (url.searchParams.get('folder') || 'inbox') as FolderRole | 'snoozed' | 'set-aside' | 'feed' | 'paper-trail' | 'all'
+      const folderName = url.searchParams.get('folderName') || undefined
+      const splitId = url.searchParams.get('split') || undefined
       const search = url.searchParams.get('q') || ''
       const unreadOnly = url.searchParams.get('unread') === '1' || url.searchParams.get('unread') === 'true'
       const starredOnly = url.searchParams.get('starred') === '1' || roleParam === 'starred'
+      const flat = url.searchParams.get('flat') === '1'
       const limit = Number.parseInt(url.searchParams.get('limit') || '120', 10)
+
+      const summaries = buildAccountSummaries()
+      const accountsById = Object.fromEntries(summaries.map(acc => [acc.id, acc]))
+      const workspaceAccountIds = workspace !== 'all'
+        ? summaries.filter(a => a.workspace === workspace).map(a => a.id)
+        : undefined
+
       const items = store.listMessages({
         accountId,
+        accountIds: workspaceAccountIds && workspaceAccountIds.length > 0 ? workspaceAccountIds : undefined,
         role: roleParam,
+        folderName,
+        splitId,
         search,
         unreadOnly,
         starredOnly,
+        flat,
         limit: Number.isFinite(limit) ? limit : 120,
       })
-      const accountsById = Object.fromEntries(buildAccountSummaries().map(acc => [acc.id, acc]))
-      return json({
+      return reply({
         ok: true,
         items: items.map(item => ({
           ...item,
@@ -598,7 +1307,130 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
           accountLabel: accountsById[item.accountId]?.label ?? item.accountId,
           accountColor: accountsById[item.accountId]?.color ?? '#075bb6',
         })),
+        splitCounts: store.splitUnreadCounts(accountId),
       })
+    }
+
+    // Background Prefetch (Superhuman 0ms open)
+    if (pathname === '/api/desktop/messages/prefetch' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const targets = Array.isArray(body.targets)
+        ? body.targets as Array<{ accountId: string, folder: string, uid: number, role?: string }>
+        : []
+      const byAcc = new Map<string, Array<{ folder: string, uid: number, role: string }>>()
+      for (const t of targets.slice(0, 6)) {
+        const cached = store.getMessage(t.accountId, t.folder, Number(t.uid))
+        if (cached && cached.bodyText !== null)
+          continue
+        const list = byAcc.get(t.accountId) ?? []
+        list.push({ folder: t.folder, uid: Number(t.uid), role: t.role || cached?.role || 'inbox' })
+        byAcc.set(t.accountId, list)
+      }
+      for (const [accId, list] of byAcc) {
+        const acc = findAccount(accId)
+        if (!acc)
+          continue
+        void realtimePool.prefetchBodies(acc, list, (folder, role, full) => {
+          if (full)
+            store.saveFullMessage(accId, folder, role as FolderRole, full)
+        })
+      }
+      return reply({ ok: true, queued: [...byAcc.values()].reduce((s, l) => s + l.length, 0) })
+    }
+
+    // Load Older Messages (Infinite Scroll)
+    if (pathname === '/api/desktop/messages/load-more' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const accountId = String(body.accountId || 'all')
+      const role = (body.folder || 'inbox') as FolderRole
+      const targets = accountId === 'all' ? getAccounts().filter(a => !a.sendOnly) : getAccounts().filter(a => a.id === accountId && !a.sendOnly)
+      let loaded = 0
+      const ownEmails = ownAccountEmailsSet()
+      for (const acc of targets.slice(0, 3)) {
+        const folderName = store.resolveFolderName(acc.id, role)
+        if (!folderName)
+          continue
+        const min = store.minUid(acc.id, folderName)
+        if (min <= 1)
+          continue
+        try {
+          const older = await withImapClient(acc, client => client.fetchOlderHeaders(folderName, min, 30), 20_000)
+          if (older.length > 0) {
+            store.upsertSummaries(acc.id, folderName, role, older, { ownAccountEmails: ownEmails, pruneMissing: false })
+            loaded += older.length
+          }
+        }
+        catch {}
+      }
+      return reply({ ok: true, loaded })
+    }
+
+    // Pin / Set Aside / Mute / Thread Rename & Sticky Notes
+    if (pathname === '/api/desktop/messages/pin' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      store.setPinned(String(body.accountId || ''), String(body.folder || 'INBOX'), Number(body.uid), Boolean(body.pinned))
+      return reply({ ok: true, accounts: buildAccountSummaries() })
+    }
+
+    if (pathname === '/api/desktop/messages/set-aside' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      store.setAside(String(body.accountId || ''), String(body.folder || 'INBOX'), Number(body.uid), Boolean(body.aside))
+      return reply({ ok: true, setAsideCount: store.setAsideCount() })
+    }
+
+    if (pathname === '/api/desktop/messages/thread-meta' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const accountId = String(body.accountId || '')
+      const threadKey = String(body.threadKey || '')
+      if (!accountId || !threadKey)
+        return reply({ ok: false, error: 'accountId and threadKey are required.' }, 400)
+      store.setThreadMeta(accountId, threadKey, {
+        ...(body.customTitle !== undefined ? { customTitle: body.customTitle ? String(body.customTitle) : null } : {}),
+        ...(body.note !== undefined ? { note: body.note ? String(body.note) : null } : {}),
+        ...(body.isMuted !== undefined ? { isMuted: Boolean(body.isMuted) } : {}),
+      })
+      return reply({ ok: true })
+    }
+
+    // RFC 8058 One-Click Unsubscribe POST
+    if (pathname === '/api/desktop/messages/unsubscribe-one-click' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const unsubUrl = String(body.url || '').trim()
+      if (!/^https?:\/\//i.test(unsubUrl))
+        return reply({ ok: false, error: 'Valid unsubscribe URL required.' }, 400)
+      try {
+        const res = await fetch(unsubUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: 'List-Unsubscribe=One-Click',
+        })
+        return reply({ ok: res.ok, status: res.status })
+      }
+      catch (err) {
+        return reply({ ok: false, error: err instanceof Error ? err.message : 'Unsubscribe POST failed.' }, 502)
+      }
+    }
+
+    // Open Raw HTML safely in default browser
+    const openHtmlMatch = pathname.match(/^\/api\/desktop\/messages\/([^/]+)\/(\d+)\/open-html$/)
+    if (openHtmlMatch && request.method === 'POST') {
+      const accountId = decodeURIComponent(openHtmlMatch[1]!)
+      const uid = Number.parseInt(openHtmlMatch[2]!, 10)
+      const body = await readJsonBody(request)
+      const folder = String(body.folder || 'INBOX')
+      const msg = store.getMessage(accountId, folder, uid)
+      if (!msg?.bodyHtml)
+        return reply({ ok: false, error: 'Message has no HTML body.' }, 404)
+      const sanitized = msg.bodyHtml
+        .replace(/<script[\s\S]*?<\/script>/gi, '')
+        .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+      const previewDir = join(tmpdir(), 'mail-html-preview')
+      mkdirSync(previewDir, { recursive: true })
+      const outPath = join(previewDir, `msg-${accountId}-${uid}.html`)
+      writeFileSync(outPath, sanitized, 'utf8')
+      if (process.platform === 'darwin')
+        Bun.spawn(['/usr/bin/open', outPath], { stdout: 'ignore', stderr: 'ignore' })
+      return reply({ ok: true, path: outPath })
     }
 
     // Export raw RFC 822 .eml to ~/Downloads
@@ -611,31 +1443,57 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       const reveal = body.reveal !== false
       const account = findAccount(accountId)
       if (!account)
-        return json({ ok: false, error: 'Account not found.' }, 404)
+        return reply({ ok: false, error: 'Account not found.' }, 404)
 
       try {
         const fetched = await withImapClient(account, client => client.fetchRawMessage(folder, uid), 25_000)
         if (!fetched)
-          return json({ ok: false, error: 'Message not found on IMAP server.' }, 404)
+          return reply({ ok: false, error: 'Message not found on IMAP server.' }, 404)
         const cached = store.getMessage(accountId, folder, uid)
         const baseName = sanitizeDownloadFilename(`${cached?.subject || `message-${uid}`}.eml`)
         mkdirSync(downloadsDir, { recursive: true })
         const outPath = uniqueDownloadPath(downloadsDir, baseName)
         writeFileSync(outPath, fetched.raw, 'latin1')
-        if (reveal && process.platform === 'darwin') {
-          try {
-            Bun.spawn(['/usr/bin/open', '-R', outPath], { stdout: 'ignore', stderr: 'ignore' })
-          }
-          catch {}
-        }
-        return json({ ok: true, filename: basename(outPath), path: outPath })
+        if (reveal && process.platform === 'darwin')
+          Bun.spawn(['/usr/bin/open', '-R', outPath], { stdout: 'ignore', stderr: 'ignore' })
+        return reply({ ok: true, filename: basename(outPath), path: outPath })
       }
       catch (err) {
-        return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 502)
+        return reply({ ok: false, error: err instanceof Error ? err.message : String(err) }, 502)
       }
     }
 
-    // Save attachment to ~/Downloads and optionally reveal in Finder
+    // Quick Look attachment preview (with magic-byte spoof guard!)
+    const qlMatch = pathname.match(/^\/api\/desktop\/messages\/([^/]+)\/(\d+)\/attachments\/(\d+)\/quicklook$/)
+    if (qlMatch && request.method === 'POST') {
+      const accountId = decodeURIComponent(qlMatch[1]!)
+      const uid = Number.parseInt(qlMatch[2]!, 10)
+      const index = Number.parseInt(qlMatch[3]!, 10)
+      const body = await readJsonBody(request)
+      const folder = String(body.folder || 'INBOX')
+      const account = findAccount(accountId)
+      if (!account)
+        return reply({ ok: false, error: 'Account not found.' }, 404)
+
+      try {
+        const extracted = await withImapClient(account, client => client.fetchAttachment(folder, uid, index), 30_000)
+        if (!extracted)
+          return reply({ ok: false, error: 'Attachment not found.' }, 404)
+        const safety = inspectAttachmentSafety(extracted.filename, extracted.content)
+        const qlDir = join(tmpdir(), 'mail-quicklook')
+        mkdirSync(qlDir, { recursive: true })
+        const outPath = uniqueDownloadPath(qlDir, extracted.filename)
+        writeFileSync(outPath, extracted.content)
+        if (process.platform === 'darwin')
+          Bun.spawn(['/usr/bin/qlmanage', '-p', outPath], { stdout: 'ignore', stderr: 'ignore' })
+        return reply({ ok: true, filename: extracted.filename, path: outPath, safety })
+      }
+      catch (err) {
+        return reply({ ok: false, error: err instanceof Error ? err.message : String(err) }, 502)
+      }
+    }
+
+    // Save attachment to ~/Downloads (with magic-byte spoof guard!)
     const attMatch = pathname.match(/^\/api\/desktop\/messages\/([^/]+)\/(\d+)\/attachments\/(\d+)\/save$/)
     if (attMatch && request.method === 'POST') {
       const accountId = decodeURIComponent(attMatch[1]!)
@@ -646,28 +1504,26 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       const reveal = body.reveal !== false
       const account = findAccount(accountId)
       if (!account)
-        return json({ ok: false, error: 'Account not found.' }, 404)
+        return reply({ ok: false, error: 'Account not found.' }, 404)
 
       try {
         const extracted = await withImapClient(account, client => client.fetchAttachment(folder, uid, index), 30_000)
         if (!extracted)
-          return json({ ok: false, error: 'Attachment not found in message.' }, 404)
+          return reply({ ok: false, error: 'Attachment not found in message.' }, 404)
+        const safety = inspectAttachmentSafety(extracted.filename, extracted.content)
         mkdirSync(downloadsDir, { recursive: true })
         const outPath = uniqueDownloadPath(downloadsDir, extracted.filename)
         writeFileSync(outPath, extracted.content)
-        if (reveal && process.platform === 'darwin') {
-          try {
-            Bun.spawn(['/usr/bin/open', '-R', outPath], { stdout: 'ignore', stderr: 'ignore' })
-          }
-          catch {}
-        }
-        return json({ ok: true, filename: extracted.filename, path: outPath, size: extracted.content.length })
+        if (reveal && process.platform === 'darwin')
+          Bun.spawn(['/usr/bin/open', '-R', outPath], { stdout: 'ignore', stderr: 'ignore' })
+        return reply({ ok: true, filename: extracted.filename, path: outPath, size: extracted.content.length, safety })
       }
       catch (err) {
-        return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 502)
+        return reply({ ok: false, error: err instanceof Error ? err.message : String(err) }, 502)
       }
     }
 
+    // Message Detail + Full Thread + Cached AI + Calendar Conflicts
     const msgMatch = pathname.match(/^\/api\/desktop\/messages\/([^/]+)\/(\d+)$/)
     if (msgMatch && request.method === 'GET') {
       const accountId = decodeURIComponent(msgMatch[1]!)
@@ -675,7 +1531,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       const folder = url.searchParams.get('folder') || 'INBOX'
       const account = findAccount(accountId)
       if (!account)
-        return json({ ok: false, error: 'Account not found.' }, 404)
+        return reply({ ok: false, error: 'Account not found.' }, 404)
 
       let cached = store.getMessage(accountId, folder, uid)
       if (!cached || cached.bodyText === null) {
@@ -689,11 +1545,11 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         }
         catch (err) {
           if (!cached)
-            return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 502)
+            return reply({ ok: false, error: err instanceof Error ? err.message : String(err) }, 502)
         }
       }
       if (!cached)
-        return json({ ok: false, error: 'Message not found.' }, 404)
+        return reply({ ok: false, error: 'Message not found.' }, 404)
 
       const thread = store.getThreadMessages(accountId, cached.threadKey).map(item => ({
         ...item,
@@ -701,8 +1557,12 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         accountLabel: account.label,
         accountColor: account.color,
       }))
+      const aiCache = store.getThreadAiCache(cached.threadKey, cached.uid)
+      const conflicts = cached.calendarInvite
+        ? findInviteConflicts(cached.calendarInvite, store.listCalendarInvites(30))
+        : []
 
-      return json({
+      return reply({
         ok: true,
         message: {
           ...cached,
@@ -711,6 +1571,8 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
           accountColor: account.color,
         },
         thread,
+        ai: aiCache,
+        calendarConflicts: conflicts,
       })
     }
 
@@ -721,9 +1583,9 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       const uid = Number(body.uid)
       const untilMs = body.untilMs === null ? null : Number(body.untilMs)
       if (!accountId || !Number.isFinite(uid))
-        return json({ ok: false, error: 'Invalid snooze target.' }, 400)
+        return reply({ ok: false, error: 'Invalid snooze target.' }, 400)
       store.setSnooze(accountId, folder, uid, untilMs && Number.isFinite(untilMs) ? untilMs : null)
-      return json({ ok: true, snoozedCount: store.snoozedCount(), accounts: buildAccountSummaries() })
+      return reply({ ok: true, snoozedCount: store.snoozedCount(), accounts: buildAccountSummaries() })
     }
 
     if (pathname === '/api/desktop/messages/batch' && request.method === 'POST') {
@@ -731,9 +1593,8 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       const action = String(body.action || '')
       const items = Array.isArray(body.items) ? body.items as Array<{ accountId: string, folder: string, uid: number }> : []
       if (items.length === 0)
-        return json({ ok: false, error: 'No messages selected.' }, 400)
+        return reply({ ok: false, error: 'No messages selected.' }, 400)
 
-      // Group by accountId + folder for efficient IMAP batching
       const groups = new Map<string, { accountId: string, folder: string, uids: number[] }>()
       for (const item of items) {
         const uid = Number(item.uid)
@@ -757,9 +1618,8 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
           else if (action === 'unstar')
             store.updateFlags(group.accountId, group.folder, uid, { isStarred: false })
           else if (action === 'archive' || action === 'trash') {
-            const targetFolder = store.resolveFolderName(group.accountId, action)
-            if (targetFolder)
-              store.moveCachedMessage(group.accountId, group.folder, uid, targetFolder, action)
+            const targetFolder = store.resolveFolderName(group.accountId, action) || (action === 'archive' ? 'Archive' : 'Trash')
+            store.moveCachedMessage(group.accountId, group.folder, uid, targetFolder, action)
           }
         }
 
@@ -775,16 +1635,28 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
               await client.setFlagBatch(group.folder, group.uids, '\\Flagged', false)
             else if (action === 'archive' || action === 'trash') {
               const targetFolder = store.resolveFolderName(group.accountId, action)
-              if (targetFolder) {
-                for (const uid of group.uids)
-                  await client.moveMessage(group.folder, uid, targetFolder)
-              }
+              if (targetFolder)
+                await client.moveMessageBatch(group.folder, group.uids, targetFolder)
             }
-          }).catch(() => {})
+          }).catch(() => {
+            if (action === 'markRead' || action === 'markUnread' || action === 'star' || action === 'unstar') {
+              store.enqueuePendingOp(group.accountId, 'batch_flags', {
+                folder: group.folder,
+                uids: group.uids,
+                flag: action === 'star' || action === 'unstar' ? '\\Flagged' : '\\Seen',
+                enabled: action === 'markRead' || action === 'star',
+              })
+            }
+            else if (action === 'archive' || action === 'trash') {
+              const targetFolder = store.resolveFolderName(group.accountId, action)
+              if (targetFolder)
+                store.enqueuePendingOp(group.accountId, 'batch_move', { fromFolder: group.folder, uids: group.uids, targetFolder })
+            }
+          })
         }
       }
 
-      return json({ ok: true, count: items.length, accounts: buildAccountSummaries() })
+      return reply({ ok: true, count: items.length, accounts: buildAccountSummaries() })
     }
 
     if (pathname === '/api/desktop/messages/mark-all-read' && request.method === 'POST') {
@@ -812,7 +1684,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
           }).catch(() => {})
         }
       }
-      return json({ ok: true, updated, accounts: buildAccountSummaries() })
+      return reply({ ok: true, updated, accounts: buildAccountSummaries() })
     }
 
     if (pathname === '/api/desktop/messages/empty-trash' && request.method === 'POST') {
@@ -833,9 +1705,10 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
           catch {}
         }
       }
-      return json({ ok: true, removed, accounts: buildAccountSummaries() })
+      return reply({ ok: true, removed, accounts: buildAccountSummaries() })
     }
 
+    // Offline-First Flags Update (0ms SQLite write + IMAP or Pending Queue)
     if (pathname === '/api/desktop/messages/flags' && request.method === 'POST') {
       const body = await readJsonBody(request)
       const accountId = String(body.accountId || '')
@@ -843,75 +1716,84 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       const uid = Number(body.uid)
       const account = findAccount(accountId)
       if (!account || !Number.isFinite(uid))
-        return json({ ok: false, error: 'Invalid account or message UID.' }, 400)
+        return reply({ ok: false, error: 'Invalid account or message UID.' }, 400)
 
       const isRead = typeof body.isRead === 'boolean' ? body.isRead : undefined
       const isStarred = typeof body.isStarred === 'boolean' ? body.isStarred : undefined
       store.updateFlags(accountId, folder, uid, { isRead, isStarred })
 
-      if (!account.sendOnly) {
+      let queued = false
+      if (!account.sendOnly && account.password) {
         try {
           await withImapClient(account, async (client) => {
             if (isRead !== undefined)
               await client.setFlag(folder, uid, '\\Seen', isRead)
             if (isStarred !== undefined)
               await client.setFlag(folder, uid, '\\Flagged', isStarred)
-          })
+          }, 12_000)
         }
-        catch (err) {
-          return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 502)
+        catch {
+          store.enqueuePendingOp(accountId, 'flags', { folder, uid, isRead, isStarred })
+          queued = true
         }
       }
-      return json({ ok: true, accounts: buildAccountSummaries() })
+      return reply({ ok: true, queued, accounts: buildAccountSummaries() })
     }
 
+    // Offline-First Move Message (supports system roles OR explicit custom folder name)
     if (pathname === '/api/desktop/messages/move' && request.method === 'POST') {
       const body = await readJsonBody(request)
       const accountId = String(body.accountId || '')
       const fromFolder = String(body.folder || 'INBOX')
       const uid = Number(body.uid)
       const targetRole = String(body.targetRole || 'archive') as FolderRole
+      const customFolder = body.targetFolder ? String(body.targetFolder) : null
       const account = findAccount(accountId)
       if (!account || !Number.isFinite(uid))
-        return json({ ok: false, error: 'Invalid account or message UID.' }, 400)
+        return reply({ ok: false, error: 'Invalid account or message UID.' }, 400)
 
-      const targetFolder = store.resolveFolderName(accountId, targetRole)
-      if (!targetFolder)
-        return json({ ok: false, error: `No ${targetRole} folder found for ${account.email}.` }, 404)
+      const targetFolder = customFolder || store.resolveFolderName(accountId, targetRole) || (targetRole === 'archive' ? 'Archive' : targetRole === 'trash' ? 'Trash' : targetRole === 'junk' ? 'Junk' : 'INBOX')
+      store.moveCachedMessage(accountId, fromFolder, uid, targetFolder, customFolder ? 'other' : targetRole)
 
-      if (!account.sendOnly) {
+      let queued = false
+      if (!account.sendOnly && account.password) {
         try {
-          await withImapClient(account, client => client.moveMessage(fromFolder, uid, targetFolder))
+          await withImapClient(account, client => client.moveMessage(fromFolder, uid, targetFolder), 15_000)
         }
-        catch (err) {
-          return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 502)
+        catch {
+          store.enqueuePendingOp(accountId, 'move', { fromFolder, uid, targetFolder })
+          queued = true
         }
       }
-      store.moveCachedMessage(accountId, fromFolder, uid, targetFolder, targetRole)
-      return json({ ok: true, targetFolder, accounts: buildAccountSummaries() })
+      return reply({ ok: true, queued, targetFolder, accounts: buildAccountSummaries() })
     }
 
+    // Send Email (with Bcc, Markdown -> multipart/alternative HTML, Follow-Up Reminder, Offline Fallback)
     if (pathname === '/api/desktop/send' && request.method === 'POST') {
       const body = await readJsonBody(request)
       const account = findAccount(String(body.accountId || ''))
       if (!account)
-        return json({ ok: false, error: 'Select a sender account.' }, 400)
+        return reply({ ok: false, error: 'Select a sender account.' }, 400)
       const to = parseRecipientField(body.to)
       const cc = parseRecipientField(body.cc)
+      const bcc = parseRecipientField(body.bcc)
       const subject = String(body.subject || '').trim()
       const text = String(body.text || '').trim()
       if (to.length === 0)
-        return json({ ok: false, error: 'Enter at least one recipient in To.' }, 400)
+        return reply({ ok: false, error: 'Enter at least one recipient in To.' }, 400)
       if (!subject && !text)
-        return json({ ok: false, error: 'Add a subject or message body before sending.' }, 400)
+        return reply({ ok: false, error: 'Add a subject or message body before sending.' }, 400)
 
       try {
         const attachments = loadOutgoingAttachments(body.attachmentPaths)
+        const html = body.plainOnly ? undefined : markdownToEmailHtml(text)
         const sent = await sendSmtpMessage(account, {
           to,
           cc,
+          bcc,
           subject: subject || '(No subject)',
           text,
+          html,
           inReplyTo: body.inReplyTo ? String(body.inReplyTo) : undefined,
           references: body.references ? String(body.references) : undefined,
           attachments,
@@ -920,12 +1802,30 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         if (body.draftId)
           store.deleteDraft(String(body.draftId))
 
+        // Optional "Remind me if no reply" follow-up tracker
+        const followUpMs = Number(body.followUpAtMs)
+        if (Number.isFinite(followUpMs) && followUpMs > Date.now()) {
+          const threadKey = computeThreadKey({
+            subject: subject || '(No subject)',
+            messageId: sent.messageId,
+            inReplyTo: body.inReplyTo ? String(body.inReplyTo) : undefined,
+            references: body.references ? String(body.references) : undefined,
+          })
+          store.createFollowUp({
+            accountId: account.id,
+            threadKey,
+            subject: subject || '(No subject)',
+            recipientEmail: to[0] || '',
+            remindAtMs: followUpMs,
+          })
+        }
+
         if (!account.sendOnly && account.provider === 'custom') {
           const sentFolder = store.resolveFolderName(account.id, 'sent')
           if (sentFolder)
             void withImapClient(account, client => client.appendMessage(sentFolder, sent.raw)).catch(() => {})
         }
-        return json({
+        return reply({
           ok: true,
           messageId: sent.messageId,
           from: account.email,
@@ -934,11 +1834,35 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         })
       }
       catch (err) {
-        return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 502)
+        // Offline outbox fallback when requested or on transient network failure
+        if (body.queueIfOffline !== false) {
+          const queued = store.queueScheduled({
+            accountId: account.id,
+            toText: to.join(', '),
+            ccText: cc.join(', '),
+            bccText: bcc.join(', '),
+            subject: subject || '(No subject)',
+            body: text,
+            inReplyTo: body.inReplyTo ? String(body.inReplyTo) : undefined,
+            references: body.references ? String(body.references) : undefined,
+            attachmentPaths: Array.isArray(body.attachmentPaths) ? body.attachmentPaths.map(String) : [],
+            sendAtMs: Date.now() + 30_000,
+          })
+          store.markScheduledFailed(queued.id, err instanceof Error ? err.message : String(err))
+          return reply({
+            ok: true,
+            queuedOffline: true,
+            outboxId: queued.id,
+            from: account.email,
+            scheduledCount: store.scheduledCount(),
+            warning: `Offline - queued in Outbox to retry automatically (${err instanceof Error ? err.message : 'network error'}).`,
+          })
+        }
+        return reply({ ok: false, error: err instanceof Error ? err.message : String(err) }, 502)
       }
     }
 
-    return json({ ok: false, error: `Unknown desktop agent route: ${pathname}` }, 404)
+    return reply({ ok: false, error: `Unknown desktop agent route: ${pathname}` }, 404)
   }
 
   return {
@@ -947,6 +1871,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
     syncAllAccounts,
     syncAccount,
     processScheduledAndSnoozed,
+    flushPendingImapOps,
     getAccounts,
     buildAccountSummaries,
     close: () => {
@@ -954,6 +1879,7 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         clearInterval(backgroundTimer)
       if (schedulerTimer)
         clearInterval(schedulerTimer)
+      realtimePool.stop()
       store.close()
     },
   }

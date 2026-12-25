@@ -1,0 +1,25 @@
+<script server>
+/*
+ * A group of settings as Rex draws one: a flat translucent ink wash under a bold
+ * heading, matching macOS System Settings and BugHQ. Keeps library <SettingsRow>
+ * searchability intact while adapting cleanly across all 41 Rex light/dark themes.
+ */
+const header = String($props.header || '')
+const footer = String($props.footer || '')
+defineClientPayload({ header, footer })
+</script>
+
+<script client>
+const heading = useReactiveProp('header', {{ header }})
+const note = useReactiveProp('footer', {{ footer }})
+</script>
+
+@if($native)
+  <View data-settings-section class="flex-col mb-[10px]">
+    <Text :if="heading()" class="pb-[7px] pt-[14px] px-[10px] font-bold text-[#000000]/85 text-[13px] dark:text-[#ffffff]/85" :text="heading()" />
+    <View data-settings-card class="flex-col bg-[#000000]/5 dark:bg-[#ffffff]/6 rounded-[12px]">
+      <slot />
+    </View>
+    <Text :if="note()" class="pt-[6px] px-[10px] text-[#000000]/45 text-[11.5px] dark:text-[#ffffff]/50" :text="note()" />
+  </View>
+@endif

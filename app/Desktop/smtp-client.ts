@@ -8,8 +8,11 @@ import { buildRfc5322Message } from './mime'
 export interface SmtpSendRequest {
   to: string[]
   cc?: string[]
+  bcc?: string[]
   subject: string
   text: string
+  html?: string
+  calendarIcs?: string
   inReplyTo?: string
   references?: string
   attachments?: OutgoingAttachment[]
@@ -228,7 +231,7 @@ export async function sendSmtpMessage(
   request: SmtpSendRequest,
   timeoutMs = 25_000,
 ): Promise<SmtpSendResult> {
-  const recipients = [...request.to, ...(request.cc ?? [])]
+  const recipients = [...request.to, ...(request.cc ?? []), ...(request.bcc ?? [])]
     .map(addr => addr.trim())
     .filter(Boolean)
   if (recipients.length === 0)
@@ -241,6 +244,8 @@ export async function sendSmtpMessage(
     cc: request.cc,
     subject: request.subject,
     text: request.text,
+    html: request.html,
+    calendarIcs: request.calendarIcs,
     inReplyTo: request.inReplyTo,
     references: request.references,
     attachments: request.attachments,

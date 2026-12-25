@@ -38,6 +38,7 @@ export interface MessageAuthStatus {
 export interface UnsubscribeInfo {
   url?: string
   mailto?: string
+  oneClickPost?: boolean
 }
 
 export interface ParsedMimeMessage {
@@ -54,6 +55,7 @@ export interface ParsedMimeMessage {
   rawHeaders: string
   authStatus: MessageAuthStatus
   unsubscribe: UnsubscribeInfo | null
+  calendarIcs: string
   text: string
   html: string
   snippet: string
@@ -197,7 +199,7 @@ export function parseAuthenticationResults(headerValue: string): MessageAuthStat
   }
 }
 
-export function parseListUnsubscribe(headerValue: string): UnsubscribeInfo | null {
+export function parseListUnsubscribe(headerValue: string, postHeader = ''): UnsubscribeInfo | null {
   if (!headerValue || !headerValue.trim())
     return null
   const matches = headerValue.match(/<([^>]+)>/g) ?? []
@@ -212,7 +214,12 @@ export function parseListUnsubscribe(headerValue: string): UnsubscribeInfo | nul
   }
   if (!url && !mailto)
     return null
-  return { ...(url ? { url } : {}), ...(mailto ? { mailto } : {}) }
+  const oneClickPost = Boolean(url) && /list-unsubscribe\s*=\s*one-click/i.test(postHeader || '')
+  return {
+    ...(url ? { url } : {}),
+    ...(mailto ? { mailto } : {}),
+    ...(oneClickPost ? { oneClickPost: true } : {}),
+  }
 }
 
 export function parseAddressList(raw: string): ParsedAddress[] {
@@ -395,6 +402,7 @@ function walkMimeEntity(
   acc: {
     textParts: string[]
     htmlParts: string[]
+    calendarParts?: string[]
     attachments: ParsedAttachment[]
     extracted?: ExtractedAttachment[]
   },
@@ -426,6 +434,11 @@ function walkMimeEntity(
   }
 
   const filename = decodeMimeWords(headerParam(disposition, 'filename') || headerParam(contentType, 'name') || '')
+  const isCalendar = mimeType === 'text/calendar' || mimeType === 'application/ics' || filename.toLowerCase().endsWith('.ics')
+  if (isCalendar && acc.calendarParts) {
+    acc.calendarParts.push(decodeBodyContent(body, encoding, charset))
+  }
+
   const isAttachment = disposition.toLowerCase().startsWith('attachment') || (Boolean(filename) && !mimeType.startsWith('text/'))
   if (isAttachment) {
     if (acc.extracted) {
@@ -533,14 +546,20 @@ export function parseMimeMessage(raw: string): ParsedMimeMessage {
 
   const authHeader = headers['authentication-results'] || headers['arc-authentication-results'] || ''
   const authStatus = parseAuthenticationResults(authHeader)
-  const unsubscribe = parseListUnsubscribe(headers['list-unsubscribe'] || '')
+  const unsubscribe = parseListUnsubscribe(headers['list-unsubscribe'] || '', headers['list-unsubscribe-post'] || '')
 
-  const acc = { textParts: [] as string[], htmlParts: [] as string[], attachments: [] as ParsedAttachment[] }
+  const acc = {
+    textParts: [] as string[],
+    htmlParts: [] as string[],
+    calendarParts: [] as string[],
+    attachments: [] as ParsedAttachment[],
+  }
   walkMimeEntity(raw, acc)
 
   const html = acc.htmlParts.join('\n').trim()
   const text = (acc.textParts.join('\n').trim() || htmlToReadableText(html)).trim()
   const links = extractSafeLinks(text, html)
+  const calendarIcs = acc.calendarParts.find(p => /BEGIN:VEVENT/i.test(p)) || acc.calendarParts[0] || ''
 
   return {
     subject,
@@ -556,6 +575,7 @@ export function parseMimeMessage(raw: string): ParsedMimeMessage {
     rawHeaders: rawHeaderBlock.trim(),
     authStatus,
     unsubscribe,
+    calendarIcs,
     text,
     html,
     snippet: buildSnippet(text),
@@ -584,6 +604,43 @@ function wrapBase64(b64: string): string {
   return lines.join('\r\n')
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+/** Convert lightweight Markdown compose text into clean, minimal HTML email markup. */
+export function markdownToEmailHtml(text: string): string {
+  const escaped = escapeHtml(text || '')
+  const paragraphs = escaped.split(/\r?\n\r?\n/).map(p => p.trim()).filter(Boolean)
+  const rendered = paragraphs.map((para) => {
+    const inline = (s: string) => s
+      .replace(/`([^`]+)`/g, '<code style="background:#f3f4f6;padding:1px 4px;border-radius:4px;font-family:monospace;">$1</code>')
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|\s)\*([^*\n]+)\*/g, '$1<em>$2</em>')
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" style="color:#075bb6;">$1</a>')
+    const lines = para.split(/\r?\n/)
+    if (lines.every(l => l.startsWith('&gt;'))) {
+      const inner = lines.map(l => inline(l.replace(/^&gt;\s?/, ''))).join('<br>')
+      return `<blockquote style="border-left:2px solid #d1d5db;margin:8px 0;padding-left:12px;color:#6b7280;">${inner}</blockquote>`
+    }
+    if (lines.length >= 2 && lines.every(l => /^[-*]\s+/.test(l))) {
+      const items = lines.map(l => `<li>${inline(l.replace(/^[-*]\s+/, ''))}</li>`).join('')
+      return `<ul style="margin:8px 0;padding-left:20px;">${items}</ul>`
+    }
+    const h = lines.length === 1 ? lines[0]!.match(/^(#{1,3})\s+(.+)$/) : null
+    if (h) {
+      const tag = `h${h[1]!.length}`
+      return `<${tag} style="margin:10px 0 6px;">${inline(h[2]!)}</${tag}>`
+    }
+    return `<p style="margin:0 0 12px;line-height:1.55;">${lines.map(inline).join('<br>')}</p>`
+  }).join('')
+  return `<!doctype html><html><body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:14px;color:#111827;">${rendered}</body></html>`
+}
+
 export function buildRfc5322Message(input: {
   fromName: string
   fromEmail: string
@@ -591,6 +648,8 @@ export function buildRfc5322Message(input: {
   cc?: string[]
   subject: string
   text: string
+  html?: string
+  calendarIcs?: string
   inReplyTo?: string
   references?: string
   attachments?: OutgoingAttachment[]
@@ -615,7 +674,9 @@ export function buildRfc5322Message(input: {
   lines.push('MIME-Version: 1.0', 'X-Mailer: Mail (Stacks + Craft)')
 
   const attachments = input.attachments ?? []
-  if (attachments.length === 0) {
+  const hasRichParts = Boolean(input.html) || Boolean(input.calendarIcs)
+
+  if (attachments.length === 0 && !hasRichParts) {
     lines.push(
       'Content-Type: text/plain; charset=UTF-8',
       'Content-Transfer-Encoding: 8bit',
@@ -625,15 +686,61 @@ export function buildRfc5322Message(input: {
     return { messageId, raw: `${lines.join('\r\n')}\r\n` }
   }
 
+  const buildAlternativeBody = (): { contentType: string, bodyLines: string[] } => {
+    const altBoundary = `MailAlt_${randomBytes(10).toString('hex')}`
+    const partLines = [
+      `--${altBoundary}`,
+      'Content-Type: text/plain; charset=UTF-8',
+      'Content-Transfer-Encoding: 8bit',
+      '',
+      input.text.replace(/\r?\n/g, '\r\n'),
+    ]
+    if (input.html) {
+      partLines.push(
+        `--${altBoundary}`,
+        'Content-Type: text/html; charset=UTF-8',
+        'Content-Transfer-Encoding: 8bit',
+        '',
+        input.html.replace(/\r?\n/g, '\r\n'),
+      )
+    }
+    if (input.calendarIcs) {
+      partLines.push(
+        `--${altBoundary}`,
+        'Content-Type: text/calendar; charset=UTF-8; method=REPLY',
+        'Content-Transfer-Encoding: 8bit',
+        '',
+        input.calendarIcs.replace(/\r?\n/g, '\r\n'),
+      )
+    }
+    partLines.push(`--${altBoundary}--`)
+    return {
+      contentType: `multipart/alternative; boundary="${altBoundary}"`,
+      bodyLines: partLines,
+    }
+  }
+
+  if (attachments.length === 0 && hasRichParts) {
+    const alt = buildAlternativeBody()
+    lines.push(`Content-Type: ${alt.contentType}`, '', ...alt.bodyLines)
+    return { messageId, raw: `${lines.join('\r\n')}\r\n` }
+  }
+
   const boundary = `MailOS_${randomBytes(12).toString('hex')}`
   lines.push(`Content-Type: multipart/mixed; boundary="${boundary}"`, '')
-  lines.push(
-    `--${boundary}`,
-    'Content-Type: text/plain; charset=UTF-8',
-    'Content-Transfer-Encoding: 8bit',
-    '',
-    input.text.replace(/\r?\n/g, '\r\n'),
-  )
+  if (hasRichParts) {
+    const alt = buildAlternativeBody()
+    lines.push(`--${boundary}`, `Content-Type: ${alt.contentType}`, '', ...alt.bodyLines)
+  }
+  else {
+    lines.push(
+      `--${boundary}`,
+      'Content-Type: text/plain; charset=UTF-8',
+      'Content-Transfer-Encoding: 8bit',
+      '',
+      input.text.replace(/\r?\n/g, '\r\n'),
+    )
+  }
 
   for (const att of attachments) {
     const safeName = sanitizeDownloadFilename(att.filename).replace(/"/g, '')

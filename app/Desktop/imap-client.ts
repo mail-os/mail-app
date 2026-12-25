@@ -44,6 +44,7 @@ export interface ImapFullMessage extends ImapMessageSummary {
   rawHeaders: string
   authStatus: MessageAuthStatus
   unsubscribe: UnsubscribeInfo | null
+  calendarIcs: string
   text: string
   html: string
   links: ParsedLink[]
@@ -285,9 +286,39 @@ export class ImapClient {
       return []
 
     const start = Math.max(1, exists - limit + 1)
-    const fields = 'FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE'
+    return this.fetchHeaderRange(`${start}:${exists}`, false)
+  }
+
+  async fetchHeadersSinceUid(folderName: string, minUid: number, limit = 50): Promise<{
+    uidValidity: number
+    items: ImapMessageSummary[]
+  }> {
+    const { exists, uidValidity } = await this.selectFolder(folderName)
+    if (exists === 0)
+      return { uidValidity, items: [] }
+    if (minUid <= 0) {
+      const start = Math.max(1, exists - limit + 1)
+      return { uidValidity, items: await this.fetchHeaderRange(`${start}:${exists}`, false) }
+    }
+    const items = await this.fetchHeaderRange(`${minUid + 1}:*`, true)
+    return { uidValidity, items: items.filter(item => item.uid > minUid).slice(0, limit) }
+  }
+
+  async fetchOlderHeaders(folderName: string, beforeUid: number, limit = 40): Promise<ImapMessageSummary[]> {
+    const { exists } = await this.selectFolder(folderName)
+    if (exists === 0 || beforeUid <= 1)
+      return []
+    const low = Math.max(1, beforeUid - limit * 3)
+    const high = beforeUid - 1
+    const items = await this.fetchHeaderRange(`${low}:${high}`, true)
+    return items.filter(item => item.uid < beforeUid).slice(0, limit)
+  }
+
+  private async fetchHeaderRange(range: string, byUid: boolean): Promise<ImapMessageSummary[]> {
+    const fields = 'FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID PRECEDENCE AUTO-SUBMITTED'
+    const prefix = byUid ? 'UID FETCH' : 'FETCH'
     const res = await this.command(
-      `FETCH ${start}:${exists} (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (${fields})] BODY.PEEK[TEXT]<0.768>)`,
+      `${prefix} ${range} (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (${fields})] BODY.PEEK[TEXT]<0.768>)`,
     )
 
     const items: ImapMessageSummary[] = []
@@ -396,6 +427,7 @@ export class ImapClient {
       rawHeaders: parsed.rawHeaders,
       authStatus: parsed.authStatus,
       unsubscribe: parsed.unsubscribe,
+      calendarIcs: parsed.calendarIcs,
       text: parsed.text,
       html: parsed.html,
       snippet: parsed.snippet,
@@ -427,10 +459,63 @@ export class ImapClient {
   }
 
   async moveMessage(fromFolder: string, uid: number, targetFolder: string): Promise<void> {
+    await this.moveMessageBatch(fromFolder, [uid], targetFolder)
+  }
+
+  async moveMessageBatch(fromFolder: string, uids: number[], targetFolder: string): Promise<void> {
+    if (uids.length === 0)
+      return
     await this.selectFolder(fromFolder)
-    await this.command(`UID COPY ${uid} ${imapQuote(targetFolder)}`)
-    await this.command(`UID STORE ${uid} +FLAGS.SILENT (\\Deleted)`)
-    await this.command('EXPUNGE')
+    const seq = uids.join(',')
+    try {
+      await this.command(`UID MOVE ${seq} ${imapQuote(targetFolder)}`)
+      return
+    }
+    catch {
+      await this.command(`UID COPY ${seq} ${imapQuote(targetFolder)}`)
+      await this.command(`UID STORE ${seq} +FLAGS.SILENT (\\Deleted)`)
+      await this.command('EXPUNGE')
+    }
+  }
+
+  /** Enter RFC 2177 IMAP IDLE on a selected folder until an EXISTS/EXPUNGE event or timeout. */
+  async idleOnce(folderName: string, durationMs = 240_000): Promise<'changed' | 'timeout'> {
+    if (!this.socket || this.closed)
+      throw new Error('IMAP socket is not connected.')
+    await this.selectFolder(folderName)
+    const tag = `A${++this.tagCounter}`
+    this.socket.write(`${tag} IDLE\r\n`)
+    const cont = await this.readImapEntry()
+    if (!cont.line.startsWith('+'))
+      throw new Error(`IMAP IDLE rejected: ${cont.line}`)
+
+    const prevTimeout = this.timeoutMs
+    this.timeoutMs = durationMs
+    let outcome: 'changed' | 'timeout' = 'timeout'
+    try {
+      const entry = await this.readImapEntry()
+      if (/\b(?:EXISTS|EXPUNGE|RECENT)\b/i.test(entry.line))
+        outcome = 'changed'
+    }
+    catch {
+      outcome = 'timeout'
+    }
+    finally {
+      this.timeoutMs = prevTimeout
+    }
+
+    if (this.socket && !this.closed) {
+      this.socket.write('DONE\r\n')
+      try {
+        while (true) {
+          const entry = await this.readImapEntry()
+          if (entry.line.startsWith(`${tag} `))
+            break
+        }
+      }
+      catch {}
+    }
+    return outcome
   }
 
   async emptyFolder(folderName: string): Promise<void> {

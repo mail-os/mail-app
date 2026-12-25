@@ -51,7 +51,7 @@ const PRUNED_SERVER_PACKAGES: readonly RegExp[] = [
   /^@stacksjs\/ts-cloud(?:\/.*)?$/,
   /^@stacksjs\/ts-faker(?:\/.*)?$/,
   /^@stacksjs\/payments(?:\/.*)?$/,
-  /^@stacksjs\/mail(?:\/.*)?$/,
+  /^@stacksjs\/mail$/,
   /^@stacksjs\/notifications(?:\/.*)?$/,
   /^@stacksjs\/realtime(?:\/.*)?$/,
   /^@stacksjs\/search-engine(?:\/.*)?$/,

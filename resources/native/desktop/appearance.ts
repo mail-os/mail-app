@@ -31,8 +31,9 @@ const appearance = createDesktopAppearance({
         accentOnSolid: 'color(display-p3 1 1 1)',
         accentContainer: 'color(display-p3 0.91 0.95 0.99)',
         accentBorder: 'color(display-p3 0.03 0.36 0.71 / 0.24)',
-        sidebarBackground: 'color(display-p3 0.992 0.994 0.998)',
-        paneBackground: 'color(display-p3 0.996 0.997 0.999)',
+        // Neutral Rex light chrome: translucent vibrancy canvas beside a clean floating pane.
+        sidebarBackground: 'color(display-p3 0.996 0.996 0.996)',
+        paneBackground: 'color(display-p3 0.992 0.992 0.992)',
       },
       dark: {
         accent: 'color(display-p3 0.55 0.74 1)',
@@ -62,6 +63,8 @@ export const selectedSidebarIconMode = appearance.selectedSidebarIconMode
 export const selectSidebarIconMode = appearance.selectSidebarIconMode
 export const selectedAppearanceMode = appearance.selectedAppearanceMode
 export const selectAppearanceMode = appearance.selectAppearanceMode
+export const selectedExtendedPalette = appearance.selectedExtendedPalette
+export const selectExtendedPalette = appearance.selectExtendedPalette
 export const selectedShortcutHintMode = appearance.selectedShortcutHintMode
 export const selectShortcutHintMode = appearance.selectShortcutHintMode
 export const selectedTintWindow = appearance.selectedTintWindow
@@ -80,22 +83,22 @@ export type {
   DesktopSurfaceTheme,
 }
 
+/**
+ * Clean, high-legibility 24x24 geometric paths tuned for 10x10 pt Retina badges
+ * (no microscopic dots or overcrowded parallel strokes).
+ */
 export const SIDEBAR_ICON_PATHS: Readonly<Record<string, string>> = {
-  'inbox': 'M3 7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z M3 7l9 6 9-6',
-  'starred': 'M12 3l2.9 5.9 6.5.9-4.7 4.6 1.1 6.5L12 17.8 6.2 20.9l1.1-6.5L2.6 9.8l6.5-.9L12 3z',
-  'snoozed': 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M12 6v6l4 2',
-  'scheduled': 'M8 2v4 M16 2v4 M3 10h18 M5 4h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z',
-  'drafts': 'M12 20h9 M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z',
-  'sent': 'M22 2L11 13 M22 2l-7 20-4-9-9-4 20-7z',
-  'archive': 'M3 6h18v4H3z M5 10h14v9a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-9z M10 14h4',
-  'junk': 'M12 2l8 4v6c0 5-3.4 9.7-8 11-4.6-1.3-8-6-8-11V6l8-4z M12 8v5 M12 16h.01',
-  'trash': 'M4 7h16 M9 7V4h6v3 M7 7l1 13h8l1-13',
-  'console': 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z M3 12h18 M12 3a14 14 0 0 1 0 18 M12 3a14 14 0 0 0 0 18',
-  'self-host': 'M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v4H4V6z M4 14h16v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4z M8 7h.01 M8 17h.01',
-  'accounts': 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M22 21v-2a4 4 0 0 0-3-3.87 M16 3.13a4 4 0 0 1 0 7.75',
-  'general': 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1',
-  'interface': 'M4 5h16v14H4z M9 5v14',
-  'themes': 'M12 3a9 9 0 0 0 0 18h1.5a2.5 2.5 0 0 0 0-5H12a2 2 0 0 1 0-4h6a3 3 0 0 0 3-3 6 6 0 0 0-9-6z',
+  'inbox': 'M3.5 7.5A2 2 0 0 1 5.5 5.5h13a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-9z M4 8l8 5.5L20 8',
+  'starred': 'M12 3.5l2.6 5.4 5.9.8-4.3 4.2 1 5.9L12 17l-5.2 2.8 1-5.9-4.3-4.2 5.9-.8L12 3.5z',
+  'snoozed': 'M12 20.5a8.5 8.5 0 1 0 0-17 8.5 8.5 0 0 0 0 17z M12 7.5V12l3.5 2',
+  'scheduled': 'M5 5.5h14a1.5 1.5 0 0 1 1.5 1.5v12a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 19V7A1.5 1.5 0 0 1 5 5.5z M8 3.5v4 M16 3.5v4 M3.5 10.5h17',
+  'drafts': 'M16.5 4a2.1 2.1 0 0 1 3 3L8.5 18l-4 1 1-4L16.5 4z',
+  'sent': 'M20.5 4L10.5 14 M20.5 4l-6.5 16.5-3.5-7-7-3.5L20.5 4z',
+  'archive': 'M3.5 5.5h17v4h-17z M5.5 9.5h13v8.5a1.5 1.5 0 0 1-1.5 1.5H7a1.5 1.5 0 0 1-1.5-1.5V9.5z M10 13.5h4',
+  'junk': 'M12 3.5l7.5 3.5v5c0 4.5-3 8.2-7.5 9.5-4.5-1.3-7.5-5-7.5-9.5V7L12 3.5z M12 9v5',
+  'trash': 'M4.5 7h15 M9.5 7V4.5h5V7 M7 7l1 12.5h8L17 7',
+  'console': 'M12 20.5a8.5 8.5 0 1 0 0-17 8.5 8.5 0 0 0 0 17z M3.5 12h17 M12 3.5c2.6 2.5 4 5.4 4 8.5s-1.4 6-4 8.5c-2.6-2.5-4-5.4-4-8.5s1.4-6 4-8.5z',
+  'self-host': 'M4.5 5.5h15v5h-15z M4.5 13.5h15v5h-15z',
 }
 
 export function sidebarBadge(
@@ -107,5 +110,5 @@ export function sidebarBadge(
   const path = SIDEBAR_ICON_PATHS[id]
   if (!path)
     return null
-  return appearance.sidebarBadge(path, scheme, themeId, { mode })
+  return appearance.sidebarBadge(path, scheme, themeId, { mode, strokeWidth: 2.1 })
 }

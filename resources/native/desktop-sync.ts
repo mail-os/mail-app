@@ -1,6 +1,11 @@
 import type { DesktopScheme } from '@stacksjs/stx/native/desktop'
 
 const SYNC_INTERVAL_KEY = 'mail.native.syncIntervalSec.v1'
+const MESSAGE_DENSITY_KEY = 'mail.native.messageDensity.v1'
+const READER_FONT_SIZE_KEY = 'mail.native.readerFontSize.v1'
+
+export type MessageDensity = 'comfortable' | 'compact'
+export type ReaderFontSize = 'sm' | 'md' | 'lg'
 
 function craftHandle(): Record<string, any> | null {
   return (globalThis as Record<string, any>).craft ?? null
@@ -57,6 +62,30 @@ export function setSyncIntervalSec(sec: number): number {
   const clean = Math.max(0, Math.round(sec))
   writeCraftStorage(SYNC_INTERVAL_KEY, String(clean))
   notifyOtherWindows({ type: 'mail:sync-interval', sec: clean })
+  return clean
+}
+
+export function getMessageDensity(): MessageDensity {
+  const raw = readCraftStorage(MESSAGE_DENSITY_KEY)
+  return raw === 'compact' ? 'compact' : 'comfortable'
+}
+
+export function setMessageDensity(density: MessageDensity): MessageDensity {
+  const clean: MessageDensity = density === 'compact' ? 'compact' : 'comfortable'
+  writeCraftStorage(MESSAGE_DENSITY_KEY, clean)
+  notifyOtherWindows({ type: 'mail:reading-prefs', density: clean, fontSize: getReaderFontSize() })
+  return clean
+}
+
+export function getReaderFontSize(): ReaderFontSize {
+  const raw = readCraftStorage(READER_FONT_SIZE_KEY)
+  return raw === 'sm' || raw === 'lg' ? raw : 'md'
+}
+
+export function setReaderFontSize(size: ReaderFontSize): ReaderFontSize {
+  const clean: ReaderFontSize = size === 'sm' || size === 'lg' ? size : 'md'
+  writeCraftStorage(READER_FONT_SIZE_KEY, clean)
+  notifyOtherWindows({ type: 'mail:reading-prefs', density: getMessageDensity(), fontSize: clean })
   return clean
 }
 
@@ -272,3 +301,78 @@ export function startDesktopPolling(fn: () => void, ms: number): () => void {
   const id = setInterval(fn, ms)
   return () => clearInterval(id)
 }
+
+export function setDockBadge(count: number): void {
+  try {
+    const fn = craftHandle()?.desktop?.setBadge
+    if (typeof fn === 'function')
+      void fn(Math.max(0, Math.floor(count)))
+  }
+  catch {}
+}
+
+export function setTrayStatus(label: string): void {
+  try {
+    const fn = craftHandle()?.desktop?.setTrayStatus
+    if (typeof fn === 'function')
+      void fn({ title: label, tooltip: 'Mail' })
+  }
+  catch {}
+}
+
+export interface NativeContextMenuItem {
+  id?: string
+  label?: string
+  shortcut?: string
+  type?: 'separator'
+  enabled?: boolean
+  checked?: boolean
+}
+
+export async function showNativeContextMenu(items: NativeContextMenuItem[]): Promise<string | null> {
+  try {
+    const fn = craftHandle()?.desktop?.contextMenu
+    if (typeof fn === 'function') {
+      const chosen = await fn(items)
+      return typeof chosen === 'string' && chosen.length > 0 ? chosen : null
+    }
+  }
+  catch {}
+  return null
+}
+
+export function registerGlobalShortcut(accelerator: string, cb: () => void): () => void {
+  try {
+    const sc = craftHandle()?.desktop?.shortcuts
+    if (typeof sc?.register === 'function') {
+      const stop = sc.register(accelerator, cb)
+      if (typeof stop === 'function')
+        return stop
+      return () => {
+        try {
+          sc.unregister?.(accelerator)
+        }
+        catch {}
+      }
+    }
+  }
+  catch {}
+  return () => {}
+}
+
+export function getMailUiPref<T>(key: string, fallback: T): T {
+  const raw = readCraftStorage(`mail.native.ui.${key}.v1`)
+  if (raw == null)
+    return fallback
+  try {
+    return JSON.parse(raw) as T
+  }
+  catch {
+    return fallback
+  }
+}
+
+export function setMailUiPref(key: string, value: unknown): void {
+  writeCraftStorage(`mail.native.ui.${key}.v1`, JSON.stringify(value))
+}
+

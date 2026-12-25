@@ -2,6 +2,14 @@ import { Database } from 'bun:sqlite'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import type { DesktopAiConfig, ThreadSummaryResult } from './ai-service'
+import { defaultAiConfig } from './ai-service'
+import type { ParsedCalendarInvite } from './calendar-ics'
+import { parseCalendarInvite } from './calendar-ics'
+import type { GatekeeperDecision, MailRuleDef, MessageCategory, SenderRule, SplitInboxDef } from './classifier'
+import { BUILTIN_SPLITS, classifyMessageCategory, evaluateGatekeeper, extractDomain, matchMailRules, messageMatchesSplit } from './classifier'
+import type { NativeContentBlock, PackageTrackingMatch } from './html-blocks'
+import { buildRichNativeBody } from './html-blocks'
 import type { FolderRole, ImapFolder, ImapFullMessage, ImapMessageSummary } from './imap-client'
 import type { MessageAuthStatus, ParsedLink, UnsubscribeInfo } from './mime'
 import { computeThreadKey } from './mime'
@@ -11,6 +19,7 @@ export interface CachedFolder {
   name: string
   role: FolderRole
   delimiter: string
+  uidValidity: number
 }
 
 export interface CachedMessage {
@@ -19,6 +28,8 @@ export interface CachedMessage {
   role: FolderRole
   uid: number
   subject: string
+  customTitle: string | null
+  threadNote: string | null
   fromName: string
   fromEmail: string
   toList: string[]
@@ -30,8 +41,15 @@ export interface CachedMessage {
   references: string
   threadKey: string
   threadCount: number
+  threadParticipants: string[]
   isRead: boolean
   isStarred: boolean
+  isPinned: boolean
+  isSetAside: boolean
+  isMuted: boolean
+  isVip: boolean
+  category: MessageCategory
+  gatekeeperState: GatekeeperDecision
   hasAttachments: boolean
   size: number
   snippet: string
@@ -40,6 +58,13 @@ export interface CachedMessage {
   unsubscribe: UnsubscribeInfo | null
   snoozedUntilMs: number | null
   bodyText: string | null
+  bodyHtml: string | null
+  blocks: NativeContentBlock[]
+  quotedText: string
+  trackersBlocked: string[]
+  otpCode: string | null
+  tracking: PackageTrackingMatch | null
+  calendarInvite: ParsedCalendarInvite | null
   links: ParsedLink[]
   attachments: Array<{ filename: string, contentType: string, size: number }>
 }
@@ -49,6 +74,7 @@ export interface LocalDraft {
   accountId: string
   toText: string
   ccText: string
+  bccText: string
   subject: string
   body: string
   inReplyTo: string
@@ -61,12 +87,48 @@ export interface ScheduledEmail {
   accountId: string
   toText: string
   ccText: string
+  bccText: string
   subject: string
   body: string
   inReplyTo: string
   references: string
   attachmentPaths: string[]
   sendAtMs: number
+  status: 'queued' | 'sending' | 'failed'
+  retryCount: number
+  lastError: string | null
+  createdAt: string
+}
+
+export interface PendingImapOp {
+  id: string
+  accountId: string
+  opType: 'flags' | 'move' | 'batch_flags' | 'batch_move'
+  payloadJson: string
+  retryCount: number
+  lastError: string | null
+  createdAt: string
+}
+
+export interface SnippetTemplate {
+  id: string
+  name: string
+  shortcut: string
+  subject: string
+  body: string
+  toDefault: string
+  ccDefault: string
+  updatedAt: string
+}
+
+export interface FollowUpReminder {
+  id: string
+  accountId: string
+  threadKey: string
+  subject: string
+  recipientEmail: string
+  remindAtMs: number
+  status: 'pending' | 'due' | 'resolved' | 'dismissed'
   createdAt: string
 }
 
@@ -76,6 +138,61 @@ export interface ContactSuggestion {
   count: number
 }
 
+export interface ContactProfile {
+  email: string
+  name: string
+  domain: string
+  messageCount: number
+  isVip: boolean
+  gatekeeper: GatekeeperDecision
+  categoryOverride: MessageCategory | null
+  autoArchive: boolean
+  note: string
+  recentMessages: CachedMessage[]
+  sharedAttachments: Array<{ accountId: string, folder: string, uid: number, index: number, filename: string, size: number, dateMs: number }>
+}
+
+export interface SubscriptionSummary {
+  senderEmail: string
+  senderName: string
+  domain: string
+  count: number
+  unreadCount: number
+  latestDateMs: number
+  unsubscribe: UnsubscribeInfo | null
+  latestRef: { accountId: string, folder: string, uid: number }
+}
+
+export interface HubFileItem {
+  accountId: string
+  folder: string
+  uid: number
+  index: number
+  filename: string
+  contentType: string
+  size: number
+  subject: string
+  fromName: string
+  fromEmail: string
+  dateMs: number
+}
+
+export interface SavedSearch {
+  id: string
+  name: string
+  query: string
+  createdAt: string
+}
+
+export interface CachedThreadAi {
+  threadKey: string
+  latestUid: number
+  summary: ThreadSummaryResult | null
+  instantReplies: string[]
+  autoDraft: string | null
+  updatedAt: string
+}
+
 export interface AccountSyncStatus {
   accountId: string
   ok: boolean
@@ -83,24 +200,63 @@ export interface AccountSyncStatus {
   error: string | null
 }
 
+export interface AccountPrefRecord {
+  signature: string
+  workspace: 'work' | 'personal' | 'other'
+  displayName: string
+  color: string
+  aliases: string[]
+  quietHoursStart: string
+  quietHoursEnd: string
+}
+
 export interface ParsedSearchFilter {
   from?: string
   to?: string
+  cc?: string
   subject?: string
   account?: string
+  folder?: string
+  category?: MessageCategory
+  beforeMs?: number
+  afterMs?: number
+  largerBytes?: number
   isUnread?: boolean
   isRead?: boolean
   isStarred?: boolean
+  isPinned?: boolean
+  isSnoozed?: boolean
+  isMuted?: boolean
   hasAttachment?: boolean
+  hasPdf?: boolean
+  hasImage?: boolean
+  hasLink?: boolean
+  hasInvite?: boolean
+  excludeFrom?: string[]
   terms: string[]
 }
 
+function parseSizeBytes(val: string): number | undefined {
+  const m = val.trim().toLowerCase().match(/^(\d+(?:\.\d+)?)\s*(b|kb|k|mb|m)?$/)
+  if (!m)
+    return undefined
+  const num = Number(m[1])
+  if (!Number.isFinite(num) || num <= 0)
+    return undefined
+  const unit = m[2] || 'b'
+  if (unit === 'm' || unit === 'mb')
+    return Math.round(num * 1024 * 1024)
+  if (unit === 'k' || unit === 'kb')
+    return Math.round(num * 1024)
+  return Math.round(num)
+}
+
 export function parseSearchQuery(raw: string): ParsedSearchFilter {
-  const filter: ParsedSearchFilter = { terms: [] }
+  const filter: ParsedSearchFilter = { terms: [], excludeFrom: [] }
   if (!raw || !raw.trim())
     return filter
 
-  const tokenRe = /([a-z]+):(?:"([^"]+)"|(\S+))|"([^"]+)"|(\S+)/gi
+  const tokenRe = /(-?[a-z]+):(?:"([^"]+)"|(\S+))|"([^"]+)"|(\S+)/gi
   let match: RegExpExecArray | null = tokenRe.exec(raw)
   while (match !== null) {
     if (match[1]) {
@@ -108,12 +264,33 @@ export function parseSearchQuery(raw: string): ParsedSearchFilter {
       const val = (match[2] ?? match[3] ?? '').trim().toLowerCase()
       if (key === 'from' && val)
         filter.from = val
+      else if (key === '-from' && val)
+        filter.excludeFrom!.push(val)
       else if (key === 'to' && val)
         filter.to = val
+      else if (key === 'cc' && val)
+        filter.cc = val
       else if (key === 'subject' && val)
         filter.subject = val
       else if (key === 'account' && val)
         filter.account = val
+      else if (key === 'in' && val)
+        filter.folder = val
+      else if (key === 'category' && (val === 'people' || val === 'notification' || val === 'newsletter' || val === 'receipt' || val === 'calendar'))
+        filter.category = val
+      else if (key === 'before' && val) {
+        const ms = Date.parse(val)
+        if (Number.isFinite(ms))
+          filter.beforeMs = ms
+      }
+      else if (key === 'after' && val) {
+        const ms = Date.parse(val)
+        if (Number.isFinite(ms))
+          filter.afterMs = ms
+      }
+      else if (key === 'larger' && val) {
+        filter.largerBytes = parseSizeBytes(val)
+      }
       else if (key === 'is') {
         if (val === 'unread')
           filter.isUnread = true
@@ -121,9 +298,24 @@ export function parseSearchQuery(raw: string): ParsedSearchFilter {
           filter.isRead = true
         else if (val === 'starred')
           filter.isStarred = true
+        else if (val === 'pinned')
+          filter.isPinned = true
+        else if (val === 'snoozed')
+          filter.isSnoozed = true
+        else if (val === 'muted')
+          filter.isMuted = true
       }
-      else if (key === 'has' && (val === 'attachment' || val === 'attachments')) {
-        filter.hasAttachment = true
+      else if (key === 'has') {
+        if (val === 'attachment' || val === 'attachments')
+          filter.hasAttachment = true
+        else if (val === 'pdf')
+          filter.hasPdf = true
+        else if (val === 'image' || val === 'img')
+          filter.hasImage = true
+        else if (val === 'link' || val === 'links')
+          filter.hasLink = true
+        else if (val === 'invite' || val === 'calendar')
+          filter.hasInvite = true
       }
       else if (val) {
         filter.terms.push(`${key}:${val}`)
@@ -139,7 +331,7 @@ export function parseSearchQuery(raw: string): ParsedSearchFilter {
   return filter
 }
 
-function parseJsonArray<T>(raw: string | null): T[] {
+function parseJsonArray<T>(raw: string | null | undefined): T[] {
   if (!raw)
     return []
   try {
@@ -151,7 +343,7 @@ function parseJsonArray<T>(raw: string | null): T[] {
   }
 }
 
-function parseJsonObject<T>(raw: string | null): T | null {
+function parseJsonObject<T>(raw: string | null | undefined): T | null {
   if (!raw)
     return null
   try {
@@ -163,8 +355,17 @@ function parseJsonObject<T>(raw: string | null): T | null {
   }
 }
 
+function toFtsMatchQuery(terms: string[]): string {
+  return terms
+    .map(t => t.replace(/["*^():]/g, ' ').trim())
+    .filter(Boolean)
+    .map(t => `"${t}"*`)
+    .join(' AND ')
+}
+
 export class MailCacheStore {
   private db: Database
+  private ftsAvailable = false
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:')
@@ -188,6 +389,7 @@ export class MailCacheStore {
         name TEXT NOT NULL,
         role TEXT NOT NULL,
         delimiter TEXT NOT NULL DEFAULT '/',
+        uid_validity INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (account_id, name)
       );
 
@@ -209,6 +411,11 @@ export class MailCacheStore {
         thread_key TEXT NOT NULL DEFAULT '',
         is_read INTEGER NOT NULL DEFAULT 0,
         is_starred INTEGER NOT NULL DEFAULT 0,
+        is_pinned INTEGER NOT NULL DEFAULT 0,
+        is_set_aside INTEGER NOT NULL DEFAULT 0,
+        is_muted INTEGER NOT NULL DEFAULT 0,
+        category TEXT NOT NULL DEFAULT 'people',
+        gatekeeper_state TEXT NOT NULL DEFAULT 'approved',
         has_attachments INTEGER NOT NULL DEFAULT 0,
         size INTEGER NOT NULL DEFAULT 0,
         snippet TEXT NOT NULL DEFAULT '',
@@ -217,6 +424,13 @@ export class MailCacheStore {
         unsubscribe_json TEXT,
         snoozed_until_ms INTEGER,
         body_text TEXT,
+        body_html TEXT,
+        blocks_json TEXT,
+        quoted_text TEXT,
+        trackers_json TEXT NOT NULL DEFAULT '[]',
+        otp_code TEXT,
+        tracking_json TEXT,
+        calendar_json TEXT,
         links_json TEXT NOT NULL DEFAULT '[]',
         attachments_json TEXT NOT NULL DEFAULT '[]',
         PRIMARY KEY (account_id, folder, uid)
@@ -227,6 +441,7 @@ export class MailCacheStore {
         account_id TEXT NOT NULL DEFAULT '',
         to_text TEXT NOT NULL DEFAULT '',
         cc_text TEXT NOT NULL DEFAULT '',
+        bcc_text TEXT NOT NULL DEFAULT '',
         subject TEXT NOT NULL DEFAULT '',
         body TEXT NOT NULL DEFAULT '',
         in_reply_to TEXT NOT NULL DEFAULT '',
@@ -239,18 +454,38 @@ export class MailCacheStore {
         account_id TEXT NOT NULL,
         to_text TEXT NOT NULL,
         cc_text TEXT NOT NULL DEFAULT '',
+        bcc_text TEXT NOT NULL DEFAULT '',
         subject TEXT NOT NULL DEFAULT '',
         body TEXT NOT NULL DEFAULT '',
         in_reply_to TEXT NOT NULL DEFAULT '',
         references_hdr TEXT NOT NULL DEFAULT '',
         attachments_json TEXT NOT NULL DEFAULT '[]',
         send_at_ms INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS pending_ops (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        op_type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
         created_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS account_prefs (
         account_id TEXT PRIMARY KEY,
         signature TEXT NOT NULL DEFAULT '',
+        workspace TEXT NOT NULL DEFAULT 'work',
+        display_name TEXT NOT NULL DEFAULT '',
+        color TEXT NOT NULL DEFAULT '',
+        aliases_json TEXT NOT NULL DEFAULT '[]',
+        quiet_hours_start TEXT NOT NULL DEFAULT '',
+        quiet_hours_end TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL
       );
 
@@ -260,45 +495,307 @@ export class MailCacheStore {
         last_synced_at TEXT,
         error TEXT
       );
+
+      CREATE TABLE IF NOT EXISTS sender_rules (
+        sender_key TEXT PRIMARY KEY,
+        gatekeeper TEXT NOT NULL DEFAULT 'approved',
+        category_override TEXT,
+        is_vip INTEGER NOT NULL DEFAULT 0,
+        auto_archive INTEGER NOT NULL DEFAULT 0,
+        custom_split_id TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS split_inboxes (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        icon TEXT NOT NULL DEFAULT 'tray.fill',
+        kind TEXT NOT NULL DEFAULT 'custom',
+        config_json TEXT NOT NULL DEFAULT '{}',
+        position INTEGER NOT NULL DEFAULT 10
+      );
+
+      CREATE TABLE IF NOT EXISTS mail_rules (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        config_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS thread_meta (
+        account_id TEXT NOT NULL,
+        thread_key TEXT NOT NULL,
+        custom_title TEXT,
+        note TEXT,
+        is_muted INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (account_id, thread_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS snippets (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        shortcut TEXT NOT NULL DEFAULT '',
+        subject TEXT NOT NULL DEFAULT '',
+        body TEXT NOT NULL DEFAULT '',
+        to_default TEXT NOT NULL DEFAULT '',
+        cc_default TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS follow_up_reminders (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        thread_key TEXT NOT NULL,
+        subject TEXT NOT NULL DEFAULT '',
+        recipient_email TEXT NOT NULL DEFAULT '',
+        remind_at_ms INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS contact_notes (
+        email TEXT PRIMARY KEY,
+        note TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS saved_searches (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        query TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ai_cache (
+        thread_key TEXT PRIMARY KEY,
+        latest_uid INTEGER NOT NULL DEFAULT 0,
+        summary_json TEXT,
+        instant_replies_json TEXT NOT NULL DEFAULT '[]',
+        auto_draft TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `)
 
+    // Non-destructive column migrations for existing caches
+    this.ensureColumn('folders', 'uid_validity', 'INTEGER NOT NULL DEFAULT 0')
     this.ensureColumn('messages', 'thread_key', `TEXT NOT NULL DEFAULT ''`)
     this.ensureColumn('messages', 'raw_headers', 'TEXT')
     this.ensureColumn('messages', 'auth_json', 'TEXT')
     this.ensureColumn('messages', 'unsubscribe_json', 'TEXT')
     this.ensureColumn('messages', 'snoozed_until_ms', 'INTEGER')
     this.ensureColumn('messages', 'links_json', `TEXT NOT NULL DEFAULT '[]'`)
+    this.ensureColumn('messages', 'is_pinned', 'INTEGER NOT NULL DEFAULT 0')
+    this.ensureColumn('messages', 'is_set_aside', 'INTEGER NOT NULL DEFAULT 0')
+    this.ensureColumn('messages', 'is_muted', 'INTEGER NOT NULL DEFAULT 0')
+    this.ensureColumn('messages', 'category', `TEXT NOT NULL DEFAULT 'people'`)
+    this.ensureColumn('messages', 'gatekeeper_state', `TEXT NOT NULL DEFAULT 'approved'`)
+    this.ensureColumn('messages', 'body_html', 'TEXT')
+    this.ensureColumn('messages', 'blocks_json', 'TEXT')
+    this.ensureColumn('messages', 'quoted_text', 'TEXT')
+    this.ensureColumn('messages', 'trackers_json', `TEXT NOT NULL DEFAULT '[]'`)
+    this.ensureColumn('messages', 'otp_code', 'TEXT')
+    this.ensureColumn('messages', 'tracking_json', 'TEXT')
+    this.ensureColumn('messages', 'calendar_json', 'TEXT')
+    this.ensureColumn('drafts', 'bcc_text', `TEXT NOT NULL DEFAULT ''`)
+    this.ensureColumn('scheduled_sends', 'bcc_text', `TEXT NOT NULL DEFAULT ''`)
+    this.ensureColumn('scheduled_sends', 'status', `TEXT NOT NULL DEFAULT 'queued'`)
+    this.ensureColumn('scheduled_sends', 'retry_count', 'INTEGER NOT NULL DEFAULT 0')
+    this.ensureColumn('scheduled_sends', 'last_error', 'TEXT')
+    this.ensureColumn('account_prefs', 'workspace', `TEXT NOT NULL DEFAULT 'work'`)
+    this.ensureColumn('account_prefs', 'display_name', `TEXT NOT NULL DEFAULT ''`)
+    this.ensureColumn('account_prefs', 'color', `TEXT NOT NULL DEFAULT ''`)
+    this.ensureColumn('account_prefs', 'aliases_json', `TEXT NOT NULL DEFAULT '[]'`)
+    this.ensureColumn('account_prefs', 'quiet_hours_start', `TEXT NOT NULL DEFAULT ''`)
+    this.ensureColumn('account_prefs', 'quiet_hours_end', `TEXT NOT NULL DEFAULT ''`)
 
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_messages_role_date ON messages (role, date_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_account_role_date ON messages (account_id, role, date_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_starred ON messages (is_starred, date_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_messages_pinned ON messages (is_pinned, date_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_messages_set_aside ON messages (is_set_aside, date_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_messages_category ON messages (category, date_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_messages_gatekeeper ON messages (gatekeeper_state, date_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages (account_id, thread_key, date_ms ASC);
       CREATE INDEX IF NOT EXISTS idx_messages_snoozed ON messages (snoozed_until_ms);
-      CREATE INDEX IF NOT EXISTS idx_scheduled_due ON scheduled_sends (send_at_ms ASC);
+      CREATE INDEX IF NOT EXISTS idx_scheduled_due ON scheduled_sends (status, send_at_ms ASC);
+      CREATE INDEX IF NOT EXISTS idx_reminders_due ON follow_up_reminders (status, remind_at_ms ASC);
     `)
+
+    this.initFts5()
+    this.seedDefaultSnippetsIfEmpty()
+  }
+
+  private initFts5(): void {
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+          subject,
+          from_name,
+          from_email,
+          snippet,
+          body_text,
+          content='messages',
+          content_rowid='rowid',
+          tokenize='unicode61 remove_diacritics 2'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+          INSERT INTO messages_fts(rowid, subject, from_name, from_email, snippet, body_text)
+          VALUES (new.rowid, new.subject, new.from_name, new.from_email, new.snippet, COALESCE(new.body_text, ''));
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+          INSERT INTO messages_fts(messages_fts, rowid, subject, from_name, from_email, snippet, body_text)
+          VALUES ('delete', old.rowid, old.subject, old.from_name, old.from_email, old.snippet, COALESCE(old.body_text, ''));
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+          INSERT INTO messages_fts(messages_fts, rowid, subject, from_name, from_email, snippet, body_text)
+          VALUES ('delete', old.rowid, old.subject, old.from_name, old.from_email, old.snippet, COALESCE(old.body_text, ''));
+          INSERT INTO messages_fts(rowid, subject, from_name, from_email, snippet, body_text)
+          VALUES (new.rowid, new.subject, new.from_name, new.from_email, new.snippet, COALESCE(new.body_text, ''));
+        END;
+      `)
+      this.ftsAvailable = true
+    }
+    catch {
+      this.ftsAvailable = false
+    }
+  }
+
+  private seedDefaultSnippetsIfEmpty(): void {
+    const count = (this.db.prepare('SELECT COUNT(*) AS c FROM snippets').get() as { c?: number } | null)?.c ?? 0
+    if (count > 0)
+      return
+    const now = new Date().toISOString()
+    const defaults = [
+      {
+        id: 'snip-intro',
+        name: 'Warm Intro (Move to Bcc)',
+        shortcut: 'intro',
+        subject: '',
+        body: 'Thanks for the intro, {first_name}! Moving you to Bcc to save your inbox.\n\nGreat to meet you - would love to connect this week.',
+      },
+      {
+        id: 'snip-schedule',
+        name: 'Quick Scheduling',
+        shortcut: 'cal',
+        subject: '',
+        body: 'Hi {first_name},\n\nWould love to chat. Do any of these times work for you?\n- Tomorrow morning\n- Thursday afternoon\n\nBest,\n{my_name}',
+      },
+      {
+        id: 'snip-followup',
+        name: 'Gentle Follow-Up',
+        shortcut: 'bump',
+        subject: '',
+        body: 'Hi {first_name},\n\nJust floating this back to the top of your inbox in case it got buried. Let me know what you think!\n\nBest,\n{my_name}',
+      },
+    ]
+    const ins = this.db.prepare('INSERT INTO snippets (id, name, shortcut, subject, body, to_default, cc_default, updated_at) VALUES (?, ?, ?, ?, ?, \'\', \'\', ?)')
+    for (const s of defaults)
+      ins.run(s.id, s.name, s.shortcut, s.subject, s.body, now)
+  }
+
+  // App Settings KV
+  getSetting<T>(key: string, fallback: T): T {
+    const row = this.db.prepare('SELECT value_json FROM app_settings WHERE key = ?').get(key) as { value_json?: string } | null
+    if (!row?.value_json)
+      return fallback
+    try {
+      return JSON.parse(row.value_json) as T
+    }
+    catch {
+      return fallback
+    }
+  }
+
+  setSetting(key: string, value: unknown): void {
+    this.db.prepare(`
+      INSERT INTO app_settings (key, value_json, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+    `).run(key, JSON.stringify(value), new Date().toISOString())
+  }
+
+  getAiConfig(): DesktopAiConfig {
+    return { ...defaultAiConfig(), ...this.getSetting<Partial<DesktopAiConfig>>('ai_config', {}) }
+  }
+
+  saveAiConfig(patch: Partial<DesktopAiConfig>): DesktopAiConfig {
+    const next = { ...this.getAiConfig(), ...patch }
+    this.setSetting('ai_config', next)
+    return next
+  }
+
+  isGatekeeperEnabled(): boolean {
+    return this.getSetting<boolean>('gatekeeper_enabled', false)
+  }
+
+  setGatekeeperEnabled(enabled: boolean): boolean {
+    this.setSetting('gatekeeper_enabled', Boolean(enabled))
+    return Boolean(enabled)
   }
 
   saveFolders(accountId: string, folders: ImapFolder[]): void {
+    const existingValidity = new Map<string, number>()
+    for (const row of this.db.prepare('SELECT name, uid_validity FROM folders WHERE account_id = ?').all(accountId) as Array<{ name: string, uid_validity: number }>)
+      existingValidity.set(row.name, Number(row.uid_validity || 0))
+
     const clear = this.db.prepare('DELETE FROM folders WHERE account_id = ?')
-    const insert = this.db.prepare('INSERT OR REPLACE INTO folders (account_id, name, role, delimiter) VALUES (?, ?, ?, ?)')
+    const insert = this.db.prepare('INSERT OR REPLACE INTO folders (account_id, name, role, delimiter, uid_validity) VALUES (?, ?, ?, ?, ?)')
     const tx = this.db.transaction(() => {
       clear.run(accountId)
       for (const folder of folders)
-        insert.run(accountId, folder.name, folder.role, folder.delimiter)
+        insert.run(accountId, folder.name, folder.role, folder.delimiter, existingValidity.get(folder.name) ?? 0)
     })
     tx()
   }
 
+  updateFolderUidValidity(accountId: string, folderName: string, uidValidity: number): boolean {
+    if (!uidValidity)
+      return false
+    const prev = (this.db.prepare('SELECT uid_validity FROM folders WHERE account_id = ? AND name = ?').get(accountId, folderName) as { uid_validity?: number } | null)?.uid_validity ?? 0
+    this.db.prepare('UPDATE folders SET uid_validity = ? WHERE account_id = ? AND name = ?').run(uidValidity, accountId, folderName)
+    if (prev > 0 && prev !== uidValidity) {
+      // UIDVALIDITY changed: purge stale cached UIDs in this folder so they never collide.
+      this.db.prepare('DELETE FROM messages WHERE account_id = ? AND folder = ?').run(accountId, folderName)
+      return true
+    }
+    return false
+  }
+
   getFolders(accountId: string): CachedFolder[] {
     const rows = this.db.prepare(
-      'SELECT account_id, name, role, delimiter FROM folders WHERE account_id = ? ORDER BY name ASC',
-    ).all(accountId) as Array<{ account_id: string, name: string, role: FolderRole, delimiter: string }>
+      'SELECT account_id, name, role, delimiter, uid_validity FROM folders WHERE account_id = ? ORDER BY name ASC',
+    ).all(accountId) as Array<{ account_id: string, name: string, role: FolderRole, delimiter: string, uid_validity: number }>
     return rows.map(row => ({
       accountId: row.account_id,
       name: row.name,
       role: row.role,
       delimiter: row.delimiter,
+      uidValidity: Number(row.uid_validity || 0),
+    }))
+  }
+
+  listCustomFolders(accountId?: string): CachedFolder[] {
+    const rows = accountId && accountId !== 'all'
+      ? this.db.prepare(`SELECT account_id, name, role, delimiter, uid_validity FROM folders WHERE account_id = ? AND role = 'other' ORDER BY name ASC`).all(accountId)
+      : this.db.prepare(`SELECT account_id, name, role, delimiter, uid_validity FROM folders WHERE role = 'other' ORDER BY name ASC`).all()
+    return (rows as Array<Record<string, any>>).map(row => ({
+      accountId: String(row.account_id),
+      name: String(row.name),
+      role: row.role as FolderRole,
+      delimiter: String(row.delimiter || '/'),
+      uidValidity: Number(row.uid_validity || 0),
     }))
   }
 
@@ -311,19 +808,135 @@ export class MailCacheStore {
     return row?.name ?? null
   }
 
-  upsertSummaries(accountId: string, folder: string, role: FolderRole, items: ImapMessageSummary[]): ImapMessageSummary[] {
+  maxUid(accountId: string, folder: string): number {
+    const row = this.db.prepare('SELECT MAX(uid) AS m FROM messages WHERE account_id = ? AND folder = ?').get(accountId, folder) as { m?: number } | null
+    return Number(row?.m || 0)
+  }
+
+  minUid(accountId: string, folder: string): number {
+    const row = this.db.prepare('SELECT MIN(uid) AS m FROM messages WHERE account_id = ? AND folder = ?').get(accountId, folder) as { m?: number } | null
+    return Number(row?.m || 0)
+  }
+
+  getKnownContactEmails(): Set<string> {
+    const set = new Set<string>()
+    const rows = this.db.prepare(`SELECT DISTINCT LOWER(from_email) AS e FROM messages WHERE role = 'sent' OR is_read = 1 LIMIT 2000`).all() as Array<{ e?: string }>
+    for (const r of rows) {
+      if (r.e)
+        set.add(r.e)
+    }
+    const sentTo = this.db.prepare(`SELECT to_json FROM messages WHERE role = 'sent' LIMIT 500`).all() as Array<{ to_json?: string }>
+    for (const r of sentTo) {
+      for (const addr of parseJsonArray<string>(r.to_json)) {
+        const clean = addr.trim().toLowerCase()
+        if (clean)
+          set.add(clean)
+      }
+    }
+    return set
+  }
+
+  getSenderRuleMap(): Map<string, SenderRule> {
+    const map = new Map<string, SenderRule>()
+    const rows = this.db.prepare('SELECT * FROM sender_rules').all() as Array<Record<string, any>>
+    for (const row of rows) {
+      map.set(String(row.sender_key).toLowerCase(), {
+        senderKey: String(row.sender_key).toLowerCase(),
+        gatekeeper: (row.gatekeeper || 'approved') as GatekeeperDecision,
+        categoryOverride: row.category_override ? row.category_override as MessageCategory : null,
+        isVip: Number(row.is_vip) === 1,
+        autoArchive: Number(row.auto_archive) === 1,
+        customSplitId: row.custom_split_id ? String(row.custom_split_id) : null,
+        updatedAt: String(row.updated_at || ''),
+      })
+    }
+    return map
+  }
+
+  upsertSenderRule(input: {
+    senderKey: string
+    gatekeeper?: GatekeeperDecision
+    categoryOverride?: MessageCategory | null
+    isVip?: boolean
+    autoArchive?: boolean
+    customSplitId?: string | null
+  }): SenderRule {
+    const key = input.senderKey.trim().toLowerCase()
+    const existing = this.getSenderRuleMap().get(key)
+    const next: SenderRule = {
+      senderKey: key,
+      gatekeeper: input.gatekeeper ?? existing?.gatekeeper ?? 'approved',
+      categoryOverride: input.categoryOverride !== undefined ? input.categoryOverride : (existing?.categoryOverride ?? null),
+      isVip: input.isVip !== undefined ? input.isVip : (existing?.isVip ?? false),
+      autoArchive: input.autoArchive !== undefined ? input.autoArchive : (existing?.autoArchive ?? false),
+      customSplitId: input.customSplitId !== undefined ? input.customSplitId : (existing?.customSplitId ?? null),
+      updatedAt: new Date().toISOString(),
+    }
+    this.db.prepare(`
+      INSERT INTO sender_rules (sender_key, gatekeeper, category_override, is_vip, auto_archive, custom_split_id, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(sender_key) DO UPDATE SET
+        gatekeeper = excluded.gatekeeper,
+        category_override = excluded.category_override,
+        is_vip = excluded.is_vip,
+        auto_archive = excluded.auto_archive,
+        custom_split_id = excluded.custom_split_id,
+        updated_at = excluded.updated_at
+    `).run(
+      next.senderKey,
+      next.gatekeeper,
+      next.categoryOverride ?? null,
+      next.isVip ? 1 : 0,
+      next.autoArchive ? 1 : 0,
+      next.customSplitId ?? null,
+      next.updatedAt,
+    )
+
+    // Immediately retro-apply gatekeeper & category updates to cached messages from this sender/domain
+    if (key.startsWith('@')) {
+      const domainPattern = `%${key}`
+      this.db.prepare('UPDATE messages SET gatekeeper_state = ? WHERE LOWER(from_email) LIKE ?').run(next.gatekeeper, domainPattern)
+      if (next.categoryOverride)
+        this.db.prepare('UPDATE messages SET category = ? WHERE LOWER(from_email) LIKE ?').run(next.categoryOverride, domainPattern)
+    }
+    else {
+      this.db.prepare('UPDATE messages SET gatekeeper_state = ? WHERE LOWER(from_email) = ?').run(next.gatekeeper, key)
+      if (next.categoryOverride)
+        this.db.prepare('UPDATE messages SET category = ? WHERE LOWER(from_email) = ?').run(next.categoryOverride, key)
+    }
+    return next
+  }
+
+  upsertSummaries(
+    accountId: string,
+    folder: string,
+    role: FolderRole,
+    items: ImapMessageSummary[],
+    options: { ownAccountEmails?: Set<string>, pruneMissing?: boolean } = {},
+  ): ImapMessageSummary[] {
     const existingRows = this.db.prepare(
       'SELECT uid FROM messages WHERE account_id = ? AND folder = ?',
     ).all(accountId, folder) as Array<{ uid: number }>
     const existingUids = new Set(existingRows.map(row => Number(row.uid)))
     const newlyArrivedUnread: ImapMessageSummary[] = []
 
+    const senderRules = this.getSenderRuleMap()
+    const mailRules = this.listMailRules()
+    const knownContacts = this.getKnownContactEmails()
+    const ownEmails = options.ownAccountEmails ?? new Set<string>()
+    const gatekeeperEnabled = this.isGatekeeperEnabled()
+
+    const mutedThreads = new Set<string>(
+      (this.db.prepare('SELECT thread_key FROM thread_meta WHERE account_id = ? AND is_muted = 1').all(accountId) as Array<{ thread_key: string }>)
+        .map(r => r.thread_key),
+    )
+
     const stmt = this.db.prepare(`
       INSERT INTO messages (
         account_id, folder, role, uid, subject, from_name, from_email,
         to_json, cc_json, date_iso, date_ms, message_id, in_reply_to, references_hdr, thread_key,
-        is_read, is_starred, has_attachments, size, snippet
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        is_read, is_starred, is_pinned, is_muted, category, gatekeeper_state, has_attachments, size, snippet
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(account_id, folder, uid) DO UPDATE SET
         role = excluded.role,
         subject = excluded.subject,
@@ -347,21 +960,59 @@ export class MailCacheStore {
           ELSE messages.snippet
         END
     `)
+
     const uids = items.map(item => item.uid)
     const tx = this.db.transaction(() => {
       for (const item of items) {
-        if (!existingUids.has(item.uid) && !item.isRead && role === 'inbox')
-          newlyArrivedUnread.push(item)
+        const emailLower = (item.fromEmail || '').trim().toLowerCase()
+        const domain = extractDomain(emailLower)
+        const sRule = senderRules.get(emailLower)
+        const dRule = domain ? senderRules.get(`@${domain}`) : undefined
+        const effectiveRule = sRule ?? dRule
+        const matchedRule = matchMailRules({ fromEmail: item.fromEmail, subject: item.subject }, mailRules)
+
+        let category = classifyMessageCategory({
+          fromEmail: item.fromEmail,
+          fromName: item.fromName,
+          subject: item.subject,
+          snippet: item.snippet,
+        }, effectiveRule)
+        if (matchedRule?.actionCategory)
+          category = matchedRule.actionCategory
+
+        const gatekeeperState = role === 'inbox'
+          ? evaluateGatekeeper({
+              fromEmail: item.fromEmail,
+              category,
+              senderRule: sRule,
+              domainRule: dRule,
+              knownContactEmails: knownContacts,
+              ownAccountEmails: ownEmails,
+              gatekeeperEnabled,
+            })
+          : 'approved'
+
         const threadKey = item.threadKey || computeThreadKey({
           subject: item.subject,
           messageId: item.messageId,
           inReplyTo: item.inReplyTo,
           references: item.references,
         })
+
+        const isMuted = mutedThreads.has(threadKey) || matchedRule?.actionMute === true
+        const effectiveRole: FolderRole = (role === 'inbox' && (effectiveRule?.autoArchive || matchedRule?.actionArchive || isMuted || gatekeeperState === 'blocked'))
+          ? (gatekeeperState === 'blocked' ? 'trash' : 'archive')
+          : role
+        const isRead = item.isRead || isMuted || matchedRule?.actionMarkRead === true
+        const isPinned = matchedRule?.actionPin === true
+
+        if (!existingUids.has(item.uid) && !isRead && effectiveRole === 'inbox' && gatekeeperState === 'approved')
+          newlyArrivedUnread.push(item)
+
         stmt.run(
           accountId,
           folder,
-          role,
+          effectiveRole,
           item.uid,
           item.subject,
           item.fromName,
@@ -374,14 +1025,22 @@ export class MailCacheStore {
           item.inReplyTo,
           item.references,
           threadKey,
-          item.isRead ? 1 : 0,
+          isRead ? 1 : 0,
           item.isStarred ? 1 : 0,
+          isPinned ? 1 : 0,
+          isMuted ? 1 : 0,
+          category,
+          gatekeeperState,
           item.hasAttachments ? 1 : 0,
           item.size,
           item.snippet || '',
         )
+
+        // Auto-resolve any pending follow-up reminder when an incoming reply arrives in this thread
+        if (role === 'inbox' && !ownEmails.has(emailLower))
+          this.resolveFollowUpByThread(accountId, threadKey)
       }
-      if (uids.length > 0) {
+      if (options.pruneMissing !== false && uids.length > 0) {
         const minUid = Math.min(...uids)
         const placeholders = uids.map(() => '?').join(', ')
         this.db.prepare(
@@ -400,23 +1059,46 @@ export class MailCacheStore {
       inReplyTo: msg.inReplyTo,
       references: msg.references,
     })
+
+    const rich = buildRichNativeBody({ subject: msg.subject, text: msg.text, html: msg.html })
+    const calendarInvite = msg.calendarIcs ? parseCalendarInvite(msg.calendarIcs) : null
+    const senderRule = this.getSenderRuleMap().get((msg.fromEmail || '').trim().toLowerCase())
+    const category = classifyMessageCategory({
+      fromEmail: msg.fromEmail,
+      fromName: msg.fromName,
+      subject: msg.subject,
+      snippet: msg.snippet,
+      rawHeaders: msg.rawHeaders,
+      hasUnsubscribe: Boolean(msg.unsubscribe),
+      hasCalendar: Boolean(calendarInvite),
+    }, senderRule)
+
     this.db.prepare(`
       INSERT INTO messages (
         account_id, folder, role, uid, subject, from_name, from_email,
         to_json, cc_json, date_iso, date_ms, message_id, in_reply_to, references_hdr, thread_key,
-        is_read, is_starred, has_attachments, size, snippet, raw_headers, auth_json, unsubscribe_json,
-        body_text, links_json, attachments_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        is_read, is_starred, category, has_attachments, size, snippet, raw_headers, auth_json, unsubscribe_json,
+        body_text, body_html, blocks_json, quoted_text, trackers_json, otp_code, tracking_json, calendar_json,
+        links_json, attachments_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(account_id, folder, uid) DO UPDATE SET
         thread_key = excluded.thread_key,
         is_read = excluded.is_read,
         is_starred = excluded.is_starred,
+        category = CASE WHEN messages.category = 'people' THEN excluded.category ELSE messages.category END,
         has_attachments = excluded.has_attachments,
         snippet = excluded.snippet,
         raw_headers = excluded.raw_headers,
         auth_json = excluded.auth_json,
         unsubscribe_json = excluded.unsubscribe_json,
         body_text = excluded.body_text,
+        body_html = excluded.body_html,
+        blocks_json = excluded.blocks_json,
+        quoted_text = excluded.quoted_text,
+        trackers_json = excluded.trackers_json,
+        otp_code = excluded.otp_code,
+        tracking_json = excluded.tracking_json,
+        calendar_json = excluded.calendar_json,
         links_json = excluded.links_json,
         attachments_json = excluded.attachments_json
     `).run(
@@ -437,6 +1119,7 @@ export class MailCacheStore {
       threadKey,
       msg.isRead ? 1 : 0,
       msg.isStarred ? 1 : 0,
+      category,
       msg.attachments.length > 0 ? 1 : 0,
       msg.size,
       msg.snippet,
@@ -444,12 +1127,19 @@ export class MailCacheStore {
       JSON.stringify(msg.authStatus ?? null),
       JSON.stringify(msg.unsubscribe ?? null),
       msg.text,
+      msg.html || '',
+      JSON.stringify(rich.blocks),
+      rich.quotedText,
+      JSON.stringify(rich.trackersBlocked),
+      rich.otpCode,
+      JSON.stringify(rich.tracking),
+      JSON.stringify(calendarInvite),
       JSON.stringify(msg.links ?? []),
       JSON.stringify(msg.attachments),
     )
   }
 
-  private mapRow(row: Record<string, any>): CachedMessage {
+  private mapRow(row: Record<string, any>, senderRules?: Map<string, SenderRule>): CachedMessage {
     const subject = String(row.subject || '(No subject)')
     const threadKey = String(row.thread_key || '') || computeThreadKey({
       subject,
@@ -457,14 +1147,36 @@ export class MailCacheStore {
       inReplyTo: String(row.in_reply_to || ''),
       references: String(row.references_hdr || ''),
     })
+    const fromEmail = String(row.from_email || '')
+    const lowerEmail = fromEmail.trim().toLowerCase()
+    const domain = extractDomain(lowerEmail)
+    const rule = senderRules?.get(lowerEmail) ?? (domain ? senderRules?.get(`@${domain}`) : undefined)
+    const bodyText = row.body_text === null || row.body_text === undefined ? null : String(row.body_text)
+    const bodyHtml = row.body_html === null || row.body_html === undefined ? null : String(row.body_html)
+    let blocks = parseJsonArray<NativeContentBlock>(row.blocks_json)
+    let quotedText = String(row.quoted_text || '')
+    let trackersBlocked = parseJsonArray<string>(row.trackers_json)
+    let otpCode = row.otp_code ? String(row.otp_code) : null
+    let tracking = parseJsonObject<PackageTrackingMatch>(row.tracking_json)
+    if (blocks.length === 0 && (bodyText || bodyHtml)) {
+      const rich = buildRichNativeBody({ subject, text: bodyText || '', html: bodyHtml || '' })
+      blocks = rich.blocks
+      quotedText = rich.quotedText
+      trackersBlocked = rich.trackersBlocked
+      otpCode = rich.otpCode
+      tracking = rich.tracking
+    }
+
     return {
       accountId: String(row.account_id),
       folder: String(row.folder),
       role: row.role as FolderRole,
       uid: Number(row.uid),
       subject,
-      fromName: String(row.from_name || row.from_email || 'Unknown'),
-      fromEmail: String(row.from_email || ''),
+      customTitle: row.custom_title ? String(row.custom_title) : null,
+      threadNote: row.thread_note ? String(row.thread_note) : null,
+      fromName: String(row.from_name || fromEmail || 'Unknown'),
+      fromEmail,
       toList: parseJsonArray<string>(row.to_json),
       ccList: parseJsonArray<string>(row.cc_json),
       date: String(row.date_iso || ''),
@@ -474,8 +1186,17 @@ export class MailCacheStore {
       references: String(row.references_hdr || ''),
       threadKey,
       threadCount: Number(row.thread_count || 1),
+      threadParticipants: row.thread_participants
+        ? String(row.thread_participants).split('||').filter(Boolean)
+        : [String(row.from_name || fromEmail || 'Unknown')],
       isRead: Number(row.is_read) === 1,
       isStarred: Number(row.is_starred) === 1,
+      isPinned: Number(row.is_pinned) === 1,
+      isSetAside: Number(row.is_set_aside) === 1,
+      isMuted: Number(row.is_muted) === 1,
+      isVip: Boolean(rule?.isVip),
+      category: (row.category || 'people') as MessageCategory,
+      gatekeeperState: (row.gatekeeper_state || 'approved') as GatekeeperDecision,
       hasAttachments: Number(row.has_attachments) === 1,
       size: Number(row.size || 0),
       snippet: String(row.snippet || ''),
@@ -483,7 +1204,14 @@ export class MailCacheStore {
       authStatus: parseJsonObject<MessageAuthStatus>(row.auth_json),
       unsubscribe: parseJsonObject<UnsubscribeInfo>(row.unsubscribe_json),
       snoozedUntilMs: row.snoozed_until_ms === null || row.snoozed_until_ms === undefined ? null : Number(row.snoozed_until_ms),
-      bodyText: row.body_text === null || row.body_text === undefined ? null : String(row.body_text),
+      bodyText,
+      bodyHtml,
+      blocks,
+      quotedText,
+      trackersBlocked,
+      otpCode,
+      tracking,
+      calendarInvite: parseJsonObject<ParsedCalendarInvite>(row.calendar_json),
       links: parseJsonArray<ParsedLink>(row.links_json),
       attachments: parseJsonArray<{ filename: string, contentType: string, size: number }>(row.attachments_json),
     }
@@ -491,18 +1219,27 @@ export class MailCacheStore {
 
   listMessages(query: {
     accountId?: string
-    role?: FolderRole | 'snoozed' | 'all'
+    accountIds?: string[]
+    role?: FolderRole | 'snoozed' | 'set-aside' | 'feed' | 'paper-trail' | 'all'
+    folderName?: string
+    splitId?: string
     search?: string
     unreadOnly?: boolean
     starredOnly?: boolean
+    flat?: boolean
     limit?: number
   } = {}): CachedMessage[] {
     const clauses: string[] = []
     const params: Array<string | number> = []
     const parsedSearch = parseSearchQuery(query.search || '')
     const now = Date.now()
+    const senderRules = this.getSenderRuleMap()
 
-    if (query.accountId && query.accountId !== 'all') {
+    if (query.accountIds && query.accountIds.length > 0) {
+      clauses.push(`m.account_id IN (${query.accountIds.map(() => '?').join(', ')})`)
+      params.push(...query.accountIds)
+    }
+    else if (query.accountId && query.accountId !== 'all') {
       clauses.push('m.account_id = ?')
       params.push(query.accountId)
     }
@@ -510,12 +1247,29 @@ export class MailCacheStore {
       clauses.push('LOWER(m.account_id) LIKE ?')
       params.push(`%${parsedSearch.account}%`)
     }
-    if (query.role === 'snoozed') {
+    if (query.folderName) {
+      clauses.push('m.folder = ?')
+      params.push(query.folderName)
+    }
+    else if (parsedSearch.folder) {
+      clauses.push('(LOWER(m.folder) LIKE ? OR LOWER(m.role) = ?)')
+      params.push(`%${parsedSearch.folder}%`, parsedSearch.folder)
+    }
+    else if (query.role === 'snoozed' || parsedSearch.isSnoozed) {
       clauses.push('m.snoozed_until_ms IS NOT NULL AND m.snoozed_until_ms > ?')
       params.push(now)
     }
+    else if (query.role === 'set-aside') {
+      clauses.push('m.is_set_aside = 1')
+    }
+    else if (query.role === 'feed') {
+      clauses.push(`m.category = 'newsletter' AND m.role IN ('inbox', 'archive')`)
+    }
+    else if (query.role === 'paper-trail') {
+      clauses.push(`m.category = 'receipt' AND m.role != 'trash'`)
+    }
     else if (query.starredOnly || query.role === 'starred' || parsedSearch.isStarred) {
-      clauses.push('m.is_starred = 1')
+      clauses.push('(m.is_starred = 1 OR m.is_pinned = 1)')
     }
     else if (query.role && query.role !== 'all') {
       clauses.push('m.role = ?')
@@ -523,39 +1277,94 @@ export class MailCacheStore {
       if (query.role === 'inbox') {
         clauses.push('(m.snoozed_until_ms IS NULL OR m.snoozed_until_ms <= ?)')
         params.push(now)
+        clauses.push(`m.gatekeeper_state = 'approved'`)
       }
     }
+
     if (query.unreadOnly || parsedSearch.isUnread)
       clauses.push('m.is_read = 0')
     else if (parsedSearch.isRead)
       clauses.push('m.is_read = 1')
+    if (parsedSearch.isPinned)
+      clauses.push('m.is_pinned = 1')
+    if (parsedSearch.isMuted)
+      clauses.push('m.is_muted = 1')
+    if (parsedSearch.category) {
+      clauses.push('m.category = ?')
+      params.push(parsedSearch.category)
+    }
     if (parsedSearch.hasAttachment)
       clauses.push('m.has_attachments = 1')
+    if (parsedSearch.hasPdf)
+      clauses.push(`LOWER(m.attachments_json) LIKE '%.pdf%'`)
+    if (parsedSearch.hasImage)
+      clauses.push(`(LOWER(m.attachments_json) LIKE '%image/%' OR LOWER(m.attachments_json) LIKE '%.png%' OR LOWER(m.attachments_json) LIKE '%.jpg%')`)
+    if (parsedSearch.hasLink)
+      clauses.push(`m.links_json != '[]'`)
+    if (parsedSearch.hasInvite)
+      clauses.push(`(m.calendar_json IS NOT NULL AND m.calendar_json != 'null' OR m.category = 'calendar')`)
+    if (parsedSearch.beforeMs) {
+      clauses.push('m.date_ms <= ?')
+      params.push(parsedSearch.beforeMs)
+    }
+    if (parsedSearch.afterMs) {
+      clauses.push('m.date_ms >= ?')
+      params.push(parsedSearch.afterMs)
+    }
+    if (parsedSearch.largerBytes) {
+      clauses.push('m.size >= ?')
+      params.push(parsedSearch.largerBytes)
+    }
     if (parsedSearch.from) {
       const needle = `%${parsedSearch.from}%`
       clauses.push('(LOWER(m.from_name) LIKE ? OR LOWER(m.from_email) LIKE ?)')
+      params.push(needle, needle)
+    }
+    for (const ex of parsedSearch.excludeFrom ?? []) {
+      const needle = `%${ex}%`
+      clauses.push('(LOWER(m.from_name) NOT LIKE ? AND LOWER(m.from_email) NOT LIKE ?)')
       params.push(needle, needle)
     }
     if (parsedSearch.to) {
       clauses.push('LOWER(m.to_json) LIKE ?')
       params.push(`%${parsedSearch.to}%`)
     }
+    if (parsedSearch.cc) {
+      clauses.push('LOWER(m.cc_json) LIKE ?')
+      params.push(`%${parsedSearch.cc}%`)
+    }
     if (parsedSearch.subject) {
       clauses.push('LOWER(m.subject) LIKE ?')
       params.push(`%${parsedSearch.subject}%`)
     }
-    for (const term of parsedSearch.terms) {
-      const needle = `%${term}%`
-      clauses.push('(LOWER(m.subject) LIKE ? OR LOWER(m.from_name) LIKE ? OR LOWER(m.from_email) LIKE ? OR LOWER(m.snippet) LIKE ? OR LOWER(COALESCE(m.body_text, \'\')) LIKE ?)')
-      params.push(needle, needle, needle, needle, needle)
+
+    if (parsedSearch.terms.length > 0) {
+      const ftsQuery = this.ftsAvailable ? toFtsMatchQuery(parsedSearch.terms) : ''
+      if (ftsQuery) {
+        clauses.push('m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)')
+        params.push(ftsQuery)
+      }
+      else {
+        for (const term of parsedSearch.terms) {
+          const needle = `%${term}%`
+          clauses.push('(LOWER(m.subject) LIKE ? OR LOWER(m.from_name) LIKE ? OR LOWER(m.from_email) LIKE ? OR LOWER(m.snippet) LIKE ? OR LOWER(COALESCE(m.body_text, \'\')) LIKE ?)')
+          params.push(needle, needle, needle, needle, needle)
+        }
+      }
     }
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
-    const limit = Math.min(Math.max(query.limit ?? 100, 1), 300)
-    const orderBy = query.role === 'snoozed' ? 'ORDER BY m.snoozed_until_ms ASC' : 'ORDER BY m.date_ms DESC'
+    const limit = Math.min(Math.max(query.limit ?? 120, 1), 300)
+    const orderBy = query.role === 'snoozed'
+      ? 'ORDER BY m.snoozed_until_ms ASC'
+      : 'ORDER BY m.is_pinned DESC, m.date_ms DESC'
+
+    const fetchLimit = query.splitId && query.splitId !== 'all' ? Math.min(limit * 3, 600) : Math.min(limit * 2, 500)
     const rows = this.db.prepare(`
       SELECT
         m.*,
+        tm.custom_title AS custom_title,
+        tm.note AS thread_note,
         CASE
           WHEN m.thread_key != '' THEN (
             SELECT COUNT(*) FROM messages t
@@ -564,27 +1373,597 @@ export class MailCacheStore {
           ELSE 1
         END AS thread_count
       FROM messages m
+      LEFT JOIN thread_meta tm ON tm.account_id = m.account_id AND tm.thread_key = m.thread_key
       ${where}
       ${orderBy}
       LIMIT ?
-    `).all(...params, limit) as Array<Record<string, any>>
-    return rows.map(row => this.mapRow(row))
+    `).all(...params, fetchLimit) as Array<Record<string, any>>
+
+    let mapped = rows.map(row => this.mapRow(row, senderRules))
+
+    // Apply Split Inbox filtering when active on Inbox
+    if (query.splitId && query.splitId !== 'all' && query.role === 'inbox') {
+      const split = this.listSplits().find(s => s.id === query.splitId)
+      if (split) {
+        mapped = mapped.filter((msg) => {
+          const rule = senderRules.get(msg.fromEmail.toLowerCase())
+          return messageMatchesSplit({
+            category: msg.category,
+            fromEmail: msg.fromEmail,
+            subject: msg.subject,
+            isVip: msg.isVip,
+            customSplitId: rule?.customSplitId ?? null,
+          }, split)
+        })
+      }
+    }
+
+    // Deduplicate conversation threads (1 clean row per thread with aggregated unread/star/participants)
+    if (!query.flat && query.role !== 'snoozed') {
+      const seenThreads = new Map<string, CachedMessage>()
+      const deduped: CachedMessage[] = []
+      for (const msg of mapped) {
+        const key = msg.threadKey ? `${msg.accountId}::${msg.threadKey}` : `${msg.accountId}:${msg.folder}:${msg.uid}`
+        const existing = seenThreads.get(key)
+        if (!existing) {
+          seenThreads.set(key, msg)
+          deduped.push(msg)
+        }
+        else {
+          if (!msg.isRead)
+            existing.isRead = false
+          if (msg.isStarred)
+            existing.isStarred = true
+          if (msg.isPinned)
+            existing.isPinned = true
+          if (msg.hasAttachments)
+            existing.hasAttachments = true
+          const name = msg.fromName || msg.fromEmail
+          if (name && !existing.threadParticipants.includes(name) && existing.threadParticipants.length < 4)
+            existing.threadParticipants.push(name)
+        }
+      }
+      return deduped.slice(0, limit)
+    }
+
+    return mapped.slice(0, limit)
   }
 
   getMessage(accountId: string, folder: string, uid: number): CachedMessage | null {
-    const row = this.db.prepare(
-      'SELECT * FROM messages WHERE account_id = ? AND folder = ? AND uid = ?',
-    ).get(accountId, folder, uid) as Record<string, any> | null
-    return row ? this.mapRow(row) : null
+    const row = this.db.prepare(`
+      SELECT m.*, tm.custom_title AS custom_title, tm.note AS thread_note
+      FROM messages m
+      LEFT JOIN thread_meta tm ON tm.account_id = m.account_id AND tm.thread_key = m.thread_key
+      WHERE m.account_id = ? AND m.folder = ? AND m.uid = ?
+    `).get(accountId, folder, uid) as Record<string, any> | null
+    return row ? this.mapRow(row, this.getSenderRuleMap()) : null
   }
 
   getThreadMessages(accountId: string, threadKey: string): CachedMessage[] {
     if (!threadKey)
       return []
-    const rows = this.db.prepare(
-      'SELECT * FROM messages WHERE account_id = ? AND thread_key = ? ORDER BY date_ms ASC LIMIT 30',
-    ).all(accountId, threadKey) as Array<Record<string, any>>
-    return rows.map(row => this.mapRow(row))
+    const senderRules = this.getSenderRuleMap()
+    const rows = this.db.prepare(`
+      SELECT m.*, tm.custom_title AS custom_title, tm.note AS thread_note
+      FROM messages m
+      LEFT JOIN thread_meta tm ON tm.account_id = m.account_id AND tm.thread_key = m.thread_key
+      WHERE m.account_id = ? AND m.thread_key = ?
+      ORDER BY m.date_ms ASC
+      LIMIT 40
+    `).all(accountId, threadKey) as Array<Record<string, any>>
+    return rows.map(row => this.mapRow(row, senderRules))
+  }
+
+  findMessageByMessageId(messageId: string): CachedMessage | null {
+    const row = this.db.prepare('SELECT * FROM messages WHERE message_id = ? LIMIT 1').get(messageId) as Record<string, any> | null
+    return row ? this.mapRow(row, this.getSenderRuleMap()) : null
+  }
+
+  // Gatekeeper pending queue
+  listGatekeeperPending(accountId = 'all'): CachedMessage[] {
+    const clauses = [`gatekeeper_state = 'pending'`, `role = 'inbox'`]
+    const params: string[] = []
+    if (accountId && accountId !== 'all') {
+      clauses.push('account_id = ?')
+      params.push(accountId)
+    }
+    const rows = this.db.prepare(`
+      SELECT * FROM messages WHERE ${clauses.join(' AND ')}
+      GROUP BY LOWER(from_email)
+      ORDER BY date_ms DESC
+      LIMIT 25
+    `).all(...params) as Array<Record<string, any>>
+    return rows.map(r => this.mapRow(r, this.getSenderRuleMap()))
+  }
+
+  // Pin / Set Aside / Mute / Thread Rename / Sticky Notes
+  setPinned(accountId: string, folder: string, uid: number, pinned: boolean): void {
+    this.db.prepare('UPDATE messages SET is_pinned = ? WHERE account_id = ? AND folder = ? AND uid = ?').run(pinned ? 1 : 0, accountId, folder, uid)
+  }
+
+  setAside(accountId: string, folder: string, uid: number, aside: boolean): void {
+    this.db.prepare('UPDATE messages SET is_set_aside = ? WHERE account_id = ? AND folder = ? AND uid = ?').run(aside ? 1 : 0, accountId, folder, uid)
+  }
+
+  setAsideCount(): number {
+    return Number((this.db.prepare('SELECT COUNT(*) AS c FROM messages WHERE is_set_aside = 1').get() as { c?: number } | null)?.c || 0)
+  }
+
+  setThreadMeta(accountId: string, threadKey: string, patch: { customTitle?: string | null, note?: string | null, isMuted?: boolean }): void {
+    const existing = this.db.prepare('SELECT * FROM thread_meta WHERE account_id = ? AND thread_key = ?').get(accountId, threadKey) as Record<string, any> | null
+    const customTitle = patch.customTitle !== undefined ? patch.customTitle : (existing?.custom_title ?? null)
+    const note = patch.note !== undefined ? patch.note : (existing?.note ?? null)
+    const isMuted = patch.isMuted !== undefined ? (patch.isMuted ? 1 : 0) : Number(existing?.is_muted ?? 0)
+    this.db.prepare(`
+      INSERT INTO thread_meta (account_id, thread_key, custom_title, note, is_muted, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(account_id, thread_key) DO UPDATE SET
+        custom_title = excluded.custom_title,
+        note = excluded.note,
+        is_muted = excluded.is_muted,
+        updated_at = excluded.updated_at
+    `).run(accountId, threadKey, customTitle, note, isMuted, new Date().toISOString())
+    if (patch.isMuted !== undefined)
+      this.db.prepare('UPDATE messages SET is_muted = ? WHERE account_id = ? AND thread_key = ?').run(isMuted, accountId, threadKey)
+  }
+
+  // Splits CRUD
+  listSplits(): SplitInboxDef[] {
+    const rows = this.db.prepare('SELECT * FROM split_inboxes ORDER BY position ASC').all() as Array<Record<string, any>>
+    const custom = rows.map((row) => {
+      const cfg = parseJsonObject<Partial<SplitInboxDef>>(row.config_json) ?? {}
+      return {
+        id: String(row.id),
+        name: String(row.name),
+        icon: String(row.icon || 'tray.fill'),
+        kind: (row.kind === 'builtin' ? 'builtin' : 'custom') as 'builtin' | 'custom',
+        categories: cfg.categories,
+        senders: cfg.senders,
+        domains: cfg.domains,
+        keywords: cfg.keywords,
+        onlyVip: cfg.onlyVip,
+        autoArchive: cfg.autoArchive,
+        position: Number(row.position || 10),
+      }
+    })
+    return [...BUILTIN_SPLITS, ...custom]
+  }
+
+  saveCustomSplit(input: Omit<SplitInboxDef, 'kind' | 'position'> & { position?: number }): SplitInboxDef {
+    const id = input.id?.trim() || `split-${randomUUID().slice(0, 8)}`
+    const def: SplitInboxDef = {
+      id,
+      name: input.name.trim(),
+      icon: input.icon || 'sparkles',
+      kind: 'custom',
+      categories: input.categories,
+      senders: input.senders,
+      domains: input.domains,
+      keywords: input.keywords,
+      onlyVip: input.onlyVip,
+      autoArchive: input.autoArchive,
+      position: input.position ?? 10,
+    }
+    this.db.prepare(`
+      INSERT INTO split_inboxes (id, name, icon, kind, config_json, position)
+      VALUES (?, ?, ?, 'custom', ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        icon = excluded.icon,
+        config_json = excluded.config_json,
+        position = excluded.position
+    `).run(def.id, def.name, def.icon, JSON.stringify(def), def.position)
+    return def
+  }
+
+  deleteCustomSplit(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM split_inboxes WHERE id = ? AND kind = 'custom'`).run(id)
+    return Number(res.changes || 0) > 0
+  }
+
+  splitUnreadCounts(accountId = 'all'): Record<string, number> {
+    const inboxMsgs = this.listMessages({ accountId, role: 'inbox', unreadOnly: true, limit: 300 })
+    const senderRules = this.getSenderRuleMap()
+    const out: Record<string, number> = {}
+    for (const split of this.listSplits()) {
+      out[split.id] = inboxMsgs.filter(m =>
+        messageMatchesSplit({
+          category: m.category,
+          fromEmail: m.fromEmail,
+          subject: m.subject,
+          isVip: m.isVip,
+          customSplitId: senderRules.get(m.fromEmail.toLowerCase())?.customSplitId ?? null,
+        }, split),
+      ).length
+    }
+    return out
+  }
+
+  // Rules CRUD
+  listMailRules(): MailRuleDef[] {
+    const rows = this.db.prepare('SELECT * FROM mail_rules ORDER BY created_at DESC').all() as Array<Record<string, any>>
+    return rows.map((row) => {
+      const cfg = parseJsonObject<Partial<MailRuleDef>>(row.config_json) ?? {}
+      return {
+        id: String(row.id),
+        name: String(row.name),
+        enabled: Number(row.enabled) === 1,
+        matchFrom: cfg.matchFrom,
+        matchDomain: cfg.matchDomain,
+        matchSubject: cfg.matchSubject,
+        actionCategory: cfg.actionCategory,
+        actionSplitId: cfg.actionSplitId,
+        actionArchive: cfg.actionArchive,
+        actionPin: cfg.actionPin,
+        actionMarkRead: cfg.actionMarkRead,
+        actionMute: cfg.actionMute,
+        createdAt: String(row.created_at || ''),
+      }
+    })
+  }
+
+  saveMailRule(input: Omit<MailRuleDef, 'id' | 'createdAt'> & { id?: string }): MailRuleDef {
+    const id = input.id?.trim() || randomUUID()
+    const createdAt = new Date().toISOString()
+    const rule: MailRuleDef = { ...input, id, createdAt }
+    this.db.prepare(`
+      INSERT INTO mail_rules (id, name, enabled, config_json, created_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET name = excluded.name, enabled = excluded.enabled, config_json = excluded.config_json
+    `).run(rule.id, rule.name, rule.enabled ? 1 : 0, JSON.stringify(rule), createdAt)
+    return rule
+  }
+
+  deleteMailRule(id: string): boolean {
+    return Number(this.db.prepare('DELETE FROM mail_rules WHERE id = ?').run(id).changes || 0) > 0
+  }
+
+  // Snippets CRUD
+  listSnippets(): SnippetTemplate[] {
+    const rows = this.db.prepare('SELECT * FROM snippets ORDER BY name ASC').all() as Array<Record<string, any>>
+    return rows.map(r => ({
+      id: String(r.id),
+      name: String(r.name),
+      shortcut: String(r.shortcut || ''),
+      subject: String(r.subject || ''),
+      body: String(r.body || ''),
+      toDefault: String(r.to_default || ''),
+      ccDefault: String(r.cc_default || ''),
+      updatedAt: String(r.updated_at || ''),
+    }))
+  }
+
+  saveSnippet(input: Omit<SnippetTemplate, 'id' | 'updatedAt'> & { id?: string }): SnippetTemplate {
+    const id = input.id?.trim() || randomUUID()
+    const updatedAt = new Date().toISOString()
+    this.db.prepare(`
+      INSERT INTO snippets (id, name, shortcut, subject, body, to_default, cc_default, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name, shortcut = excluded.shortcut, subject = excluded.subject,
+        body = excluded.body, to_default = excluded.to_default, cc_default = excluded.cc_default,
+        updated_at = excluded.updated_at
+    `).run(id, input.name, input.shortcut, input.subject, input.body, input.toDefault, input.ccDefault, updatedAt)
+    return { ...input, id, updatedAt }
+  }
+
+  deleteSnippet(id: string): boolean {
+    return Number(this.db.prepare('DELETE FROM snippets WHERE id = ?').run(id).changes || 0) > 0
+  }
+
+  // Follow-up Reminders ("Remind me if no reply")
+  listFollowUps(): FollowUpReminder[] {
+    const rows = this.db.prepare(`SELECT * FROM follow_up_reminders WHERE status IN ('pending', 'due') ORDER BY remind_at_ms ASC`).all() as Array<Record<string, any>>
+    return rows.map(r => ({
+      id: String(r.id),
+      accountId: String(r.account_id),
+      threadKey: String(r.thread_key),
+      subject: String(r.subject || ''),
+      recipientEmail: String(r.recipient_email || ''),
+      remindAtMs: Number(r.remind_at_ms),
+      status: r.status as FollowUpReminder['status'],
+      createdAt: String(r.created_at || ''),
+    }))
+  }
+
+  createFollowUp(input: { accountId: string, threadKey: string, subject: string, recipientEmail: string, remindAtMs: number }): FollowUpReminder {
+    const id = randomUUID()
+    const createdAt = new Date().toISOString()
+    this.db.prepare(`
+      INSERT INTO follow_up_reminders (id, account_id, thread_key, subject, recipient_email, remind_at_ms, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+    `).run(id, input.accountId, input.threadKey, input.subject, input.recipientEmail, input.remindAtMs, createdAt)
+    return { id, ...input, status: 'pending', createdAt }
+  }
+
+  resolveFollowUpByThread(accountId: string, threadKey: string): number {
+    return Number(
+      this.db.prepare(`UPDATE follow_up_reminders SET status = 'resolved' WHERE account_id = ? AND thread_key = ? AND status IN ('pending', 'due')`).run(accountId, threadKey).changes || 0,
+    )
+  }
+
+  dismissFollowUp(id: string): boolean {
+    return Number(this.db.prepare(`UPDATE follow_up_reminders SET status = 'dismissed' WHERE id = ?`).run(id).changes || 0) > 0
+  }
+
+  wakeDueFollowUps(now = Date.now()): FollowUpReminder[] {
+    const rows = this.db.prepare(`SELECT * FROM follow_up_reminders WHERE status = 'pending' AND remind_at_ms <= ?`).all(now) as Array<Record<string, any>>
+    if (rows.length === 0)
+      return []
+    this.db.prepare(`UPDATE follow_up_reminders SET status = 'due' WHERE status = 'pending' AND remind_at_ms <= ?`).run(now)
+    return rows.map(r => ({
+      id: String(r.id),
+      accountId: String(r.account_id),
+      threadKey: String(r.thread_key),
+      subject: String(r.subject || ''),
+      recipientEmail: String(r.recipient_email || ''),
+      remindAtMs: Number(r.remind_at_ms),
+      status: 'due',
+      createdAt: String(r.created_at || ''),
+    }))
+  }
+
+  // Contact Insights Profile + Private Notes
+  getContactProfile(email: string): ContactProfile {
+    const clean = email.trim().toLowerCase()
+    const domain = extractDomain(clean)
+    const rules = this.getSenderRuleMap()
+    const rule = rules.get(clean) ?? (domain ? rules.get(`@${domain}`) : undefined)
+    const noteRow = this.db.prepare('SELECT note FROM contact_notes WHERE email = ?').get(clean) as { note?: string } | null
+    const recentRows = this.db.prepare(`
+      SELECT m.*, tm.custom_title AS custom_title, tm.note AS thread_note
+      FROM messages m
+      LEFT JOIN thread_meta tm ON tm.account_id = m.account_id AND tm.thread_key = m.thread_key
+      WHERE LOWER(m.from_email) = ? OR LOWER(m.to_json) LIKE ?
+      ORDER BY m.date_ms DESC
+      LIMIT 12
+    `).all(clean, `%${clean}%`) as Array<Record<string, any>>
+    const recentMessages = recentRows.map(r => this.mapRow(r, rules))
+    const sharedAttachments: ContactProfile['sharedAttachments'] = []
+    for (const msg of recentMessages) {
+      msg.attachments.forEach((att, index) => {
+        if (sharedAttachments.length < 10) {
+          sharedAttachments.push({
+            accountId: msg.accountId,
+            folder: msg.folder,
+            uid: msg.uid,
+            index,
+            filename: att.filename,
+            size: att.size,
+            dateMs: msg.dateMs,
+          })
+        }
+      })
+    }
+    const countRow = this.db.prepare('SELECT COUNT(*) AS c FROM messages WHERE LOWER(from_email) = ?').get(clean) as { c?: number } | null
+    return {
+      email: clean,
+      name: recentMessages.find(m => m.fromEmail.toLowerCase() === clean)?.fromName || clean,
+      domain,
+      messageCount: Number(countRow?.c || recentMessages.length),
+      isVip: Boolean(rule?.isVip),
+      gatekeeper: rule?.gatekeeper ?? 'approved',
+      categoryOverride: rule?.categoryOverride ?? null,
+      autoArchive: Boolean(rule?.autoArchive),
+      note: String(noteRow?.note || ''),
+      recentMessages: recentMessages.slice(0, 6),
+      sharedAttachments,
+    }
+  }
+
+  saveContactNote(email: string, note: string): void {
+    const clean = email.trim().toLowerCase()
+    this.db.prepare(`
+      INSERT INTO contact_notes (email, note, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(email) DO UPDATE SET note = excluded.note, updated_at = excluded.updated_at
+    `).run(clean, note, new Date().toISOString())
+  }
+
+  // Subscriptions & Newsletters Hub
+  listSubscriptions(accountId = 'all'): SubscriptionSummary[] {
+    const clause = accountId && accountId !== 'all' ? 'AND account_id = ?' : ''
+    const params = accountId && accountId !== 'all' ? [accountId] : []
+    const rows = this.db.prepare(`
+      SELECT account_id, folder, uid, from_name, from_email, date_ms, is_read, unsubscribe_json
+      FROM messages
+      WHERE (category = 'newsletter' OR (unsubscribe_json IS NOT NULL AND unsubscribe_json != 'null'))
+        AND role != 'trash'
+        ${clause}
+      ORDER BY date_ms DESC
+      LIMIT 600
+    `).all(...params) as Array<Record<string, any>>
+
+    const bySender = new Map<string, SubscriptionSummary>()
+    for (const r of rows) {
+      const email = String(r.from_email || '').trim().toLowerCase()
+      if (!email)
+        continue
+      const existing = bySender.get(email)
+      const unsub = parseJsonObject<UnsubscribeInfo>(r.unsubscribe_json)
+      if (!existing) {
+        bySender.set(email, {
+          senderEmail: email,
+          senderName: String(r.from_name || email),
+          domain: extractDomain(email),
+          count: 1,
+          unreadCount: Number(r.is_read) === 0 ? 1 : 0,
+          latestDateMs: Number(r.date_ms || 0),
+          unsubscribe: unsub,
+          latestRef: { accountId: String(r.account_id), folder: String(r.folder), uid: Number(r.uid) },
+        })
+      }
+      else {
+        existing.count++
+        if (Number(r.is_read) === 0)
+          existing.unreadCount++
+        if (!existing.unsubscribe && unsub)
+          existing.unsubscribe = unsub
+      }
+    }
+    return [...bySender.values()].sort((a, b) => b.count - a.count).slice(0, 60)
+  }
+
+  // Files & Attachments Hub
+  listFilesHub(accountId = 'all', q = ''): HubFileItem[] {
+    const clause = accountId && accountId !== 'all' ? 'AND account_id = ?' : ''
+    const params = accountId && accountId !== 'all' ? [accountId] : []
+    const rows = this.db.prepare(`
+      SELECT account_id, folder, uid, subject, from_name, from_email, date_ms, attachments_json
+      FROM messages
+      WHERE has_attachments = 1 AND attachments_json != '[]' AND role != 'trash' ${clause}
+      ORDER BY date_ms DESC
+      LIMIT 200
+    `).all(...params) as Array<Record<string, any>>
+    const needle = q.trim().toLowerCase()
+    const items: HubFileItem[] = []
+    for (const r of rows) {
+      const atts = parseJsonArray<{ filename: string, contentType: string, size: number }>(r.attachments_json)
+      atts.forEach((att, index) => {
+        if (needle && !att.filename.toLowerCase().includes(needle) && !String(r.subject || '').toLowerCase().includes(needle) && !String(r.from_name || '').toLowerCase().includes(needle))
+          return
+        items.push({
+          accountId: String(r.account_id),
+          folder: String(r.folder),
+          uid: Number(r.uid),
+          index,
+          filename: att.filename,
+          contentType: att.contentType,
+          size: att.size,
+          subject: String(r.subject || ''),
+          fromName: String(r.from_name || ''),
+          fromEmail: String(r.from_email || ''),
+          dateMs: Number(r.date_ms || 0),
+        })
+      })
+    }
+    return items.slice(0, 120)
+  }
+
+  // Calendar events extracted from synced messages
+  listCalendarInvites(daysAhead = 14): ParsedCalendarInvite[] {
+    const now = Date.now() - 86_400_000
+    const cutoff = Date.now() + daysAhead * 86_400_000
+    const rows = this.db.prepare(`
+      SELECT calendar_json FROM messages
+      WHERE calendar_json IS NOT NULL AND calendar_json != 'null'
+      ORDER BY date_ms DESC
+      LIMIT 100
+    `).all() as Array<{ calendar_json: string }>
+    const byUid = new Map<string, ParsedCalendarInvite>()
+    for (const r of rows) {
+      const inv = parseJsonObject<ParsedCalendarInvite>(r.calendar_json)
+      if (!inv)
+        continue
+      if (inv.endMs < now || inv.startMs > cutoff)
+        continue
+      if (!byUid.has(inv.uid))
+        byUid.set(inv.uid, inv)
+    }
+    return [...byUid.values()].sort((a, b) => a.startMs - b.startMs)
+  }
+
+  // AI Cache
+  getThreadAiCache(threadKey: string, latestUid?: number): CachedThreadAi | null {
+    const row = this.db.prepare('SELECT * FROM ai_cache WHERE thread_key = ?').get(threadKey) as Record<string, any> | null
+    if (!row)
+      return null
+    if (latestUid !== undefined && Number(row.latest_uid) !== latestUid)
+      return null
+    return {
+      threadKey: String(row.thread_key),
+      latestUid: Number(row.latest_uid),
+      summary: parseJsonObject<ThreadSummaryResult>(row.summary_json),
+      instantReplies: parseJsonArray<string>(row.instant_replies_json),
+      autoDraft: row.auto_draft ? String(row.auto_draft) : null,
+      updatedAt: String(row.updated_at || ''),
+    }
+  }
+
+  saveThreadAiCache(entry: {
+    threadKey: string
+    latestUid: number
+    summary?: ThreadSummaryResult | null
+    instantReplies?: string[]
+    autoDraft?: string | null
+  }): void {
+    const existing = this.getThreadAiCache(entry.threadKey)
+    this.db.prepare(`
+      INSERT INTO ai_cache (thread_key, latest_uid, summary_json, instant_replies_json, auto_draft, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(thread_key) DO UPDATE SET
+        latest_uid = excluded.latest_uid,
+        summary_json = excluded.summary_json,
+        instant_replies_json = excluded.instant_replies_json,
+        auto_draft = excluded.auto_draft,
+        updated_at = excluded.updated_at
+    `).run(
+      entry.threadKey,
+      entry.latestUid,
+      JSON.stringify(entry.summary !== undefined ? entry.summary : (existing?.summary ?? null)),
+      JSON.stringify(entry.instantReplies !== undefined ? entry.instantReplies : (existing?.instantReplies ?? [])),
+      entry.autoDraft !== undefined ? entry.autoDraft : (existing?.autoDraft ?? null),
+      new Date().toISOString(),
+    )
+  }
+
+  getSentBodySamples(limit = 12): string[] {
+    const rows = this.db.prepare(`SELECT COALESCE(body_text, snippet) AS txt FROM messages WHERE role = 'sent' AND COALESCE(body_text, snippet) != '' ORDER BY date_ms DESC LIMIT ?`).all(limit) as Array<{ txt?: string }>
+    return rows.map(r => String(r.txt || '').trim()).filter(Boolean)
+  }
+
+  // Offline Pending IMAP Operations Queue
+  enqueuePendingOp(accountId: string, opType: PendingImapOp['opType'], payload: unknown): PendingImapOp {
+    const id = randomUUID()
+    const createdAt = new Date().toISOString()
+    const payloadJson = JSON.stringify(payload)
+    this.db.prepare(`
+      INSERT INTO pending_ops (id, account_id, op_type, payload_json, retry_count, created_at)
+      VALUES (?, ?, ?, ?, 0, ?)
+    `).run(id, accountId, opType, payloadJson, createdAt)
+    return { id, accountId, opType, payloadJson, retryCount: 0, lastError: null, createdAt }
+  }
+
+  listPendingOps(limit = 50): PendingImapOp[] {
+    const rows = this.db.prepare('SELECT * FROM pending_ops ORDER BY created_at ASC LIMIT ?').all(limit) as Array<Record<string, any>>
+    return rows.map(r => ({
+      id: String(r.id),
+      accountId: String(r.account_id),
+      opType: r.op_type as PendingImapOp['opType'],
+      payloadJson: String(r.payload_json),
+      retryCount: Number(r.retry_count || 0),
+      lastError: r.last_error ? String(r.last_error) : null,
+      createdAt: String(r.created_at || ''),
+    }))
+  }
+
+  markPendingOpDone(id: string): void {
+    this.db.prepare('DELETE FROM pending_ops WHERE id = ?').run(id)
+  }
+
+  markPendingOpFailed(id: string, error: string): void {
+    this.db.prepare('UPDATE pending_ops SET retry_count = retry_count + 1, last_error = ? WHERE id = ?').run(error, id)
+  }
+
+  pendingOpsCount(): number {
+    return Number((this.db.prepare('SELECT COUNT(*) AS c FROM pending_ops').get() as { c?: number } | null)?.c || 0)
+  }
+
+  // Saved Searches
+  listSavedSearches(): SavedSearch[] {
+    const rows = this.db.prepare('SELECT * FROM saved_searches ORDER BY created_at DESC LIMIT 20').all() as Array<Record<string, any>>
+    return rows.map(r => ({ id: String(r.id), name: String(r.name), query: String(r.query), createdAt: String(r.created_at) }))
+  }
+
+  saveSearch(name: string, query: string): SavedSearch {
+    const id = randomUUID()
+    const createdAt = new Date().toISOString()
+    this.db.prepare('INSERT INTO saved_searches (id, name, query, created_at) VALUES (?, ?, ?, ?)').run(id, name.trim(), query.trim(), createdAt)
+    return { id, name: name.trim(), query: query.trim(), createdAt }
+  }
+
+  deleteSavedSearch(id: string): boolean {
+    return Number(this.db.prepare('DELETE FROM saved_searches WHERE id = ?').run(id).changes || 0) > 0
   }
 
   setSnooze(accountId: string, folder: string, uid: number, untilMs: number | null): void {
@@ -663,7 +2042,6 @@ export class MailCacheStore {
     ).run(accountId, folder, uid)
   }
 
-  // Contacts autocomplete from synced history
   searchContacts(query = '', limit = 12): ContactSuggestion[] {
     const q = query.trim().toLowerCase()
     const rows = this.db.prepare(`
@@ -672,7 +2050,7 @@ export class MailCacheStore {
       WHERE from_email != ''
       GROUP BY LOWER(from_email)
       ORDER BY freq DESC
-      LIMIT 250
+      LIMIT 300
     `).all() as Array<{ from_name: string, from_email: string, freq: number }>
 
     const seen = new Map<string, ContactSuggestion>()
@@ -689,41 +2067,83 @@ export class MailCacheStore {
     return [...seen.values()].slice(0, limit)
   }
 
-  // Per-account signatures
-  getAccountPrefs(): Record<string, { signature: string }> {
-    const rows = this.db.prepare('SELECT account_id, signature FROM account_prefs').all() as Array<{ account_id: string, signature: string }>
-    const out: Record<string, { signature: string }> = {}
-    for (const row of rows)
-      out[String(row.account_id)] = { signature: String(row.signature || '') }
+  getAccountPrefs(): Record<string, AccountPrefRecord> {
+    const rows = this.db.prepare('SELECT * FROM account_prefs').all() as Array<Record<string, any>>
+    const out: Record<string, AccountPrefRecord> = {}
+    for (const row of rows) {
+      out[String(row.account_id)] = {
+        signature: String(row.signature || ''),
+        workspace: (row.workspace === 'personal' || row.workspace === 'other' ? row.workspace : 'work'),
+        displayName: String(row.display_name || ''),
+        color: String(row.color || ''),
+        aliases: parseJsonArray<string>(row.aliases_json),
+        quietHoursStart: String(row.quiet_hours_start || ''),
+        quietHoursEnd: String(row.quiet_hours_end || ''),
+      }
+    }
     return out
   }
 
   saveAccountSignature(accountId: string, signature: string): void {
-    this.db.prepare(`
-      INSERT INTO account_prefs (account_id, signature, updated_at)
-      VALUES (?, ?, ?)
-      ON CONFLICT(account_id) DO UPDATE SET
-        signature = excluded.signature,
-        updated_at = excluded.updated_at
-    `).run(accountId, signature, new Date().toISOString())
+    this.saveAccountPrefs(accountId, { signature })
   }
 
-  // Scheduled Sends
+  saveAccountPrefs(accountId: string, patch: Partial<AccountPrefRecord>): void {
+    const existing = this.getAccountPrefs()[accountId] ?? {
+      signature: '',
+      workspace: 'work' as const,
+      displayName: '',
+      color: '',
+      aliases: [],
+      quietHoursStart: '',
+      quietHoursEnd: '',
+    }
+    const next = { ...existing, ...patch }
+    this.db.prepare(`
+      INSERT INTO account_prefs (account_id, signature, workspace, display_name, color, aliases_json, quiet_hours_start, quiet_hours_end, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(account_id) DO UPDATE SET
+        signature = excluded.signature,
+        workspace = excluded.workspace,
+        display_name = excluded.display_name,
+        color = excluded.color,
+        aliases_json = excluded.aliases_json,
+        quiet_hours_start = excluded.quiet_hours_start,
+        quiet_hours_end = excluded.quiet_hours_end,
+        updated_at = excluded.updated_at
+    `).run(
+      accountId,
+      next.signature,
+      next.workspace,
+      next.displayName,
+      next.color,
+      JSON.stringify(next.aliases),
+      next.quietHoursStart,
+      next.quietHoursEnd,
+      new Date().toISOString(),
+    )
+  }
+
+  // Durable Scheduled & Outbox Queue (never drops emails on transient SMTP failure!)
   listScheduled(): ScheduledEmail[] {
     const rows = this.db.prepare(
-      'SELECT * FROM scheduled_sends ORDER BY send_at_ms ASC LIMIT 50',
+      'SELECT * FROM scheduled_sends ORDER BY send_at_ms ASC LIMIT 80',
     ).all() as Array<Record<string, any>>
     return rows.map(row => ({
       id: String(row.id),
       accountId: String(row.account_id),
       toText: String(row.to_text),
       ccText: String(row.cc_text || ''),
+      bccText: String(row.bcc_text || ''),
       subject: String(row.subject || ''),
       body: String(row.body || ''),
       inReplyTo: String(row.in_reply_to || ''),
       references: String(row.references_hdr || ''),
       attachmentPaths: parseJsonArray<string>(row.attachments_json),
       sendAtMs: Number(row.send_at_ms),
+      status: (row.status === 'sending' || row.status === 'failed' ? row.status : 'queued'),
+      retryCount: Number(row.retry_count || 0),
+      lastError: row.last_error ? String(row.last_error) : null,
       createdAt: String(row.created_at),
     }))
   }
@@ -732,6 +2152,7 @@ export class MailCacheStore {
     accountId: string
     toText: string
     ccText?: string
+    bccText?: string
     subject: string
     body: string
     inReplyTo?: string
@@ -744,14 +2165,15 @@ export class MailCacheStore {
     const attachmentPaths = input.attachmentPaths ?? []
     this.db.prepare(`
       INSERT INTO scheduled_sends (
-        id, account_id, to_text, cc_text, subject, body, in_reply_to, references_hdr,
-        attachments_json, send_at_ms, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        id, account_id, to_text, cc_text, bcc_text, subject, body, in_reply_to, references_hdr,
+        attachments_json, send_at_ms, status, retry_count, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?)
     `).run(
       id,
       input.accountId,
       input.toText,
       input.ccText || '',
+      input.bccText || '',
       input.subject,
       input.body,
       input.inReplyTo || '',
@@ -765,20 +2187,43 @@ export class MailCacheStore {
       accountId: input.accountId,
       toText: input.toText,
       ccText: input.ccText || '',
+      bccText: input.bccText || '',
       subject: input.subject,
       body: input.body,
       inReplyTo: input.inReplyTo || '',
       references: input.references || '',
       attachmentPaths,
       sendAtMs: input.sendAtMs,
+      status: 'queued',
+      retryCount: 0,
+      lastError: null,
       createdAt,
     }
   }
 
-  takeDueScheduled(now = Date.now()): ScheduledEmail[] {
-    const due = this.listScheduled().filter(item => item.sendAtMs <= now)
+  /** Claim due scheduled items without deleting them until delivery succeeds. */
+  claimDueScheduled(now = Date.now()): ScheduledEmail[] {
+    const due = this.listScheduled().filter(item =>
+      item.sendAtMs <= now && (item.status === 'queued' || (item.status === 'failed' && item.retryCount < 5)),
+    )
     for (const item of due)
-      this.db.prepare('DELETE FROM scheduled_sends WHERE id = ?').run(item.id)
+      this.db.prepare(`UPDATE scheduled_sends SET status = 'sending' WHERE id = ?`).run(item.id)
+    return due
+  }
+
+  markScheduledSent(id: string): void {
+    this.db.prepare('DELETE FROM scheduled_sends WHERE id = ?').run(id)
+  }
+
+  markScheduledFailed(id: string, error: string): void {
+    this.db.prepare(`UPDATE scheduled_sends SET status = 'failed', retry_count = retry_count + 1, last_error = ? WHERE id = ?`).run(error, id)
+  }
+
+  /** Kept for backward compatibility with existing callers/tests. */
+  takeDueScheduled(now = Date.now()): ScheduledEmail[] {
+    const due = this.claimDueScheduled(now)
+    for (const item of due)
+      this.markScheduledSent(item.id)
     return due
   }
 
@@ -792,7 +2237,6 @@ export class MailCacheStore {
     return Number(row?.c || 0)
   }
 
-  // Local Drafts CRUD
   listDrafts(): LocalDraft[] {
     const rows = this.db.prepare(
       'SELECT * FROM drafts ORDER BY updated_at DESC LIMIT 50',
@@ -802,6 +2246,7 @@ export class MailCacheStore {
       accountId: String(row.account_id || ''),
       toText: String(row.to_text || ''),
       ccText: String(row.cc_text || ''),
+      bccText: String(row.bcc_text || ''),
       subject: String(row.subject || ''),
       body: String(row.body || ''),
       inReplyTo: String(row.in_reply_to || ''),
@@ -815,6 +2260,7 @@ export class MailCacheStore {
     accountId: string
     toText: string
     ccText?: string
+    bccText?: string
     subject: string
     body: string
     inReplyTo?: string
@@ -823,12 +2269,13 @@ export class MailCacheStore {
     const id = input.id?.trim() || randomUUID()
     const updatedAt = new Date().toISOString()
     this.db.prepare(`
-      INSERT INTO drafts (id, account_id, to_text, cc_text, subject, body, in_reply_to, references_hdr, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO drafts (id, account_id, to_text, cc_text, bcc_text, subject, body, in_reply_to, references_hdr, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         account_id = excluded.account_id,
         to_text = excluded.to_text,
         cc_text = excluded.cc_text,
+        bcc_text = excluded.bcc_text,
         subject = excluded.subject,
         body = excluded.body,
         in_reply_to = excluded.in_reply_to,
@@ -839,6 +2286,7 @@ export class MailCacheStore {
       input.accountId,
       input.toText,
       input.ccText || '',
+      input.bccText || '',
       input.subject,
       input.body,
       input.inReplyTo || '',
@@ -850,6 +2298,7 @@ export class MailCacheStore {
       accountId: input.accountId,
       toText: input.toText,
       ccText: input.ccText || '',
+      bccText: input.bccText || '',
       subject: input.subject,
       body: input.body,
       inReplyTo: input.inReplyTo || '',
@@ -879,9 +2328,9 @@ export class MailCacheStore {
     const rows = this.db.prepare(`
       SELECT
         account_id,
-        SUM(CASE WHEN role = 'inbox' AND is_read = 0 AND (snoozed_until_ms IS NULL OR snoozed_until_ms <= ?) THEN 1 ELSE 0 END) AS inbox_unread,
-        SUM(CASE WHEN role = 'inbox' AND (snoozed_until_ms IS NULL OR snoozed_until_ms <= ?) THEN 1 ELSE 0 END) AS inbox_total,
-        SUM(CASE WHEN is_starred = 1 THEN 1 ELSE 0 END) AS starred,
+        SUM(CASE WHEN role = 'inbox' AND gatekeeper_state = 'approved' AND is_read = 0 AND (snoozed_until_ms IS NULL OR snoozed_until_ms <= ?) THEN 1 ELSE 0 END) AS inbox_unread,
+        SUM(CASE WHEN role = 'inbox' AND gatekeeper_state = 'approved' AND (snoozed_until_ms IS NULL OR snoozed_until_ms <= ?) THEN 1 ELSE 0 END) AS inbox_total,
+        SUM(CASE WHEN is_starred = 1 OR is_pinned = 1 THEN 1 ELSE 0 END) AS starred,
         SUM(CASE WHEN role = 'sent' THEN 1 ELSE 0 END) AS sent_total,
         SUM(CASE WHEN role = 'junk' THEN 1 ELSE 0 END) AS junk_total,
         SUM(CASE WHEN role = 'trash' THEN 1 ELSE 0 END) AS trash_total
@@ -908,6 +2357,32 @@ export class MailCacheStore {
       }
     }
     return out
+  }
+
+  diagnostics(): {
+    totalMessages: number
+    ftsEnabled: boolean
+    pendingOps: number
+    scheduledQueued: number
+    scheduledFailed: number
+    followUpsPending: number
+    snippetsCount: number
+    splitsCount: number
+    rulesCount: number
+  } {
+    const totalMessages = Number((this.db.prepare('SELECT COUNT(*) AS c FROM messages').get() as { c?: number } | null)?.c || 0)
+    const scheduledFailed = Number((this.db.prepare(`SELECT COUNT(*) AS c FROM scheduled_sends WHERE status = 'failed'`).get() as { c?: number } | null)?.c || 0)
+    return {
+      totalMessages,
+      ftsEnabled: this.ftsAvailable,
+      pendingOps: this.pendingOpsCount(),
+      scheduledQueued: this.scheduledCount(),
+      scheduledFailed,
+      followUpsPending: this.listFollowUps().length,
+      snippetsCount: this.listSnippets().length,
+      splitsCount: this.listSplits().length,
+      rulesCount: this.listMailRules().length,
+    }
   }
 
   setSyncStatus(accountId: string, ok: boolean, error: string | null): void {

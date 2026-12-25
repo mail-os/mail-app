@@ -4,11 +4,13 @@ import {
   desktopScheme,
   getInitialWindowParam,
   getLaunchAtLogin,
+  getMailUiPref,
   getSyncIntervalSec,
   notifyOtherWindows,
   onDesktopMessage,
   onDesktopScheme,
   setLaunchAtLogin,
+  setMailUiPref,
   setNativeAppearance,
   setSyncIntervalSec,
 } from '../desktop-sync'
@@ -41,26 +43,52 @@ import {
   saveInterfacePrefs,
   STYLE_OPTIONS,
 } from './interface'
-import type { DesktopMailAccount } from './mail-client'
+import type {
+  DesktopAiConfig,
+  DesktopMailAccount,
+  DesktopMailRule,
+  DesktopSnippet,
+  DesktopSplitInbox,
+  ListDensity,
+} from './mail-client'
 import {
   addDesktopAccount,
+  deleteCustomSplit,
+  deleteMailRule,
+  deleteSnippet,
+  fetchAiConfig,
   fetchDesktopAccounts,
+  fetchDiagnostics,
+  fetchGatekeeper,
+  fetchMailRules,
+  fetchSnippets,
+  fetchSplits,
   loadMailOrigin,
   loadWebmailOrigin,
+  probeLocalAi,
   readEventText,
   removeDesktopAccount,
-  saveAccountSignature,
+  saveAccountPrefs,
+  saveAiConfig,
+  saveCustomSplit,
   saveMailOrigin,
+  saveMailRule,
+  saveSnippet,
   saveWebmailOrigin,
   syncDesktopAccounts,
   testDesktopAccount,
+  toggleGatekeeper,
 } from './mail-client'
 
 const panes = [
-  { id: 'accounts', label: 'Accounts' },
-  { id: 'interface', label: 'Interface' },
+  { id: 'accounts', label: 'Accounts & Signatures' },
+  { id: 'splits', label: 'Splits & Gatekeeper' },
+  { id: 'snippets', label: 'Snippets' },
+  { id: 'rules', label: 'Rules' },
+  { id: 'ai', label: 'AI & Privacy' },
+  { id: 'interface', label: 'Interface & Density' },
   { id: 'themes', label: 'Themes' },
-  { id: 'general', label: 'General' },
+  { id: 'general', label: 'General & Diagnostics' },
 ] as const
 
 const SYNC_INTERVAL_OPTIONS = [
@@ -71,13 +99,24 @@ const SYNC_INTERVAL_OPTIONS = [
   { label: 'Manual', value: 0 },
 ] as const
 
+const UNDO_SECONDS_OPTIONS = [5, 10, 20, 30] as const
+const DENSITY_OPTIONS: ReadonlyArray<{ label: string, value: ListDensity }> = [
+  { label: 'Compact (1-line)', value: 'compact' },
+  { label: 'Comfortable (2-line)', value: 'comfortable' },
+  { label: 'Cozy (3-line + files)', value: 'cozy' },
+]
+const AI_PROVIDERS: ReadonlyArray<{ label: string, value: DesktopAiConfig['provider'] }> = [
+  { label: 'Local Ollama (Private)', value: 'ollama' },
+  { label: 'LM Studio / MLX', value: 'openai-compatible' },
+  { label: 'Anthropic Claude', value: 'anthropic' },
+  { label: 'OpenAI', value: 'openai' },
+  { label: 'AWS Bedrock', value: 'bedrock' },
+]
+
 type SettingsPane = typeof panes[number]['id']
 const initialPane = getInitialWindowParam('pane')
-const activePane = state<SettingsPane>(
-  initialPane === 'interface' || initialPane === 'themes' || initialPane === 'general'
-    ? initialPane
-    : 'accounts',
-)
+const validPaneIds = new Set<string>(panes.map(p => p.id))
+const activePane = state<SettingsPane>(validPaneIds.has(initialPane) ? initialPane as SettingsPane : 'accounts')
 
 const systemScheme = state(desktopScheme())
 const appearanceMode = state(selectedAppearanceMode())
@@ -102,12 +141,16 @@ const theme = derived(() => dressTheme(desktopTheme(scheme(), activeThemeId()), 
 const lightSwatches = themeSwatches('light')
 const darkSwatches = themeSwatches('dark')
 
+// Accounts & Signatures
 const accounts = state<DesktopMailAccount[]>([])
 const envPathLabel = state('~/.config/mail-accounts.env')
 const accountNote = state('')
 const testingId = state('')
-const editingSigId = state('')
+const editingSigAccountId = state('')
 const sigDraft = state('')
+const quietStartDraft = state('')
+const quietEndDraft = state('')
+const workspaceDraft = state<'work' | 'personal' | 'other'>('work')
 const addingAccount = state(false)
 const newEmail = state('')
 const newLabel = state('')
@@ -115,11 +158,62 @@ const newImapHost = state('')
 const newSmtpHost = state('')
 const newPassword = state('')
 
+// Splits & Gatekeeper
+const splits = state<DesktopSplitInbox[]>([])
+const gatekeeperEnabled = state(false)
+const newSplitName = state('')
+const newSplitDomains = state('')
+const newSplitKeywords = state('')
+const newSplitAutoArchive = state(false)
+const splitsNote = state('')
+
+// Snippets
+const snippets = state<DesktopSnippet[]>([])
+const snipName = state('')
+const snipShortcut = state('')
+const snipBody = state('')
+const snipNote = state('')
+
+// Rules
+const rules = state<DesktopMailRule[]>([])
+const ruleName = state('')
+const ruleMatchFrom = state('')
+const ruleMatchDomain = state('')
+const ruleMatchSubject = state('')
+const ruleAutoArchive = state(true)
+const ruleMarkRead = state(false)
+const ruleNote = state('')
+
+// AI Settings
+const aiConfig = state<DesktopAiConfig>({
+  enabled: true,
+  provider: 'ollama',
+  model: 'llama3.2',
+  baseUrl: 'http://127.0.0.1:11434',
+  hasApiKey: false,
+  autoSummarize: true,
+  instantReplies: true,
+  ghostComplete: true,
+  autoDrafts: false,
+  voiceStyleNotes: '',
+})
+const aiApiKeyDraft = state('')
+const aiProbeStatus = state('')
+const aiDetectedModels = state<string[]>([])
+const aiNote = state('')
+
+// UI & Behavior prefs
+const density = state<ListDensity>(getMailUiPref<ListDensity>('density', 'comfortable'))
+const undoSendSec = state<number>(getMailUiPref<number>('undoSendSec', 5))
+const flatThreads = state<boolean>(getMailUiPref<boolean>('flatThreads', false))
+
+// General & Diagnostics
 const launchAtLogin = state(false)
 const syncIntervalSec = state(getSyncIntervalSec())
 const originDraft = state(loadMailOrigin())
 const webmailDraft = state(loadWebmailOrigin())
 const saveNote = state('')
+const diagSummary = state('')
 
 const navItems = derived<DesktopNavItemContent[]>(() => panes.map((pane) => {
   const selected = activePane() === pane.id
@@ -143,9 +237,119 @@ async function reloadAccounts(): Promise<void> {
   }
 }
 
+async function reloadSplitsAndGatekeeper(): Promise<void> {
+  try {
+    const [sp, gk] = await Promise.all([fetchSplits(), fetchGatekeeper()])
+    splits.set(sp.splits)
+    gatekeeperEnabled.set(gk.enabled)
+  }
+  catch {}
+}
+
+async function reloadSnippets(): Promise<void> {
+  try {
+    snippets.set((await fetchSnippets()).snippets)
+  }
+  catch {}
+}
+
+async function reloadRules(): Promise<void> {
+  try {
+    rules.set((await fetchMailRules()).rules)
+  }
+  catch {}
+}
+
+async function reloadAi(): Promise<void> {
+  try {
+    const res = await fetchAiConfig()
+    aiConfig.set(res.config)
+  }
+  catch {}
+}
+
+async function runProbeLocalAi(): Promise<void> {
+  aiProbeStatus.set('Checking Ollama (11434) and LM Studio (1234)...')
+  try {
+    const res = await probeLocalAi()
+    const models = [...res.probe.ollamaModels, ...res.probe.lmStudioModels]
+    aiDetectedModels.set(models)
+    if (res.probe.ollamaRunning) {
+      aiProbeStatus.set(`Ollama online (${res.probe.ollamaModels.length} models detected)`)
+      if (res.probe.ollamaModels[0] && !aiConfig().model)
+        aiConfig.set({ ...aiConfig(), model: res.probe.ollamaModels[0]! })
+    }
+    else if (res.probe.lmStudioRunning) {
+      aiProbeStatus.set(`LM Studio / MLX online (${res.probe.lmStudioModels.length} models)`)
+    }
+    else {
+      aiProbeStatus.set('No local AI server detected on 11434 or 1234. Start Ollama or enter a cloud API key.')
+    }
+  }
+  catch {
+    aiProbeStatus.set('Probe failed.')
+  }
+}
+
+async function saveAiSettings(): Promise<void> {
+  try {
+    const cfg = aiConfig()
+    const res = await saveAiConfig({
+      ...cfg,
+      ...(aiApiKeyDraft().trim() ? { apiKey: aiApiKeyDraft().trim() } : {}),
+    })
+    aiConfig.set(res.config)
+    aiApiKeyDraft.set('')
+    aiNote.set('Saved AI settings securely.')
+    notifyOtherWindows({ type: 'mail:ai-config' })
+  }
+  catch (err) {
+    aiNote.set(err instanceof Error ? err.message : 'Failed to save AI settings.')
+  }
+}
+
+async function reloadDiagnostics(): Promise<void> {
+  try {
+    const d = await fetchDiagnostics()
+    const idleUp = d.idle.filter(i => i.connected).length
+    diagSummary.set(
+      `${d.store.totalMessages} cached emails · FTS5 ${d.store.ftsEnabled ? 'ON' : 'OFF'} · ${idleUp}/${d.idle.length} IMAP IDLE sockets live · ${d.store.pendingOps} offline ops queued · ${d.store.scheduledQueued} scheduled (${d.store.scheduledFailed} retrying)`,
+    )
+  }
+  catch {
+    diagSummary.set('Could not load diagnostics.')
+  }
+}
+
+function beginEditAccount(acc: DesktopMailAccount): void {
+  editingSigAccountId.set(acc.id)
+  sigDraft.set(acc.signature || '')
+  workspaceDraft.set(acc.workspace || 'work')
+  quietStartDraft.set(acc.quietHoursStart || '')
+  quietEndDraft.set(acc.quietHoursEnd || '')
+}
+
+async function commitAccountPrefs(accountId: string): Promise<void> {
+  try {
+    const res = await saveAccountPrefs(accountId, {
+      signature: sigDraft(),
+      workspace: workspaceDraft(),
+      quietHoursStart: quietStartDraft().trim(),
+      quietHoursEnd: quietEndDraft().trim(),
+    })
+    accounts.set(res.accounts)
+    editingSigAccountId.set('')
+    accountNote.set('Saved signature, workspace, and quiet hours.')
+    notifyOtherWindows({ type: 'mail:accounts' })
+  }
+  catch (err) {
+    accountNote.set(err instanceof Error ? err.message : 'Could not save account preferences.')
+  }
+}
+
 async function runAccountTest(accountId: string): Promise<void> {
   testingId.set(accountId)
-  accountNote.set(`Testing ${accountId}…`)
+  accountNote.set(`Testing ${accountId}...`)
   try {
     const res = await testDesktopAccount(accountId)
     const imapText = res.imap.ok ? `IMAP OK (${res.imap.folders ?? 0} folders)` : `IMAP: ${res.imap.error}`
@@ -162,9 +366,9 @@ async function runAccountTest(accountId: string): Promise<void> {
 
 async function runAccountSync(accountId: string): Promise<void> {
   testingId.set(accountId)
-  accountNote.set(`Syncing ${accountId}…`)
+  accountNote.set(`Syncing ${accountId}...`)
   try {
-    const res = await syncDesktopAccounts(accountId, 40)
+    const res = await syncDesktopAccounts(accountId, 50)
     accounts.set(res.accounts)
     const first = res.results[0]
     accountNote.set(first?.ok ? `Synced ${first.synced} messages for ${accountId}.` : `Sync error: ${first?.error || 'unknown'}`)
@@ -199,7 +403,7 @@ async function submitNewAccount(): Promise<void> {
     newPassword.set('')
     await reloadAccounts()
     notifyOtherWindows({ type: 'mail:accounts' })
-    accountNote.set('Added and synced account.')
+    accountNote.set('Added account (credentials saved in Keychain) and synced.')
   }
   catch (err) {
     accountNote.set(err instanceof Error ? err.message : 'Could not add account.')
@@ -221,26 +425,109 @@ async function deleteAccount(id: string): Promise<void> {
   }
 }
 
-function startEditSignature(acc: DesktopMailAccount): void {
-  if (editingSigId() === acc.id) {
-    editingSigId.set('')
-    return
-  }
-  editingSigId.set(acc.id)
-  sigDraft.set(acc.signature || '')
+async function flipGatekeeper(): Promise<void> {
+  const next = !gatekeeperEnabled()
+  await toggleGatekeeper(next)
+  gatekeeperEnabled.set(next)
+  splitsNote.set(next ? 'Gatekeeper enabled - new unknown senders will be screened.' : 'Gatekeeper paused.')
+  notifyOtherWindows({ type: 'mail:accounts' })
 }
 
-async function saveSig(accountId: string): Promise<void> {
-  try {
-    const res = await saveAccountSignature(accountId, sigDraft())
-    accounts.set(res.accounts)
-    editingSigId.set('')
-    notifyOtherWindows({ type: 'mail:accounts' })
-    accountNote.set(`Saved email signature for ${accountId}.`)
+async function createSplit(): Promise<void> {
+  if (!newSplitName().trim()) {
+    splitsNote.set('Enter a name for the custom split.')
+    return
   }
-  catch (err) {
-    accountNote.set(err instanceof Error ? err.message : 'Could not save signature.')
+  const domains = newSplitDomains().split(/[,;\s]+/).map(s => s.trim()).filter(Boolean)
+  const keywords = newSplitKeywords().split(/[,;]+/).map(s => s.trim()).filter(Boolean)
+  const res = await saveCustomSplit({
+    name: newSplitName().trim(),
+    domains: domains.length > 0 ? domains : undefined,
+    keywords: keywords.length > 0 ? keywords : undefined,
+    autoArchive: newSplitAutoArchive(),
+  })
+  splits.set(res.splits)
+  newSplitName.set('')
+  newSplitDomains.set('')
+  newSplitKeywords.set('')
+  newSplitAutoArchive.set(false)
+  splitsNote.set(`Created Split Inbox "${res.split.name}".`)
+  notifyOtherWindows({ type: 'mail:accounts' })
+}
+
+async function removeSplit(id: string): Promise<void> {
+  const res = await deleteCustomSplit(id)
+  splits.set(res.splits)
+  notifyOtherWindows({ type: 'mail:accounts' })
+}
+
+async function createSnippet(): Promise<void> {
+  if (!snipName().trim() || !snipBody().trim()) {
+    snipNote.set('Enter a snippet name and body.')
+    return
   }
+  const res = await saveSnippet({
+    name: snipName().trim(),
+    shortcut: snipShortcut().trim().toLowerCase(),
+    body: snipBody(),
+  })
+  snippets.set(res.snippets)
+  snipName.set('')
+  snipShortcut.set('')
+  snipBody.set('')
+  snipNote.set(`Saved snippet "${res.snippet.name}".`)
+  notifyOtherWindows({ type: 'mail:snippets' })
+}
+
+async function removeSnippetItem(id: string): Promise<void> {
+  const res = await deleteSnippet(id)
+  snippets.set(res.snippets)
+  notifyOtherWindows({ type: 'mail:snippets' })
+}
+
+async function createRule(): Promise<void> {
+  if (!ruleMatchFrom().trim() && !ruleMatchDomain().trim() && !ruleMatchSubject().trim()) {
+    ruleNote.set('Specify at least one matcher (From, Domain, or Subject).')
+    return
+  }
+  const res = await saveMailRule({
+    name: ruleName().trim() || `Rule for ${ruleMatchFrom() || ruleMatchDomain() || ruleMatchSubject()}`,
+    enabled: true,
+    matchFrom: ruleMatchFrom().trim() || undefined,
+    matchDomain: ruleMatchDomain().trim() || undefined,
+    matchSubject: ruleMatchSubject().trim() || undefined,
+    actionArchive: ruleAutoArchive(),
+    actionMarkRead: ruleMarkRead(),
+  })
+  rules.set(res.rules)
+  ruleName.set('')
+  ruleMatchFrom.set('')
+  ruleMatchDomain.set('')
+  ruleMatchSubject.set('')
+  ruleNote.set('Saved automation rule.')
+}
+
+async function removeRule(id: string): Promise<void> {
+  rules.set((await deleteMailRule(id)).rules)
+}
+
+function chooseDensity(next: ListDensity): void {
+  density.set(next)
+  setMailUiPref('density', next)
+  notifyOtherWindows({ type: 'mail:ui-prefs' })
+}
+
+function chooseUndoSeconds(sec: number): void {
+  undoSendSec.set(sec)
+  setMailUiPref('undoSendSec', sec)
+  notifyOtherWindows({ type: 'mail:ui-prefs' })
+}
+
+function toggleFlatThreads(): void {
+  const next = !flatThreads()
+  flatThreads.set(next)
+  setMailUiPref('flatThreads', next)
+  notifyOtherWindows({ type: 'mail:ui-prefs' })
 }
 
 async function toggleLoginItem(): Promise<void> {
@@ -256,8 +543,19 @@ function chooseSyncInterval(sec: number): void {
 
 function selectPane(id: string): void {
   const match = panes.find(p => p.id === id)
-  if (match)
-    activePane.set(match.id)
+  if (!match)
+    return
+  activePane.set(match.id)
+  if (match.id === 'splits')
+    void reloadSplitsAndGatekeeper()
+  else if (match.id === 'snippets')
+    void reloadSnippets()
+  else if (match.id === 'rules')
+    void reloadRules()
+  else if (match.id === 'ai')
+    void reloadAi()
+  else if (match.id === 'general')
+    void reloadDiagnostics()
 }
 
 function broadcastAppearance(): void {
@@ -320,6 +618,11 @@ function saveEndpoints(): void {
 
 onMount(() => {
   void reloadAccounts()
+  void reloadSplitsAndGatekeeper()
+  void reloadSnippets()
+  void reloadRules()
+  void reloadAi()
+  void reloadDiagnostics()
   void getLaunchAtLogin().then(enabled => launchAtLogin.set(enabled))
   const offScheme = onDesktopScheme(next => systemScheme.set(next))
   const offMsg = onDesktopMessage((msg) => {
@@ -334,7 +637,7 @@ onMount(() => {
 </script>
 
 <DesktopWindow :style="theme().canvas">
-  <div data-native="View" class="flex-col gap-[6px] pt-[42px] px-[10px] py-[12px] w-[196px]">
+  <div data-native="View" class="flex-col gap-[5px] pt-[42px] px-[10px] py-[12px] w-[212px]">
     <DesktopNavItem
       :for="row in navItems()"
       :key="row.id"
@@ -346,131 +649,76 @@ onMount(() => {
 
   <DesktopPane :style="theme().pane">
     <ScrollView class="flex-1 p-[20px]">
-      <!-- Accounts Pane -->
+      <!-- Accounts & Signatures Pane -->
       <div :if="activePane() === 'accounts'" data-native="View" class="flex-col gap-[14px]">
         <div data-native="View" class="flex-row items-center justify-between">
           <div data-native="View" class="flex-col gap-[2px]">
-            <span
-              data-native="Text" class="font-semibold text-[16px]" :style="theme().text"
-              text="Connected Mail Accounts"
-            ></span>
-            <span
-              data-native="Text" class="text-[11.5px]" :style="theme().secondary"
-              :text="'Auto-discovered from ' + envPathLabel()"
-            ></span>
+            <span data-native="Text" class="font-semibold text-[16px]" :style="theme().text" text="Connected Mail Accounts"></span>
+            <span data-native="Text" class="text-[11.5px]" :style="theme().secondary" :text="'Auto-discovered from ' + envPathLabel() + ' · Local credentials stored in macOS Keychain'"></span>
           </div>
-          <div
-            data-native="Pressable" class="px-[10px] py-[5px] rounded-[8px]" :style="theme().button"
-            @click="reloadAccounts()"
-          >
-            <span
-              data-native="Text" class="font-medium text-[11.5px]" :style="theme().text"
-              text="Reload"
-            ></span>
+          <div data-native="Pressable" class="px-[10px] py-[5px] rounded-[8px]" :style="theme().button" @click="reloadAccounts()">
+            <span data-native="Text" class="font-medium text-[11.5px]" :style="theme().text" text="Reload"></span>
           </div>
         </div>
 
-        <span
-          :if="accountNote()" data-native="Text" class="text-[12px]"
-          :style="theme().link" :text="accountNote()"
-        ></span>
+        <span :if="accountNote()" data-native="Text" class="text-[12px]" :style="theme().link" :text="accountNote()"></span>
 
         <div data-native="View" class="flex-col gap-[8px]">
-          <div
-            :for="acc in accounts()"
-            :key="acc.id"
-            data-native="View"
-            class="flex-col gap-[6px] p-[12px] rounded-[11px]"
-            :style="theme().card"
-          >
+          <div :for="acc in accounts()" :key="acc.id" data-native="View" class="flex-col gap-[6px] p-[12px] rounded-[11px]" :style="theme().card">
             <div data-native="View" class="flex-row gap-[8px] items-center justify-between">
               <div data-native="View" class="flex-row gap-[8px] items-center min-w-0">
                 <div data-native="View" class="shrink-0 h-[9px] w-[9px] rounded-full" :style="{ backgroundColor: acc.color }"></div>
-                <span
-                  data-native="Text" class="font-semibold text-[13px]" :style="theme().text"
-                  :text="acc.label + ' · ' + acc.email"
-                ></span>
+                <span data-native="Text" class="font-semibold text-[13px]" :style="theme().text" :text="acc.label + ' · ' + acc.email"></span>
+                <span data-native="Text" class="text-[10.5px] px-[6px] py-[1px] rounded-full" :style="theme().button" :text="acc.workspace"></span>
               </div>
-              <span
-                data-native="Text"
-                class="text-[11px]"
-                :style="acc.syncOk ? theme().good : theme().alert"
-                :text="acc.sendOnly ? 'Send-only' : (acc.syncOk ? (acc.inboxUnread + ' unread') : 'Auth check needed')"
-              ></span>
+              <span data-native="Text" class="text-[11px]" :style="acc.syncOk ? theme().good : theme().alert" :text="acc.sendOnly ? 'Send-only' : (acc.syncOk ? (acc.inboxUnread + ' unread') : 'Auth check needed')"></span>
             </div>
 
-            <span
-              data-native="Text"
-              class="text-[11px]"
-              :style="theme().secondary"
-              :text="(acc.imapHost ? ('IMAP ' + acc.imapHost + ':' + acc.imapPort) : 'No IMAP') + ' · ' + (acc.smtpHost ? ('SMTP ' + acc.smtpHost + ':' + acc.smtpPort) : 'No SMTP')"
-            ></span>
-            <span
-              :if="acc.syncError" data-native="Text" class="text-[11px]"
-              :style="theme().alert" :text="acc.syncError"
-            ></span>
+            <span data-native="Text" class="text-[11px]" :style="theme().secondary" :text="(acc.imapHost ? ('IMAP ' + acc.imapHost + ':' + acc.imapPort) : 'No IMAP') + ' · ' + (acc.smtpHost ? ('SMTP ' + acc.smtpHost + ':' + acc.smtpPort) : 'No SMTP') + (acc.quietHoursStart ? (' · Quiet ' + acc.quietHoursStart + '-' + acc.quietHoursEnd) : '')"></span>
+            <span :if="acc.syncError" data-native="Text" class="text-[11px]" :style="theme().alert" :text="acc.syncError"></span>
 
-            <div data-native="View" class="flex-row gap-[8px] pt-[2px]">
-              <div
-                data-native="Pressable" class="px-[9px] py-[4px] rounded-[7px]" :style="theme().button"
-                @click="runAccountTest(acc.id)"
-              >
-                <span
-                  data-native="Text" class="text-[11px]" :style="theme().text"
-                  :text="testingId() === acc.id ? 'Testing…' : 'Test Connection'"
-                ></span>
+            <div data-native="View" class="flex-row flex-wrap gap-[8px] pt-[2px]">
+              <div data-native="Pressable" class="px-[9px] py-[4px] rounded-[7px]" :style="theme().button" @click="runAccountTest(acc.id)">
+                <span data-native="Text" class="text-[11px]" :style="theme().text" :text="testingId() === acc.id ? 'Testing...' : 'Test Connection'"></span>
               </div>
-              <div
-                :if="!acc.sendOnly" data-native="Pressable" class="px-[9px] py-[4px] rounded-[7px]"
-                :style="theme().button" @click="runAccountSync(acc.id)"
-              >
-                <span
-                  data-native="Text" class="text-[11px]" :style="theme().text"
-                  text="Sync Now"
-                ></span>
+              <div :if="!acc.sendOnly" data-native="Pressable" class="px-[9px] py-[4px] rounded-[7px]" :style="theme().button" @click="runAccountSync(acc.id)">
+                <span data-native="Text" class="text-[11px]" :style="theme().text" text="Sync Now"></span>
               </div>
-              <div
-                data-native="Pressable" class="px-[9px] py-[4px] rounded-[7px]"
-                :style="editingSigId() === acc.id ? theme().selected : theme().button"
-                @click="startEditSignature(acc)"
-              >
-                <span
-                  data-native="Text" class="text-[11px]" :style="theme().text"
-                  text="Signature"
-                ></span>
+              <div data-native="Pressable" class="px-[9px] py-[4px] rounded-[7px]" :style="editingSigAccountId() === acc.id ? theme().selected : theme().button" @click="editingSigAccountId() === acc.id ? editingSigAccountId.set('') : beginEditAccount(acc)">
+                <span data-native="Text" class="text-[11px]" :style="theme().text" text="Signature &amp; Quiet Hours"></span>
               </div>
-              <div
-                :if="acc.source === 'local'" data-native="Pressable" class="px-[9px] py-[4px] rounded-[7px]"
-                :style="theme().button" @click="deleteAccount(acc.id)"
-              >
-                <span
-                  data-native="Text" class="text-[11px]" :style="theme().alert"
-                  text="Remove"
-                ></span>
+              <div :if="acc.source === 'local'" data-native="Pressable" class="px-[9px] py-[4px] rounded-[7px]" :style="theme().button" @click="deleteAccount(acc.id)">
+                <span data-native="Text" class="text-[11px]" :style="theme().alert" text="Remove"></span>
               </div>
             </div>
 
-            <div
-              :if="editingSigId() === acc.id" data-native="View"
-              class="flex-col gap-[6px] pt-[6px]"
-            >
-              <TextInput
-                :bordered="false"
-                class="px-[10px] py-[6px] h-[56px] text-[12px] rounded-[8px]"
-                :style="theme().field"
-                placeholder="Best regards, Chris"
-                :value="sigDraft()"
-                @input="sigDraft.set(readEventText($event))"
-              />
-              <div data-native="View" class="flex-row gap-[6px] justify-end">
-                <div
-                  data-native="Pressable" class="px-[10px] py-[4px] rounded-[7px]"
-                  :style="theme().primary" @click="saveSig(acc.id)"
-                >
-                  <span
-                    data-native="Text" class="font-medium text-[11px]"
-                    :style="theme().onPrimary" text="Save Signature"
-                  ></span>
+            <!-- Inline Signature, Workspace & Quiet Hours Editor -->
+            <div :if="editingSigAccountId() === acc.id" data-native="View" class="flex-col gap-[8px] pt-[8px] mt-[4px] border-t" :style="theme().line">
+              <div data-native="View" class="flex-row gap-[6px] items-center">
+                <span data-native="Text" class="text-[11px] font-medium" :style="theme().secondary" text="Workspace:"></span>
+                <div data-native="Pressable" class="px-[8px] py-[3px] rounded-full" :style="workspaceDraft() === 'work' ? theme().primary : theme().button" @click="workspaceDraft.set('work')">
+                  <span data-native="Text" class="text-[11px]" :style="workspaceDraft() === 'work' ? theme().onPrimary : theme().text" text="Work"></span>
+                </div>
+                <div data-native="Pressable" class="px-[8px] py-[3px] rounded-full" :style="workspaceDraft() === 'personal' ? theme().primary : theme().button" @click="workspaceDraft.set('personal')">
+                  <span data-native="Text" class="text-[11px]" :style="workspaceDraft() === 'personal' ? theme().onPrimary : theme().text" text="Personal"></span>
+                </div>
+                <div data-native="Pressable" class="px-[8px] py-[3px] rounded-full" :style="workspaceDraft() === 'other' ? theme().primary : theme().button" @click="workspaceDraft.set('other')">
+                  <span data-native="Text" class="text-[11px]" :style="workspaceDraft() === 'other' ? theme().onPrimary : theme().text" text="Other"></span>
+                </div>
+              </div>
+              <div data-native="View" class="flex-row gap-[8px] items-center">
+                <span data-native="Text" class="text-[11px]" :style="theme().secondary" text="Quiet hours (HH:MM):"></span>
+                <TextInput :bordered="false" class="w-[78px] px-[8px] h-[26px] text-[11.5px] rounded-[7px]" :style="theme().field" placeholder="18:00" :value="quietStartDraft()" @input="quietStartDraft.set(readEventText($event))" />
+                <span data-native="Text" class="text-[11px]" :style="theme().secondary" text="to"></span>
+                <TextInput :bordered="false" class="w-[78px] px-[8px] h-[26px] text-[11.5px] rounded-[7px]" :style="theme().field" placeholder="08:00" :value="quietEndDraft()" @input="quietEndDraft.set(readEventText($event))" />
+              </div>
+              <TextInput :bordered="false" :multiline="true" class="px-[10px] py-[6px] h-[72px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Email signature (appended automatically to new emails &amp; replies)..." :value="sigDraft()" @input="sigDraft.set(readEventText($event))" />
+              <div data-native="View" class="flex-row justify-end gap-[6px]">
+                <div data-native="Pressable" class="px-[10px] py-[5px] rounded-[7px]" :style="theme().button" @click="editingSigAccountId.set('')">
+                  <span data-native="Text" class="text-[11px]" :style="theme().text" text="Cancel"></span>
+                </div>
+                <div data-native="Pressable" class="px-[10px] py-[5px] rounded-[7px]" :style="theme().primary" @click="commitAccountPrefs(acc.id)">
+                  <span data-native="Text" class="text-[11px] font-medium" :style="theme().onPrimary" text="Save Account"></span>
                 </div>
               </div>
             </div>
@@ -478,293 +726,305 @@ onMount(() => {
         </div>
 
         <div data-native="View" class="flex-col gap-[8px] p-[14px] rounded-[12px]" :style="theme().card">
-          <span
-            data-native="Text" class="font-semibold text-[13px]" :style="theme().text"
-            text="Add Account (IMAP / SMTP)"
-          ></span>
-          <TextInput
-            :bordered="false"
-            class="px-[10px] h-[28px] text-[12px] rounded-[8px]"
-            :style="theme().field"
-            placeholder="Email address (e.g. you@domain.com)"
-            :value="newEmail()"
-            @input="newEmail.set(readEventText($event))"
-          />
-          <TextInput
-            :bordered="false"
-            class="px-[10px] h-[28px] text-[12px] rounded-[8px]"
-            :style="theme().field"
-            placeholder="Label (optional, e.g. Work)"
-            :value="newLabel()"
-            @input="newLabel.set(readEventText($event))"
-          />
+          <span data-native="Text" class="font-semibold text-[13px]" :style="theme().text" text="Add Account (IMAP / SMTP)"></span>
+          <TextInput :bordered="false" class="px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Email address (e.g. you@domain.com)" :value="newEmail()" @input="newEmail.set(readEventText($event))" />
+          <TextInput :bordered="false" class="px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Label (optional, e.g. Work)" :value="newLabel()" @input="newLabel.set(readEventText($event))" />
           <div data-native="View" class="flex-row gap-[8px]">
-            <TextInput
-              :bordered="false"
-              class="flex-1 px-[10px] h-[28px] text-[12px] rounded-[8px]"
-              :style="theme().field"
-              placeholder="IMAP host (auto for Gmail/iCloud)"
-              :value="newImapHost()"
-              @input="newImapHost.set(readEventText($event))"
-            />
-            <TextInput
-              :bordered="false"
-              class="flex-1 px-[10px] h-[28px] text-[12px] rounded-[8px]"
-              :style="theme().field"
-              placeholder="SMTP host (auto for Gmail/iCloud)"
-              :value="newSmtpHost()"
-              @input="newSmtpHost.set(readEventText($event))"
-            />
+            <TextInput :bordered="false" class="flex-1 px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="IMAP host (auto for Gmail/iCloud)" :value="newImapHost()" @input="newImapHost.set(readEventText($event))" />
+            <TextInput :bordered="false" class="flex-1 px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="SMTP host (auto for Gmail/iCloud)" :value="newSmtpHost()" @input="newSmtpHost.set(readEventText($event))" />
           </div>
-          <TextInput
-            :bordered="false"
-            class="px-[10px] h-[28px] text-[12px] rounded-[8px]"
-            :style="theme().field"
-            placeholder="Password or App-Specific Password"
-            :value="newPassword()"
-            @input="newPassword.set(readEventText($event))"
-          />
+          <TextInput :bordered="false" class="px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Password or App-Specific Password" :value="newPassword()" @input="newPassword.set(readEventText($event))" />
           <div data-native="View" class="flex-row justify-end pt-[2px]">
-            <div
-              data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="theme().primary"
-              @click="submitNewAccount()"
-            >
-              <span
-                data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary"
-                :text="addingAccount() ? 'Connecting…' : 'Add &amp; Sync'"
-              ></span>
+            <div data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="theme().primary" @click="submitNewAccount()">
+              <span data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary" :text="addingAccount() ? 'Connecting...' : 'Add &amp; Sync'"></span>
             </div>
           </div>
         </div>
       </div>
 
-      <!-- General & Server Pane -->
-      <div :if="activePane() === 'general'" data-native="View" class="flex-col gap-[14px]">
-        <span
-          data-native="Text" class="font-semibold text-[16px]" :style="theme().text"
-          text="General &amp; Sync"
-        ></span>
+      <!-- Splits & Gatekeeper Pane -->
+      <div :if="activePane() === 'splits'" data-native="View" class="flex-col gap-[14px]">
+        <span data-native="Text" class="font-semibold text-[16px]" :style="theme().text" text="Smart Split Inbox &amp; Gatekeeper"></span>
+        <span :if="splitsNote()" data-native="Text" class="text-[12px]" :style="theme().good" :text="splitsNote()"></span>
+
+        <div data-native="View" class="flex-row items-center justify-between p-[14px] rounded-[12px]" :style="theme().card">
+          <div data-native="View" class="flex-col gap-[2px] flex-1 pr-[12px]">
+            <span data-native="Text" class="font-semibold text-[13px]" :style="theme().text" text="Gatekeeper (Screen First-Time Senders)"></span>
+            <span data-native="Text" class="text-[11.5px]" :style="theme().secondary" text="Known contacts pass straight through. Brand-new unknown senders wait in a top banner for 1-click Accept or Block."></span>
+          </div>
+          <div data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="gatekeeperEnabled() ? theme().primary : theme().button" @click="flipGatekeeper()">
+            <span data-native="Text" class="text-[12px] font-medium" :style="gatekeeperEnabled() ? theme().onPrimary : theme().text" :text="gatekeeperEnabled() ? 'Enabled' : 'Off'"></span>
+          </div>
+        </div>
+
+        <div data-native="View" class="flex-col gap-[8px] p-[14px] rounded-[12px]" :style="theme().card">
+          <span data-native="Text" class="font-semibold text-[13px]" :style="theme().text" text="Active Split Inbox Tabs"></span>
+          <div :for="sp in splits()" :key="sp.id" data-native="View" class="flex-row items-center justify-between py-[4px]">
+            <span data-native="Text" class="text-[12.5px]" :style="theme().text" :text="sp.name + (sp.kind === 'builtin' ? ' (Built-in)' : ' (Custom)')"></span>
+            <div :if="sp.kind === 'custom'" data-native="Pressable" class="px-[8px] py-[3px] rounded-[6px]" :style="theme().button" @click="removeSplit(sp.id)">
+              <span data-native="Text" class="text-[11px]" :style="theme().alert" text="Delete"></span>
+            </div>
+          </div>
+        </div>
+
+        <div data-native="View" class="flex-col gap-[8px] p-[14px] rounded-[12px]" :style="theme().card">
+          <span data-native="Text" class="font-semibold text-[13px]" :style="theme().text" text="Create Custom Split Tab"></span>
+          <TextInput :bordered="false" class="px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Split Name (e.g. Team, GitHub, Investors)" :value="newSplitName()" @input="newSplitName.set(readEventText($event))" />
+          <TextInput :bordered="false" class="px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Domains (comma-separated, e.g. stacksjs.com, github.com)" :value="newSplitDomains()" @input="newSplitDomains.set(readEventText($event))" />
+          <TextInput :bordered="false" class="px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Subject keywords (optional)" :value="newSplitKeywords()" @input="newSplitKeywords.set(readEventText($event))" />
+          <div data-native="View" class="flex-row items-center justify-between pt-[2px]">
+            <div data-native="Pressable" class="px-[10px] py-[5px] rounded-[7px]" :style="newSplitAutoArchive() ? theme().selected : theme().button" @click="newSplitAutoArchive.set(!newSplitAutoArchive())">
+              <span data-native="Text" class="text-[11.5px]" :style="theme().text" :text="newSplitAutoArchive() ? 'Auto-Archive: ON' : 'Auto-Archive: Off'"></span>
+            </div>
+            <div data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="theme().primary" @click="createSplit()">
+              <span data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary" text="Add Split"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Snippets Pane -->
+      <div :if="activePane() === 'snippets'" data-native="View" class="flex-col gap-[14px]">
+        <span data-native="Text" class="font-semibold text-[16px]" :style="theme().text" text="Snippets &amp; Templates (⌘;)"></span>
+        <span data-native="Text" class="text-[11.5px]" :style="theme().secondary" text="Supports dynamic variables: {first_name}, {full_name}, {email}, {company}, {my_name}, {today}, {tomorrow}."></span>
+        <span :if="snipNote()" data-native="Text" class="text-[12px]" :style="theme().good" :text="snipNote()"></span>
+
+        <div data-native="View" class="flex-col gap-[8px]">
+          <div :for="s in snippets()" :key="s.id" data-native="View" class="flex-col gap-[4px] p-[12px] rounded-[11px]" :style="theme().card">
+            <div data-native="View" class="flex-row items-center justify-between">
+              <span data-native="Text" class="font-semibold text-[12.5px]" :style="theme().text" :text="s.name + (s.shortcut ? '  ;' + s.shortcut : '')"></span>
+              <div data-native="Pressable" class="px-[8px] py-[3px] rounded-[6px]" :style="theme().button" @click="removeSnippetItem(s.id)">
+                <span data-native="Text" class="text-[11px]" :style="theme().alert" text="Delete"></span>
+              </div>
+            </div>
+            <span data-native="Text" class="text-[11.5px]" :numberOfLines="3" :style="theme().secondary" :text="s.body"></span>
+          </div>
+        </div>
+
+        <div data-native="View" class="flex-col gap-[8px] p-[14px] rounded-[12px]" :style="theme().card">
+          <span data-native="Text" class="font-semibold text-[13px]" :style="theme().text" text="New Snippet"></span>
+          <div data-native="View" class="flex-row gap-[8px]">
+            <TextInput :bordered="false" class="flex-1 px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Name (e.g. Investor Intro)" :value="snipName()" @input="snipName.set(readEventText($event))" />
+            <TextInput :bordered="false" class="w-[120px] px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Shortcut (e.g. intro)" :value="snipShortcut()" @input="snipShortcut.set(readEventText($event))" />
+          </div>
+          <TextInput :bordered="false" :multiline="true" class="px-[10px] py-[8px] h-[90px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Hi {first_name}, ..." :value="snipBody()" @input="snipBody.set(readEventText($event))" />
+          <div data-native="View" class="flex-row justify-end">
+            <div data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="theme().primary" @click="createSnippet()">
+              <span data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary" text="Save Snippet"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Rules Pane -->
+      <div :if="activePane() === 'rules'" data-native="View" class="flex-col gap-[14px]">
+        <span data-native="Text" class="font-semibold text-[16px]" :style="theme().text" text="Auto-Archive &amp; Routing Rules"></span>
+        <span :if="ruleNote()" data-native="Text" class="text-[12px]" :style="theme().good" :text="ruleNote()"></span>
+
+        <div data-native="View" class="flex-col gap-[8px]">
+          <div :for="r in rules()" :key="r.id" data-native="View" class="flex-row items-center justify-between p-[12px] rounded-[11px]" :style="theme().card">
+            <div data-native="View" class="flex-col gap-[2px]">
+              <span data-native="Text" class="font-semibold text-[12.5px]" :style="theme().text" :text="r.name"></span>
+              <span data-native="Text" class="text-[11px]" :style="theme().secondary" :text="[r.matchFrom ? ('from:' + r.matchFrom) : '', r.matchDomain ? ('domain:' + r.matchDomain) : '', r.matchSubject ? ('subject:' + r.matchSubject) : '', r.actionArchive ? '-> Archive' : '', r.actionMarkRead ? '-> Mark Read' : ''].filter(Boolean).join(' · ')"></span>
+            </div>
+            <div data-native="Pressable" class="px-[8px] py-[3px] rounded-[6px]" :style="theme().button" @click="removeRule(r.id)">
+              <span data-native="Text" class="text-[11px]" :style="theme().alert" text="Delete"></span>
+            </div>
+          </div>
+        </div>
+
+        <div data-native="View" class="flex-col gap-[8px] p-[14px] rounded-[12px]" :style="theme().card">
+          <span data-native="Text" class="font-semibold text-[13px]" :style="theme().text" text="Create Rule"></span>
+          <TextInput :bordered="false" class="px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Rule Name (optional)" :value="ruleName()" @input="ruleName.set(readEventText($event))" />
+          <div data-native="View" class="flex-row gap-[8px]">
+            <TextInput :bordered="false" class="flex-1 px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Match sender email" :value="ruleMatchFrom()" @input="ruleMatchFrom.set(readEventText($event))" />
+            <TextInput :bordered="false" class="flex-1 px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Match domain (e.g. stripe.com)" :value="ruleMatchDomain()" @input="ruleMatchDomain.set(readEventText($event))" />
+          </div>
+          <TextInput :bordered="false" class="px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Match subject contains" :value="ruleMatchSubject()" @input="ruleMatchSubject.set(readEventText($event))" />
+          <div data-native="View" class="flex-row items-center justify-between pt-[2px]">
+            <div data-native="View" class="flex-row gap-[6px]">
+              <div data-native="Pressable" class="px-[9px] py-[4px] rounded-[7px]" :style="ruleAutoArchive() ? theme().selected : theme().button" @click="ruleAutoArchive.set(!ruleAutoArchive())">
+                <span data-native="Text" class="text-[11px]" :style="theme().text" text="Auto-Archive"></span>
+              </div>
+              <div data-native="Pressable" class="px-[9px] py-[4px] rounded-[7px]" :style="ruleMarkRead() ? theme().selected : theme().button" @click="ruleMarkRead.set(!ruleMarkRead())">
+                <span data-native="Text" class="text-[11px]" :style="theme().text" text="Mark Read"></span>
+              </div>
+            </div>
+            <div data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="theme().primary" @click="createRule()">
+              <span data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary" text="Save Rule"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- AI & Privacy Pane -->
+      <div :if="activePane() === 'ai'" data-native="View" class="flex-col gap-[14px]">
+        <span data-native="Text" class="font-semibold text-[16px]" :style="theme().text" text="AI Engine (Local-First + BYO Key)"></span>
+        <span data-native="Text" class="text-[11.5px]" :style="theme().secondary" text="Powered by @stacksjs/ai. Run 100% locally via Ollama or LM Studio, or connect Anthropic, OpenAI, or AWS Bedrock."></span>
+        <span :if="aiNote()" data-native="Text" class="text-[12px]" :style="theme().good" :text="aiNote()"></span>
 
         <div data-native="View" class="flex-col gap-[10px] p-[14px] rounded-[12px]" :style="theme().card">
-          <span
-            data-native="Text" class="font-medium text-[12px]" :style="theme().secondary"
-            text="Background Sync Interval"
-          ></span>
+          <div data-native="View" class="flex-row items-center justify-between">
+            <span data-native="Text" class="font-medium text-[12.5px]" :style="theme().text" text="Provider"></span>
+            <div data-native="Pressable" class="px-[10px] py-[4px] rounded-[7px]" :style="theme().button" @click="runProbeLocalAi()">
+              <span data-native="Text" class="text-[11px]" :style="theme().link" text="Detect Local Ollama / MLX"></span>
+            </div>
+          </div>
+          <span :if="aiProbeStatus()" data-native="Text" class="text-[11px]" :style="theme().secondary" :text="aiProbeStatus()"></span>
+          <div data-native="View" class="flex-row flex-wrap gap-[6px]">
+            <div :for="p in AI_PROVIDERS" :key="p.value" data-native="Pressable" class="px-[10px] py-[5px] rounded-[8px]" :style="aiConfig().provider === p.value ? theme().primary : theme().button" @click="aiConfig.set({ ...aiConfig(), provider: p.value })">
+              <span data-native="Text" class="text-[11.5px]" :style="aiConfig().provider === p.value ? theme().onPrimary : theme().text" :text="p.label"></span>
+            </div>
+          </div>
+
+          <div :if="aiDetectedModels().length > 0" data-native="View" class="flex-row flex-wrap gap-[5px]">
+            <div :for="m in aiDetectedModels()" :key="m" data-native="Pressable" class="px-[8px] py-[3px] rounded-full" :style="aiConfig().model === m ? theme().selected : theme().button" @click="aiConfig.set({ ...aiConfig(), model: m })">
+              <span data-native="Text" class="text-[10.5px]" :style="theme().text" :text="m"></span>
+            </div>
+          </div>
+
+          <div data-native="View" class="flex-row gap-[8px]">
+            <TextInput :bordered="false" class="flex-1 px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Model (e.g. llama3.2, claude-3-5-haiku-latest, gpt-4o-mini)" :value="aiConfig().model" @input="aiConfig.set({ ...aiConfig(), model: readEventText($event) })" />
+            <TextInput :bordered="false" class="flex-1 px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Base URL (local Ollama/LM Studio)" :value="aiConfig().baseUrl || ''" @input="aiConfig.set({ ...aiConfig(), baseUrl: readEventText($event) })" />
+          </div>
+
+          <TextInput :bordered="false" class="px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" :placeholder="aiConfig().hasApiKey ? 'API key saved in Keychain (enter new key to replace)' : 'API Key (optional for local Ollama)'" :value="aiApiKeyDraft()" @input="aiApiKeyDraft.set(readEventText($event))" />
+
+          <TextInput :bordered="false" class="px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Writing voice style notes (optional, auto-learned from Sent if blank)" :value="aiConfig().voiceStyleNotes" @input="aiConfig.set({ ...aiConfig(), voiceStyleNotes: readEventText($event) })" />
+
+          <div data-native="View" class="flex-row flex-wrap gap-[6px]">
+            <div data-native="Pressable" class="px-[10px] py-[5px] rounded-[7px]" :style="aiConfig().autoSummarize ? theme().selected : theme().button" @click="aiConfig.set({ ...aiConfig(), autoSummarize: !aiConfig().autoSummarize })">
+              <span data-native="Text" class="text-[11px]" :style="theme().text" text="Thread Summaries"></span>
+            </div>
+            <div data-native="Pressable" class="px-[10px] py-[5px] rounded-[7px]" :style="aiConfig().instantReplies ? theme().selected : theme().button" @click="aiConfig.set({ ...aiConfig(), instantReplies: !aiConfig().instantReplies })">
+              <span data-native="Text" class="text-[11px]" :style="theme().text" text="Instant Reply Pills"></span>
+            </div>
+            <div data-native="Pressable" class="px-[10px] py-[5px] rounded-[7px]" :style="aiConfig().ghostComplete ? theme().selected : theme().button" @click="aiConfig.set({ ...aiConfig(), ghostComplete: !aiConfig().ghostComplete })">
+              <span data-native="Text" class="text-[11px]" :style="theme().text" text="Tab Ghost-Text"></span>
+            </div>
+          </div>
+
+          <div data-native="View" class="flex-row justify-end">
+            <div data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="theme().primary" @click="saveAiSettings()">
+              <span data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary" text="Save AI Settings"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- General & Diagnostics Pane -->
+      <div :if="activePane() === 'general'" data-native="View" class="flex-col gap-[14px]">
+        <span data-native="Text" class="font-semibold text-[16px]" :style="theme().text" text="General, Sync &amp; Diagnostics"></span>
+
+        <div data-native="View" class="flex-col gap-[10px] p-[14px] rounded-[12px]" :style="theme().card">
+          <span data-native="Text" class="font-medium text-[12px]" :style="theme().secondary" text="Background Sync Interval (IMAP IDLE pushes new mail in <1s automatically)"></span>
           <div data-native="View" class="flex-row flex-wrap gap-[8px]">
-            <div
-              :for="opt in SYNC_INTERVAL_OPTIONS"
-              :key="opt.value"
-              data-native="Pressable"
-              class="px-[11px] py-[6px] rounded-[8px]"
-              :style="syncIntervalSec() === opt.value ? theme().primary : theme().button"
-              @click="chooseSyncInterval(opt.value)"
-            >
-              <span
-                data-native="Text" class="text-[12px]" :style="syncIntervalSec() === opt.value ? theme().onPrimary : theme().text"
-                :text="opt.label"
-              ></span>
+            <div :for="opt in SYNC_INTERVAL_OPTIONS" :key="opt.value" data-native="Pressable" class="px-[11px] py-[6px] rounded-[8px]" :style="syncIntervalSec() === opt.value ? theme().primary : theme().button" @click="chooseSyncInterval(opt.value)">
+              <span data-native="Text" class="text-[12px]" :style="syncIntervalSec() === opt.value ? theme().onPrimary : theme().text" :text="opt.label"></span>
+            </div>
+          </div>
+
+          <span data-native="Text" class="font-medium text-[12px] pt-[4px]" :style="theme().secondary" text="Undo Send Countdown"></span>
+          <div data-native="View" class="flex-row flex-wrap gap-[8px]">
+            <div :for="sec in UNDO_SECONDS_OPTIONS" :key="sec" data-native="Pressable" class="px-[11px] py-[5px] rounded-[8px]" :style="undoSendSec() === sec ? theme().primary : theme().button" @click="chooseUndoSeconds(sec)">
+              <span data-native="Text" class="text-[12px]" :style="undoSendSec() === sec ? theme().onPrimary : theme().text" :text="sec + 's'"></span>
             </div>
           </div>
 
           <div data-native="View" class="flex-row items-center justify-between pt-[4px]">
-            <span
-              data-native="Text" class="text-[12.5px]" :style="theme().text"
-              text="Open Mail automatically at login"
-            ></span>
-            <div
-              data-native="Pressable" class="px-[11px] py-[5px] rounded-[8px]" :style="launchAtLogin() ? theme().primary : theme().button"
-              @click="toggleLoginItem()"
-            >
-              <span
-                data-native="Text" class="text-[12px]" :style="launchAtLogin() ? theme().onPrimary : theme().text"
-                :text="launchAtLogin() ? 'Enabled' : 'Disabled'"
-              ></span>
+            <span data-native="Text" class="text-[12.5px]" :style="theme().text" text="Open Mail automatically at login"></span>
+            <div data-native="Pressable" class="px-[11px] py-[5px] rounded-[8px]" :style="launchAtLogin() ? theme().primary : theme().button" @click="toggleLoginItem()">
+              <span data-native="Text" class="text-[12px]" :style="launchAtLogin() ? theme().onPrimary : theme().text" :text="launchAtLogin() ? 'Enabled' : 'Disabled'"></span>
             </div>
           </div>
         </div>
 
-        <div data-native="View" class="flex-col gap-[10px] p-[14px] rounded-[12px]" :style="theme().card">
-          <span
-            data-native="Text" class="font-semibold text-[13px]" :style="theme().text"
-            text="Hosted Mail Console"
-          ></span>
-          <span
-            data-native="Text" class="font-medium text-[12px]" :style="theme().secondary"
-            text="Mail app URL"
-          ></span>
-          <TextInput
-            :bordered="false"
-            class="px-[10px] h-[30px] text-[12.5px] rounded-[8px]"
-            :style="theme().field"
-            :value="originDraft()"
-            @input="originDraft.set(readEventText($event))"
-          />
-          <span
-            data-native="Text" class="font-medium text-[12px]" :style="theme().secondary"
-            text="Webmail origin (optional)"
-          ></span>
-          <TextInput
-            :bordered="false"
-            class="px-[10px] h-[30px] text-[12.5px] rounded-[8px]"
-            :style="theme().field"
-            :value="webmailDraft()"
-            @input="webmailDraft.set(readEventText($event))"
-          />
-          <div data-native="View" class="flex-row gap-[10px] items-center pt-[4px]">
-            <div
-              data-native="Pressable" class="px-[12px] py-[7px] rounded-[8px]" :style="theme().primary"
-              @click="saveEndpoints()"
-            >
-              <span
-                data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary"
-                text="Save"
-              ></span>
+        <div data-native="View" class="flex-col gap-[8px] p-[14px] rounded-[12px]" :style="theme().card">
+          <div data-native="View" class="flex-row items-center justify-between">
+            <span data-native="Text" class="font-semibold text-[13px]" :style="theme().text" text="Engine Diagnostics &amp; Speed Monitor"></span>
+            <div data-native="Pressable" class="px-[9px] py-[4px] rounded-[7px]" :style="theme().button" @click="reloadDiagnostics()">
+              <span data-native="Text" class="text-[11px]" :style="theme().text" text="Refresh"></span>
             </div>
-            <span
-              :if="saveNote()" data-native="Text" class="text-[12px]"
-              :style="theme().good" :text="saveNote()"
-            ></span>
+          </div>
+          <span data-native="Text" class="font-mono text-[11px]" :style="theme().secondary" :text="diagSummary() || 'Loading diagnostics...'"></span>
+        </div>
+
+        <div data-native="View" class="flex-col gap-[10px] p-[14px] rounded-[12px]" :style="theme().card">
+          <span data-native="Text" class="font-semibold text-[13px]" :style="theme().text" text="Hosted Mail Console"></span>
+          <TextInput :bordered="false" class="px-[10px] h-[30px] text-[12.5px] rounded-[8px]" :style="theme().field" :value="originDraft()" @input="originDraft.set(readEventText($event))" />
+          <TextInput :bordered="false" class="px-[10px] h-[30px] text-[12.5px] rounded-[8px]" :style="theme().field" placeholder="Webmail origin (optional)" :value="webmailDraft()" @input="webmailDraft.set(readEventText($event))" />
+          <div data-native="View" class="flex-row gap-[10px] items-center pt-[4px]">
+            <div data-native="Pressable" class="px-[12px] py-[7px] rounded-[8px]" :style="theme().primary" @click="saveEndpoints()">
+              <span data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary" text="Save"></span>
+            </div>
+            <span :if="saveNote()" data-native="Text" class="text-[12px]" :style="theme().good" :text="saveNote()"></span>
           </div>
         </div>
       </div>
 
-      <!-- Interface Pane -->
+      <!-- Interface & Density Pane -->
       <div :if="activePane() === 'interface'" data-native="View" class="flex-col gap-[14px]">
-        <span
-          data-native="Text" class="font-semibold text-[16px]" :style="theme().text"
-          text="Interface &amp; Toolbar"
-        ></span>
+        <span data-native="Text" class="font-semibold text-[16px]" :style="theme().text" text="Interface, Density &amp; Toolbar"></span>
 
         <div data-native="View" class="flex-col gap-[10px] p-[14px] rounded-[12px]" :style="theme().card">
-          <span
-            data-native="Text" class="font-medium text-[12px]" :style="theme().secondary"
-            text="Interface style"
-          ></span>
+          <span data-native="Text" class="font-medium text-[12px]" :style="theme().secondary" text="Message List Density"></span>
           <div data-native="View" class="flex-row flex-wrap gap-[8px]">
-            <div
-              :for="opt in STYLE_OPTIONS"
-              :key="opt.value"
-              data-native="Pressable"
-              class="px-[12px] py-[6px] rounded-[8px]"
-              :style="prefs().style === opt.value ? theme().primary : theme().button"
-              @click="updateInterface({ style: opt.value })"
-            >
-              <span
-                data-native="Text" class="text-[12px]" :style="prefs().style === opt.value ? theme().onPrimary : theme().text"
-                :text="opt.label"
-              ></span>
+            <div :for="opt in DENSITY_OPTIONS" :key="opt.value" data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="density() === opt.value ? theme().primary : theme().button" @click="chooseDensity(opt.value)">
+              <span data-native="Text" class="text-[12px]" :style="density() === opt.value ? theme().onPrimary : theme().text" :text="opt.label"></span>
             </div>
           </div>
 
-          <span
-            data-native="Text" class="font-medium text-[12px]" :style="theme().secondary"
-            text="Pane material"
-          ></span>
-          <div data-native="View" class="flex-row flex-wrap gap-[8px]">
-            <div
-              :for="opt in PANE_OPTIONS"
-              :key="opt.value"
-              data-native="Pressable"
-              class="px-[12px] py-[6px] rounded-[8px]"
-              :style="prefs().paneMaterial === opt.value ? theme().primary : theme().button"
-              @click="updateInterface({ paneMaterial: opt.value })"
-            >
-              <span
-                data-native="Text" class="text-[12px]" :style="prefs().paneMaterial === opt.value ? theme().onPrimary : theme().text"
-                :text="opt.label"
-              ></span>
+          <div data-native="View" class="flex-row items-center justify-between pt-[4px]">
+            <span data-native="Text" class="text-[12.5px]" :style="theme().text" text="Group conversations into threaded rows"></span>
+            <div data-native="Pressable" class="px-[11px] py-[5px] rounded-[8px]" :style="!flatThreads() ? theme().primary : theme().button" @click="toggleFlatThreads()">
+              <span data-native="Text" class="text-[12px]" :style="!flatThreads() ? theme().onPrimary : theme().text" :text="!flatThreads() ? 'Threaded' : 'Flat'"></span>
             </div>
           </div>
 
-          <span
-            data-native="Text" class="font-medium text-[12px]" :style="theme().secondary"
-            text="Toolbar position"
-          ></span>
+          <span data-native="Text" class="font-medium text-[12px] pt-[4px]" :style="theme().secondary" text="Interface style"></span>
           <div data-native="View" class="flex-row flex-wrap gap-[8px]">
-            <div
-              :for="opt in LAYOUT_OPTIONS"
-              :key="opt.value"
-              data-native="Pressable"
-              class="px-[12px] py-[6px] rounded-[8px]"
-              :style="prefs().layout === opt.value ? theme().primary : theme().button"
-              @click="updateInterface({ layout: opt.value })"
-            >
-              <span
-                data-native="Text" class="text-[12px]" :style="prefs().layout === opt.value ? theme().onPrimary : theme().text"
-                :text="opt.label"
-              ></span>
+            <div :for="opt in STYLE_OPTIONS" :key="opt.value" data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="prefs().style === opt.value ? theme().primary : theme().button" @click="updateInterface({ style: opt.value })">
+              <span data-native="Text" class="text-[12px]" :style="prefs().style === opt.value ? theme().onPrimary : theme().text" :text="opt.label"></span>
             </div>
           </div>
 
-          <span
-            data-native="Text" class="font-medium text-[12px]" :style="theme().secondary"
-            text="Toolbar behavior"
-          ></span>
+          <span data-native="Text" class="font-medium text-[12px]" :style="theme().secondary" text="Pane material"></span>
           <div data-native="View" class="flex-row flex-wrap gap-[8px]">
-            <div
-              :for="opt in BEHAVIOR_OPTIONS"
-              :key="opt.value"
-              data-native="Pressable"
-              class="px-[12px] py-[6px] rounded-[8px]"
-              :style="prefs().behavior === opt.value ? theme().primary : theme().button"
-              @click="updateInterface({ behavior: opt.value })"
-            >
-              <span
-                data-native="Text" class="text-[12px]" :style="prefs().behavior === opt.value ? theme().onPrimary : theme().text"
-                :text="opt.label"
-              ></span>
+            <div :for="opt in PANE_OPTIONS" :key="opt.value" data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="prefs().paneMaterial === opt.value ? theme().primary : theme().button" @click="updateInterface({ paneMaterial: opt.value })">
+              <span data-native="Text" class="text-[12px]" :style="prefs().paneMaterial === opt.value ? theme().onPrimary : theme().text" :text="opt.label"></span>
             </div>
           </div>
 
-          <span
-            data-native="Text" class="font-medium text-[12px]" :style="theme().secondary"
-            text="Tab icon coloring"
-          ></span>
+          <span data-native="Text" class="font-medium text-[12px]" :style="theme().secondary" text="Toolbar position"></span>
           <div data-native="View" class="flex-row flex-wrap gap-[8px]">
-            <div
-              :for="opt in ICON_COLOR_OPTIONS"
-              :key="opt.value"
-              data-native="Pressable"
-              class="px-[12px] py-[6px] rounded-[8px]"
-              :style="prefs().iconColor === opt.value ? theme().primary : theme().button"
-              @click="updateInterface({ iconColor: opt.value })"
-            >
-              <span
-                data-native="Text" class="text-[12px]" :style="prefs().iconColor === opt.value ? theme().onPrimary : theme().text"
-                :text="opt.label"
-              ></span>
+            <div :for="opt in LAYOUT_OPTIONS" :key="opt.value" data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="prefs().layout === opt.value ? theme().primary : theme().button" @click="updateInterface({ layout: opt.value })">
+              <span data-native="Text" class="text-[12px]" :style="prefs().layout === opt.value ? theme().onPrimary : theme().text" :text="opt.label"></span>
+            </div>
+          </div>
+
+          <span data-native="Text" class="font-medium text-[12px]" :style="theme().secondary" text="Toolbar behavior"></span>
+          <div data-native="View" class="flex-row flex-wrap gap-[8px]">
+            <div :for="opt in BEHAVIOR_OPTIONS" :key="opt.value" data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="prefs().behavior === opt.value ? theme().primary : theme().button" @click="updateInterface({ behavior: opt.value })">
+              <span data-native="Text" class="text-[12px]" :style="prefs().behavior === opt.value ? theme().onPrimary : theme().text" :text="opt.label"></span>
+            </div>
+          </div>
+
+          <span data-native="Text" class="font-medium text-[12px]" :style="theme().secondary" text="Tab icon coloring"></span>
+          <div data-native="View" class="flex-row flex-wrap gap-[8px]">
+            <div :for="opt in ICON_COLOR_OPTIONS" :key="opt.value" data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="prefs().iconColor === opt.value ? theme().primary : theme().button" @click="updateInterface({ iconColor: opt.value })">
+              <span data-native="Text" class="text-[12px]" :style="prefs().iconColor === opt.value ? theme().onPrimary : theme().text" :text="opt.label"></span>
             </div>
           </div>
 
           <div data-native="View" class="flex-row flex-wrap gap-[8px] pt-[4px]">
-            <div
-              data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="tintWindow() ? theme().primary : theme().button"
-              @click="toggleTint()"
-            >
-              <span
-                data-native="Text" class="text-[12px]" :style="tintWindow() ? theme().onPrimary : theme().text"
-                text="Tint window with theme"
-              ></span>
+            <div data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="tintWindow() ? theme().primary : theme().button" @click="toggleTint()">
+              <span data-native="Text" class="text-[12px]" :style="tintWindow() ? theme().onPrimary : theme().text" text="Tint window with theme"></span>
             </div>
-            <div
-              data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="compactSidebar() ? theme().primary : theme().button"
-              @click="toggleCompact()"
-            >
-              <span
-                data-native="Text" class="text-[12px]" :style="compactSidebar() ? theme().onPrimary : theme().text"
-                text="Compact sidebar"
-              ></span>
+            <div data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="compactSidebar() ? theme().primary : theme().button" @click="toggleCompact()">
+              <span data-native="Text" class="text-[12px]" :style="compactSidebar() ? theme().onPrimary : theme().text" text="Compact sidebar"></span>
             </div>
-            <div
-              data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="shortcutHintMode() !== 'never' ? theme().primary : theme().button"
-              @click="toggleHints()"
-            >
-              <span
-                data-native="Text"
-                class="text-[12px]"
-                :style="shortcutHintMode() !== 'never' ? theme().onPrimary : theme().text"
-                :text="'Shortcuts: ' + shortcutHintMode()"
-              ></span>
+            <div data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="shortcutHintMode() !== 'never' ? theme().primary : theme().button" @click="toggleHints()">
+              <span data-native="Text" class="text-[12px]" :style="shortcutHintMode() !== 'never' ? theme().onPrimary : theme().text" :text="'Shortcuts: ' + shortcutHintMode()"></span>
             </div>
           </div>
         </div>
@@ -772,96 +1032,39 @@ onMount(() => {
 
       <!-- Themes Pane -->
       <div :if="activePane() === 'themes'" data-native="View" class="flex-col gap-[14px]">
-        <span
-          data-native="Text" class="font-semibold text-[16px]" :style="theme().text"
-          text="Appearance &amp; 41 Rex Themes"
-        ></span>
+        <span data-native="Text" class="font-semibold text-[16px]" :style="theme().text" text="Appearance &amp; 41 Rex Themes"></span>
 
         <div data-native="View" class="flex-row gap-[8px]">
-          <div
-            data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="appearanceMode() === 'system' ? theme().primary : theme().button"
-            @click="chooseAppearance('system')"
-          >
-            <span
-              data-native="Text" class="text-[12px]" :style="appearanceMode() === 'system' ? theme().onPrimary : theme().text"
-              text="Auto"
-            ></span>
+          <div data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="appearanceMode() === 'system' ? theme().primary : theme().button" @click="chooseAppearance('system')">
+            <span data-native="Text" class="text-[12px]" :style="appearanceMode() === 'system' ? theme().onPrimary : theme().text" text="Auto"></span>
           </div>
-          <div
-            data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="appearanceMode() === 'light' ? theme().primary : theme().button"
-            @click="chooseAppearance('light')"
-          >
-            <span
-              data-native="Text" class="text-[12px]" :style="appearanceMode() === 'light' ? theme().onPrimary : theme().text"
-              text="Light"
-            ></span>
+          <div data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="appearanceMode() === 'light' ? theme().primary : theme().button" @click="chooseAppearance('light')">
+            <span data-native="Text" class="text-[12px]" :style="appearanceMode() === 'light' ? theme().onPrimary : theme().text" text="Light"></span>
           </div>
-          <div
-            data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="appearanceMode() === 'dark' ? theme().primary : theme().button"
-            @click="chooseAppearance('dark')"
-          >
-            <span
-              data-native="Text" class="text-[12px]" :style="appearanceMode() === 'dark' ? theme().onPrimary : theme().text"
-              text="Dark"
-            ></span>
+          <div data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="appearanceMode() === 'dark' ? theme().primary : theme().button" @click="chooseAppearance('dark')">
+            <span data-native="Text" class="text-[12px]" :style="appearanceMode() === 'dark' ? theme().onPrimary : theme().text" text="Dark"></span>
           </div>
         </div>
 
         <div data-native="View" class="flex-row flex-wrap gap-[8px]">
-          <div
-            :for="opt in sidebarIconModeOptions"
-            :key="opt.value"
-            data-native="Pressable"
-            class="px-[10px] py-[5px] rounded-[8px]"
-            :style="iconMode() === opt.value ? theme().primary : theme().button"
-            @click="pickIconMode(opt.value)"
-          >
-            <span
-              data-native="Text" class="text-[11px]" :style="iconMode() === opt.value ? theme().onPrimary : theme().text"
-              :text="opt.label"
-            ></span>
+          <div :for="opt in sidebarIconModeOptions" :key="opt.value" data-native="Pressable" class="px-[10px] py-[5px] rounded-[8px]" :style="iconMode() === opt.value ? theme().primary : theme().button" @click="pickIconMode(opt.value)">
+            <span data-native="Text" class="text-[11px]" :style="iconMode() === opt.value ? theme().onPrimary : theme().text" :text="opt.label"></span>
           </div>
         </div>
 
-        <span
-          data-native="Text" class="font-semibold text-[13px]" :style="theme().secondary"
-          text="Light Themes (14)"
-        ></span>
+        <span data-native="Text" class="font-semibold text-[13px]" :style="theme().secondary" text="Light Themes (14)"></span>
         <div data-native="View" class="flex-row flex-wrap gap-[8px]">
-          <div
-            :for="sw in lightSwatches"
-            :key="sw.id"
-            data-native="Pressable"
-            class="flex-row gap-[7px] items-center px-[10px] py-[8px] rounded-[8px]"
-            :style="lightId() === sw.id ? theme().selected : theme().card"
-            @click="pickTheme('light', sw.id)"
-          >
+          <div :for="sw in lightSwatches" :key="sw.id" data-native="Pressable" class="flex-row gap-[7px] items-center px-[10px] py-[8px] rounded-[8px]" :style="lightId() === sw.id ? theme().selected : theme().card" @click="pickTheme('light', sw.id)">
             <div data-native="View" class="h-[10px] w-[10px] rounded-full" :style="{ backgroundColor: sw.accent }"></div>
-            <span
-              data-native="Text" class="text-[12px]" :style="theme().text"
-              :text="sw.name"
-            ></span>
+            <span data-native="Text" class="text-[12px]" :style="theme().text" :text="sw.name"></span>
           </div>
         </div>
 
-        <span
-          data-native="Text" class="font-semibold text-[13px]" :style="theme().secondary"
-          text="Dark Themes (27)"
-        ></span>
+        <span data-native="Text" class="font-semibold text-[13px]" :style="theme().secondary" text="Dark Themes (27)"></span>
         <div data-native="View" class="flex-row flex-wrap gap-[8px]">
-          <div
-            :for="sw in darkSwatches"
-            :key="sw.id"
-            data-native="Pressable"
-            class="flex-row gap-[7px] items-center px-[10px] py-[8px] rounded-[8px]"
-            :style="darkId() === sw.id ? theme().selected : theme().card"
-            @click="pickTheme('dark', sw.id)"
-          >
+          <div :for="sw in darkSwatches" :key="sw.id" data-native="Pressable" class="flex-row gap-[7px] items-center px-[10px] py-[8px] rounded-[8px]" :style="darkId() === sw.id ? theme().selected : theme().card" @click="pickTheme('dark', sw.id)">
             <div data-native="View" class="h-[10px] w-[10px] rounded-full" :style="{ backgroundColor: sw.accent }"></div>
-            <span
-              data-native="Text" class="text-[12px]" :style="theme().text"
-              :text="sw.name"
-            ></span>
+            <span data-native="Text" class="text-[12px]" :style="theme().text" :text="sw.name"></span>
           </div>
         </div>
       </div>

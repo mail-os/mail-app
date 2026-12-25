@@ -1,8 +1,10 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { deleteSecret, readSecret, saveSecret } from './keychain'
 
 export type MailProvider = 'gmail' | 'icloud' | 'fastmail' | 'outlook' | 'yahoo' | 'custom'
+export type AccountWorkspace = 'work' | 'personal' | 'other'
 
 export interface MailAccountConfig {
   id: string
@@ -309,6 +311,7 @@ export function loadDiscoveredAccounts(options: {
             const imapHost = String(item.imapHost || preset?.imapHost || '').trim() || undefined
             const smtpHost = String(item.smtpHost || preset?.smtpHost || '').trim() || undefined
             const smtpPort = smtpHost ? parsePort(String(item.smtpPort ?? ''), preset?.smtpPort ?? 465) : undefined
+            const storedPass = readSecret(id, String(item.passwordSealed || item.password || ''))
             discovered.push({
               id,
               prefix: id.toUpperCase(),
@@ -316,7 +319,7 @@ export function loadDiscoveredAccounts(options: {
               name: String(item.name || item.label || item.email),
               email: String(item.email).trim(),
               username: String(item.username || item.email).trim(),
-              password: normalizeAppPassword(provider, String(item.password || '')),
+              password: normalizeAppPassword(provider, storedPass),
               provider,
               imapHost,
               imapPort: imapHost ? parsePort(String(item.imapPort ?? ''), preset?.imapPort ?? 993) : undefined,
@@ -376,6 +379,8 @@ export function saveLocalAccount(dataDir: string, input: {
   const smtpPort = smtpHost ? (input.smtpPort || preset?.smtpPort || 465) : undefined
   const smtpSecure = typeof input.smtpSecure === 'boolean' ? input.smtpSecure : (preset ? preset.smtpSecure : smtpPort === 465)
 
+  const normalizedPassword = normalizeAppPassword(provider, input.password)
+  const storedSecret = saveSecret(id, normalizedPassword)
   const record: MailAccountConfig = {
     id,
     prefix: id.toUpperCase(),
@@ -383,7 +388,7 @@ export function saveLocalAccount(dataDir: string, input: {
     name: (input.name || input.label || email).trim(),
     email,
     username: (input.username || email).trim(),
-    password: normalizeAppPassword(provider, input.password),
+    password: normalizedPassword,
     provider,
     imapHost,
     imapPort,
@@ -396,8 +401,15 @@ export function saveLocalAccount(dataDir: string, input: {
     source: 'local',
   }
 
+  // Never persist raw plaintext passwords to disk; keep in macOS Keychain or AAD-sealed ciphertext.
+  const diskRecord = {
+    ...record,
+    password: '',
+    ...(storedSecret.sealed ? { passwordSealed: storedSecret.sealed } : {}),
+    secretStorage: storedSecret.storage,
+  }
   const next: unknown[] = existing.filter(item => String(item.id) !== id)
-  next.push(record)
+  next.push(diskRecord)
   writeFileSync(localPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
   try {
     chmodSync(localPath, 0o600)
@@ -417,6 +429,7 @@ export function removeLocalAccount(dataDir: string, id: string): boolean {
     const next = parsed.filter((item: any) => String(item?.id) !== id)
     if (next.length === parsed.length)
       return false
+    deleteSecret(id)
     writeFileSync(localPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
     return true
   }

@@ -1,0 +1,354 @@
+import { containsPdfActiveContent, containsPolyglotScript, containsRawSecret, detectBinaryMagic } from '@stacksjs/security'
+import { htmlToReadableText } from './mime'
+
+export type NativeContentBlock =
+  | { type: 'heading', level: 1 | 2 | 3, text: string }
+  | { type: 'paragraph', text: string }
+  | { type: 'list', items: string[] }
+  | { type: 'quote', text: string }
+  | { type: 'cta', label: string, url: string }
+  | { type: 'code', text: string }
+  | { type: 'table', rows: Array<{ key: string, value: string }> }
+  | { type: 'image', url: string, alt: string }
+
+export interface PackageTrackingMatch {
+  carrier: 'UPS' | 'FedEx' | 'USPS' | 'DHL'
+  code: string
+  url: string
+}
+
+export interface ParsedRichBody {
+  blocks: NativeContentBlock[]
+  quotedText: string
+  trackersBlocked: string[]
+  otpCode: string | null
+  tracking: PackageTrackingMatch | null
+}
+
+const KNOWN_TRACKER_PATTERNS: ReadonlyArray<{ name: string, re: RegExp }> = [
+  { name: 'Superhuman Read Receipt', re: /r\.superhuman\.com|superhuman\.com\/.*\/pixel/i },
+  { name: 'HubSpot Open Tracker', re: /t\.sidekickopen|track\.hubspot|hubspotlinks\.com\/.*\/o\//i },
+  { name: 'Mailtrack Pixel', re: /mailtrack\.io\/trace/i },
+  { name: 'Mixmax Tracker', re: /email\.mixmax\.com\/api\/track/i },
+  { name: 'Mailchimp Open Pixel', re: /list-manage\.com\/track\/open\.php/i },
+  { name: 'SendGrid Open Pixel', re: /sendgrid\.net\/wf\/open/i },
+  { name: 'Postmark Open Pixel', re: /pstmrk\.it\/open/i },
+  { name: 'Salesloft / Outreach', re: /salesloft\.com\/.*\/open|outrch\.com\/.*\/open/i },
+  { name: 'Google Analytics Beacon', re: /google-analytics\.com\/collect/i },
+  { name: 'Yesware Tracker', re: /t\.yesware\.com/i },
+]
+
+const SECRET_EXTRA_RULES: ReadonlyArray<{ label: string, re: RegExp }> = [
+  { label: 'OpenAI/Anthropic API Key', re: /\bsk-(?:proj-|ant-[a-z0-9-]+-)?[A-Za-z0-9_-]{20,}\b/ },
+  { label: 'GitHub Token', re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{24,}\b|\bgithub_pat_[A-Za-z0-9_]{30,}\b/ },
+  { label: 'AWS Access Key', re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
+  { label: 'Slack Token', re: /\bxox[baprs]-[0-9A-Za-z-]{16,}\b/ },
+  { label: 'Google API Key', re: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+  { label: 'Private Key Block', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
+]
+
+export function scanOutgoingTextForSecrets(text: string): string[] {
+  const found: string[] = []
+  if (containsRawSecret(text))
+    found.push('API Secret / Bearer Token')
+  for (const rule of SECRET_EXTRA_RULES) {
+    if (rule.re.test(text) && !found.includes(rule.label))
+      found.push(rule.label)
+  }
+  return found
+}
+
+export function checkForgottenAttachment(text: string, attachmentCount: number): boolean {
+  if (attachmentCount > 0)
+    return false
+  // Ignore quoted lines when checking for forgotten attachments
+  const ownLines = text
+    .split(/\r?\n/)
+    .filter(line => !line.trim().startsWith('>'))
+    .join('\n')
+  return /\b(?:i(?:'ve| have)?\s+attached|please\s+find\s+attached|see\s+attached|attached\s+(?:is|are|herewith|file|pdf|doc|invoice|report|screenshot)|in\s+the\s+attachment)\b/i.test(ownLines)
+}
+
+export function inspectAttachmentSafety(filename: string, bytes: Uint8Array): {
+  safe: boolean
+  warning?: string
+  detectedType: string
+} {
+  const detectedType = detectBinaryMagic(bytes)
+  const ext = filename.toLowerCase().slice(filename.lastIndexOf('.'))
+  if (containsPolyglotScript(bytes) && (ext === '.jpg' || ext === '.jpeg' || ext === '.png' || ext === '.webp' || ext === '.pdf')) {
+    return {
+      safe: false,
+      detectedType,
+      warning: `Embedded HTML/script detected inside ${filename} (possible polyglot spoof).`,
+    }
+  }
+  if (ext === '.pdf' && containsPdfActiveContent(bytes)) {
+    return {
+      safe: false,
+      detectedType,
+      warning: `${filename} contains active PDF JavaScript/OpenAction triggers.`,
+    }
+  }
+  if ((ext === '.pdf' && detectedType !== 'pdf' && detectedType !== 'unknown')
+    || ((ext === '.png' || ext === '.jpg' || ext === '.jpeg') && detectedType === 'zip')) {
+    return {
+      safe: false,
+      detectedType,
+      warning: `File extension (${ext}) does not match actual binary header (${detectedType}).`,
+    }
+  }
+  return { safe: true, detectedType }
+}
+
+export function detectTrackingPixels(html: string): { trackers: string[], safeImages: Array<{ url: string, alt: string }> } {
+  const trackers: string[] = []
+  const safeImages: Array<{ url: string, alt: string }> = []
+  if (!html)
+    return { trackers, safeImages }
+
+  const seenTrackers = new Set<string>()
+  const seenImgs = new Set<string>()
+  const imgRe = /<img\b([^>]*)>/gi
+  let match: RegExpExecArray | null = imgRe.exec(html)
+  while (match !== null) {
+    const attrs = match[1] || ''
+    const srcMatch = attrs.match(/\bsrc=["'](https?:\/\/[^"']+)["']/i)
+    if (srcMatch) {
+      const url = srcMatch[1]!
+      const altMatch = attrs.match(/\balt=["']([^"']*)["']/i)
+      const alt = (altMatch?.[1] || '').trim()
+      const widthMatch = attrs.match(/\bwidth=["']?(\d+)/i)
+      const heightMatch = attrs.match(/\bheight=["']?(\d+)/i)
+      const w = widthMatch ? Number(widthMatch[1]) : null
+      const h = heightMatch ? Number(heightMatch[1]) : null
+      const hiddenStyle = /display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0\b/i.test(attrs)
+
+      let trackerName: string | null = null
+      for (const p of KNOWN_TRACKER_PATTERNS) {
+        if (p.re.test(url)) {
+          trackerName = p.name
+          break
+        }
+      }
+      if (!trackerName && ((w !== null && w <= 2 && h !== null && h <= 2) || hiddenStyle || /\/(?:open|pixel|beacon|track)\.(?:gif|png)/i.test(url))) {
+        try {
+          trackerName = `1x1 pixel (${new URL(url).hostname})`
+        }
+        catch {
+          trackerName = '1x1 tracking pixel'
+        }
+      }
+
+      if (trackerName) {
+        if (!seenTrackers.has(trackerName)) {
+          seenTrackers.add(trackerName)
+          trackers.push(trackerName)
+        }
+      }
+      else if (!seenImgs.has(url) && safeImages.length < 4) {
+        seenImgs.add(url)
+        safeImages.push({ url, alt: alt || 'Inline image' })
+      }
+    }
+    match = imgRe.exec(html)
+  }
+
+  return { trackers, safeImages }
+}
+
+export function extractOtpCode(subject: string, text: string): string | null {
+  const combined = `${subject}\n${text.slice(0, 1400)}`
+  if (!/\b(?:code|otp|verify|verification|passcode|login|sign[- ]?in|2fa|two[- ]?factor|authenticate|confirm)\b/i.test(combined))
+    return null
+
+  const explicit = combined.match(/(?:code|otp|passcode|pin|verification(?:\s+code)?)\s*(?:is|:|#)?\s*[*`"\[]*\s*(\d{6,8}|\d{3}[-\s]\d{3})\b/i)
+  if (explicit?.[1])
+    return explicit[1].replace(/[-\s]/g, '')
+
+  const standaloneLine = text.slice(0, 900).match(/^\s*(\d{6})\s*$/m)
+  if (standaloneLine?.[1])
+    return standaloneLine[1]
+
+  return null
+}
+
+export function extractPackageTracking(text: string): PackageTrackingMatch | null {
+  const sample = text.slice(0, 3000)
+  const ups = sample.match(/\b(1Z[0-9A-Z]{16})\b/)
+  if (ups?.[1])
+    return { carrier: 'UPS', code: ups[1], url: `https://www.ups.com/track?tracknum=${ups[1]}` }
+
+  if (/\b(?:usps|postal\s+service|tracking)\b/i.test(sample)) {
+    const usps = sample.match(/\b(9[234]\d{20,24})\b/)
+    if (usps?.[1])
+      return { carrier: 'USPS', code: usps[1], url: `https://tools.usps.com/go/TrackConfirmAction?tLabels=${usps[1]}` }
+  }
+  if (/\bfedex\b/i.test(sample)) {
+    const fedex = sample.match(/\b(\d{12}|\d{15}|\d{20})\b/)
+    if (fedex?.[1])
+      return { carrier: 'FedEx', code: fedex[1], url: `https://www.fedex.com/fedextrack/?trknbr=${fedex[1]}` }
+  }
+  if (/\bdhl\b/i.test(sample)) {
+    const dhl = sample.match(/\b(\d{10})\b/)
+    if (dhl?.[1])
+      return { carrier: 'DHL', code: dhl[1], url: `https://www.dhl.com/en/express/tracking.html?AWB=${dhl[1]}` }
+  }
+  return null
+}
+
+export function splitQuotedReply(text: string): { mainText: string, quotedText: string } {
+  if (!text)
+    return { mainText: '', quotedText: '' }
+  const lines = text.split(/\r?\n/)
+  const markers = [
+    /^On .+ wrote:\s*$/i,
+    /^-{3,}\s*(?:Original Message|Forwarded message)\s*-{3,}$/i,
+    /^From:\s+.+$/i,
+    /^_{8,}$/,
+  ]
+
+  let splitIdx = -1
+  for (let i = 1; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim()
+    if (markers.some(re => re.test(trimmed))) {
+      // Ensure `From:` only triggers when followed by Sent:/Date:/To:
+      if (/^From:/i.test(trimmed)) {
+        const nextChunk = lines.slice(i + 1, i + 4).join('\n')
+        if (!/(?:Sent|Date|To|Subject):/i.test(nextChunk))
+          continue
+      }
+      splitIdx = i
+      break
+    }
+  }
+
+  // Fallback: trailing contiguous block of `> ` quoted lines
+  if (splitIdx < 0) {
+    let trailingQuoteStart = -1
+    for (let i = lines.length - 1; i >= 1; i--) {
+      const t = lines[i]!.trim()
+      if (t.startsWith('>') || t === '')
+        trailingQuoteStart = i
+      else
+        break
+    }
+    if (trailingQuoteStart > 0 && lines.slice(trailingQuoteStart).filter(l => l.trim().startsWith('>')).length >= 2)
+      splitIdx = trailingQuoteStart
+  }
+
+  if (splitIdx < 0)
+    return { mainText: text.trim(), quotedText: '' }
+
+  const mainText = lines.slice(0, splitIdx).join('\n').trim()
+  const quotedText = lines.slice(splitIdx).join('\n').trim()
+  return mainText.length > 0 ? { mainText, quotedText } : { mainText: text.trim(), quotedText: '' }
+}
+
+function extractPrimaryCtas(html: string): Array<{ label: string, url: string }> {
+  const ctas: Array<{ label: string, url: string }> = []
+  if (!html)
+    return ctas
+  const seen = new Set<string>()
+  const btnRe = /<a\b[^>]*href=["'](https?:\/\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi
+  const ctaVerbRe = /^(?:verify|confirm|accept|open|view|review|sign\s+in|log\s+in|reset\s+password|join\s+meeting|track|download|pay|approve|reply|read\s+more|get\s+started|activate)\b/i
+  let match: RegExpExecArray | null = btnRe.exec(html)
+  while (match !== null && ctas.length < 3) {
+    const url = match[1]!
+    const label = match[2]!.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()
+    if (label && label.length >= 3 && label.length <= 36 && ctaVerbRe.test(label) && !seen.has(url)) {
+      seen.add(url)
+      ctas.push({ label, url })
+    }
+    match = btnRe.exec(html)
+  }
+  return ctas
+}
+
+export function buildRichNativeBody(input: {
+  subject: string
+  text: string
+  html?: string
+}): ParsedRichBody {
+  const html = input.html || ''
+  const { trackers, safeImages } = detectTrackingPixels(html)
+  const rawText = input.text?.trim() || htmlToReadableText(html)
+  const { mainText, quotedText } = splitQuotedReply(rawText)
+  const otpCode = extractOtpCode(input.subject, rawText)
+  const tracking = extractPackageTracking(rawText)
+
+  const blocks: NativeContentBlock[] = []
+  const paragraphs = mainText.split(/\n{2,}/).map(p => p.trim()).filter(Boolean)
+
+  for (const para of paragraphs.slice(0, 40)) {
+    const lines = para.split('\n').map(l => l.trim()).filter(Boolean)
+    if (lines.length === 0)
+      continue
+
+    // Bullet list block
+    if (lines.length >= 2 && lines.every(l => /^[-*•]\s+/.test(l) || /^\d+\.\s+/.test(l))) {
+      blocks.push({
+        type: 'list',
+        items: lines.map(l => l.replace(/^(?:[-*•]|\d+\.)\s+/, '').trim()),
+      })
+      continue
+    }
+
+    // Inline quote block
+    if (lines.every(l => l.startsWith('>'))) {
+      blocks.push({
+        type: 'quote',
+        text: lines.map(l => l.replace(/^>\s?/, '')).join('\n'),
+      })
+      continue
+    }
+
+    // Key-value table block (receipts/notifications like "Order #: 1234\nTotal: $49.00")
+    if (lines.length >= 2 && lines.length <= 8 && lines.every(l => /^[A-Za-z][A-Za-z0-9 #/&-]{1,24}:\s+.+/.test(l))) {
+      blocks.push({
+        type: 'table',
+        rows: lines.map((l) => {
+          const idx = l.indexOf(':')
+          return { key: l.slice(0, idx).trim(), value: l.slice(idx + 1).trim() }
+        }),
+      })
+      continue
+    }
+
+    // Heading heuristic (markdown `#` or short title line)
+    const mdHeading = lines.length === 1 ? lines[0]!.match(/^(#{1,3})\s+(.+)$/) : null
+    if (mdHeading) {
+      blocks.push({
+        type: 'heading',
+        level: Math.min(mdHeading[1]!.length, 3) as 1 | 2 | 3,
+        text: mdHeading[2]!.trim(),
+      })
+      continue
+    }
+
+    // Code block
+    if (para.startsWith('```') && para.endsWith('```')) {
+      blocks.push({
+        type: 'code',
+        text: para.replace(/^```[a-z]*\n?/i, '').replace(/\n?```$/, ''),
+      })
+      continue
+    }
+
+    blocks.push({ type: 'paragraph', text: para })
+  }
+
+  for (const cta of extractPrimaryCtas(html))
+    blocks.push({ type: 'cta', label: cta.label, url: cta.url })
+
+  for (const img of safeImages.slice(0, 2))
+    blocks.push({ type: 'image', url: img.url, alt: img.alt })
+
+  return {
+    blocks,
+    quotedText,
+    trackersBlocked: trackers,
+    otpCode,
+    tracking,
+  }
+}
