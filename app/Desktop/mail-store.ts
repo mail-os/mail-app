@@ -2398,7 +2398,7 @@ export class MailCacheStore {
   }
 
   /** Import a portable JSON backup without overwriting any credentials or secrets. */
-  importPortableBackup(raw: Record<string, unknown>): { importedSplits: number, importedSnippets: number, importedRules: number, importedSenders: number } {
+  importPortableBackup(raw: Record<string, unknown>): { importedSplits: number, importedSnippets: number, importedRules: number, importedSenders: number, importedLabels: number } {
     let importedSplits = 0
     let importedSnippets = 0
     let importedRules = 0

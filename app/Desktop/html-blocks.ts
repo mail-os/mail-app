@@ -592,7 +592,7 @@ export function extractReceiptSummary(input: {
   const symOut = currency === 'EUR' ? '€' : currency === 'GBP' ? '£' : '$'
   const formattedAmount = `${symOut}${amount.toFixed(2)}`
 
-  const invMatch = combined.match(/\b(?:invoice|order|receipt)\s*(?:#|no\.?|number)?\s*[:#-]?\s*([A-Z0-9][A-Z0-9-]{3,20})\b/i)
+  const invMatch = combined.match(/\b(?:invoice|order|receipt)\s*(?:#|no\.?|number)?\s*[:#-]?\s*(?=[A-Z0-9-]*\d)([A-Z0-9][A-Z0-9-]{2,20})\b/i)
   const invoiceNumber = invMatch?.[1] ?? null
 
   const status: ReceiptSummary['status'] = /\brefund(?:ed)?\b/i.test(combined)
