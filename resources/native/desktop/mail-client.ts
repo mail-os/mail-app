@@ -719,12 +719,206 @@ export async function parseNaturalDateRemote(text: string): Promise<{ ok: boolea
   return agentRequest('/api/desktop/parse-date', { method: 'POST', body: JSON.stringify({ text }) })
 }
 
-export async function checkComposeGuardrails(subject: string, text: string, attachmentCount: number): Promise<{
+export interface DesktopSavedSearch {
+  id: string
+  name: string
+  query: string
+  createdAt: string
+}
+
+export interface DesktopPhishingAssessment {
+  suspicious: boolean
+  reasons: string[]
+}
+
+export interface DesktopCatchUpDigest {
+  headline: string
+  urgent: Array<{ subject: string, fromName: string, note: string, accountId: string, folder: string, uid: number }>
+  fyi: string[]
+  unreadCount: number
+}
+
+export interface DesktopSenderBundle {
+  senderEmail: string
+  senderName: string
+  count: number
+  unreadCount: number
+  latestDateMs: number
+  items: DesktopMailMessage[]
+}
+
+export function dateGroupLabel(dateMs: number, isPinned: boolean): string {
+  if (isPinned)
+    return 'Pinned'
+  const now = new Date()
+  const target = new Date(dateMs)
+  if (now.toDateString() === target.toDateString())
+    return 'Today'
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
+  if (yesterday.toDateString() === target.toDateString())
+    return 'Yesterday'
+  if (now.getTime() - dateMs < 7 * 86_400_000)
+    return 'This Week'
+  return 'Earlier'
+}
+
+export function bundleMessagesBySender(items: DesktopMailMessage[]): DesktopSenderBundle[] {
+  const map = new Map<string, DesktopSenderBundle>()
+  for (const m of items) {
+    const key = (m.fromEmail || m.fromName).trim().toLowerCase()
+    const existing = map.get(key)
+    if (!existing) {
+      map.set(key, {
+        senderEmail: m.fromEmail,
+        senderName: m.fromName || m.fromEmail,
+        count: 1,
+        unreadCount: m.isRead ? 0 : 1,
+        latestDateMs: m.dateMs,
+        items: [m],
+      })
+    }
+    else {
+      existing.count++
+      if (!m.isRead)
+        existing.unreadCount++
+      existing.items.push(m)
+    }
+  }
+  return [...map.values()]
+}
+
+export function subscribeDesktopEvents(onEvent: (event: string, data: Record<string, any>) => void): () => void {
+  const controller = new AbortController()
+  let stopped = false
+
+  const connect = async (): Promise<void> => {
+    while (!stopped) {
+      try {
+        const res = await fetch(`${desktopAgentBaseUrl()}/api/desktop/events`, {
+          headers: { Accept: 'text/event-stream' },
+          signal: controller.signal,
+        })
+        if (!res.ok || !res.body)
+          throw new Error(`SSE HTTP ${res.status}`)
+        const reader = res.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+        let currentEvent = 'message'
+        while (!stopped) {
+          const { value, done } = await reader.read()
+          if (done)
+            break
+          buffer += decoder.decode(value, { stream: true })
+          const lines = buffer.split(/\r?\n/)
+          buffer = lines.pop() ?? ''
+          for (const line of lines) {
+            if (line.startsWith('event:')) {
+              currentEvent = line.slice(6).trim()
+            }
+            else if (line.startsWith('data:')) {
+              const raw = line.slice(5).trim()
+              try {
+                const parsed = JSON.parse(raw)
+                onEvent(currentEvent, parsed && typeof parsed === 'object' ? parsed : { value: parsed })
+              }
+              catch {}
+            }
+            else if (line === '') {
+              currentEvent = 'message'
+            }
+          }
+        }
+      }
+      catch {}
+      if (!stopped)
+        await new Promise(resolve => setTimeout(resolve, 4000))
+    }
+  }
+  void connect()
+  return () => {
+    stopped = true
+    controller.abort()
+  }
+}
+
+export async function fetchSavedSearches(): Promise<{ ok: boolean, searches: DesktopSavedSearch[] }> {
+  return agentRequest('/api/desktop/saved-searches')
+}
+
+export async function saveSmartSearch(name: string, query: string): Promise<{ ok: boolean, item: DesktopSavedSearch, searches: DesktopSavedSearch[] }> {
+  return agentRequest('/api/desktop/saved-searches', { method: 'POST', body: JSON.stringify({ name, query }) })
+}
+
+export async function deleteSavedSearch(id: string): Promise<{ ok: boolean, searches: DesktopSavedSearch[] }> {
+  return agentRequest(`/api/desktop/saved-searches/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function sweepSenderMessages(senderEmail: string, targetRole: 'archive' | 'trash' = 'archive', alsoBlock = false): Promise<{
+  ok: boolean
+  swept: number
+  accounts: DesktopMailAccount[]
+  splitCounts: Record<string, number>
+}> {
+  return agentRequest('/api/desktop/messages/sweep-sender', { method: 'POST', body: JSON.stringify({ senderEmail, targetRole, alsoBlock }) })
+}
+
+export async function retryScheduledEmail(id: string): Promise<{ ok: boolean, items: DesktopScheduledEmail[] }> {
+  return agentRequest(`/api/desktop/scheduled/${encodeURIComponent(id)}/retry`, { method: 'POST' })
+}
+
+export async function moveScheduledToDraft(id: string): Promise<{ ok: boolean, draft: DesktopMailDraft, draftCount: number, scheduledCount: number }> {
+  return agentRequest(`/api/desktop/scheduled/${encodeURIComponent(id)}/to-draft`, { method: 'POST' })
+}
+
+export async function printMessageThread(accountId: string, uid: number, folder: string): Promise<{ ok: boolean, path: string }> {
+  return agentRequest(`/api/desktop/messages/${encodeURIComponent(accountId)}/${uid}/print`, { method: 'POST', body: JSON.stringify({ folder }) })
+}
+
+export async function translateEmailAi(text: string, targetLanguage = 'English'): Promise<{ ok: boolean, translated: string, targetLanguage: string }> {
+  return agentRequest('/api/desktop/ai/translate', { method: 'POST', body: JSON.stringify({ text, targetLanguage }) })
+}
+
+export async function fetchCatchUpDigest(accountId = 'all'): Promise<{ ok: boolean, digest: DesktopCatchUpDigest }> {
+  return agentRequest(`/api/desktop/ai/catch-up?account=${encodeURIComponent(accountId)}`)
+}
+
+export async function speakText(text: string): Promise<{ ok: boolean, speaking: boolean }> {
+  return agentRequest('/api/desktop/audio/speak', { method: 'POST', body: JSON.stringify({ text }) })
+}
+
+export async function stopSpeaking(): Promise<{ ok: boolean, speaking: boolean }> {
+  return agentRequest('/api/desktop/audio/stop', { method: 'POST' })
+}
+
+export async function fetchMcpStatus(): Promise<{ ok: boolean, enabled: boolean, endpoint: string }> {
+  return agentRequest('/api/desktop/mcp/status')
+}
+
+export async function toggleMcpServer(enabled: boolean): Promise<{ ok: boolean, enabled: boolean, endpoint: string }> {
+  return agentRequest('/api/desktop/mcp/toggle', { method: 'POST', body: JSON.stringify({ enabled }) })
+}
+
+export async function exportBackupToFile(): Promise<{ ok: boolean, filename: string, path: string }> {
+  return agentRequest('/api/desktop/backup/export-file', { method: 'POST' })
+}
+
+export async function checkComposeGuardrails(subject: string, text: string, attachmentCount: number, opts?: {
+  accountId?: string
+  to?: string
+  cc?: string
+  bcc?: string
+}): Promise<{
   ok: boolean
   secrets: string[]
   forgottenAttachment: boolean
+  externalDomains: string[]
+  largeReplyAll: boolean
+  totalRecipients: number
 }> {
-  return agentRequest('/api/desktop/compose/guardrails', { method: 'POST', body: JSON.stringify({ subject, text, attachmentCount }) })
+  return agentRequest('/api/desktop/compose/guardrails', {
+    method: 'POST',
+    body: JSON.stringify({ subject, text, attachmentCount, ...opts }),
+  })
 }
 
 export async function fetchSnippets(): Promise<{ ok: boolean, snippets: DesktopSnippet[] }> {
@@ -997,6 +1191,8 @@ export async function fetchDesktopMessageDetail(
   thread: DesktopMailMessage[]
   ai: DesktopThreadAiCache | null
   calendarConflicts: DesktopCalendarInvite[]
+  phishing?: DesktopPhishingAssessment
+  readingTimeMin?: number
 }> {
   const qs = new URLSearchParams({ folder })
   return agentRequest(`/api/desktop/messages/${encodeURIComponent(accountId)}/${uid}?${qs.toString()}`)
@@ -1101,6 +1297,7 @@ export async function emptyTrash(accountId = 'all'): Promise<{ ok: boolean, remo
 
 export async function sendDesktopEmail(payload: {
   accountId: string
+  fromAlias?: string
   to: string
   cc?: string
   bcc?: string

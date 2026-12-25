@@ -56,11 +56,13 @@ import {
   deleteCustomSplit,
   deleteMailRule,
   deleteSnippet,
+  exportBackupToFile,
   fetchAiConfig,
   fetchDesktopAccounts,
   fetchDiagnostics,
   fetchGatekeeper,
   fetchMailRules,
+  fetchMcpStatus,
   fetchSnippets,
   fetchSplits,
   loadMailOrigin,
@@ -78,6 +80,7 @@ import {
   syncDesktopAccounts,
   testDesktopAccount,
   toggleGatekeeper,
+  toggleMcpServer,
 } from './mail-client'
 
 const panes = [
@@ -148,6 +151,7 @@ const accountNote = state('')
 const testingId = state('')
 const editingSigAccountId = state('')
 const sigDraft = state('')
+const aliasesDraft = state('')
 const quietStartDraft = state('')
 const quietEndDraft = state('')
 const workspaceDraft = state<'work' | 'personal' | 'other'>('work')
@@ -201,6 +205,8 @@ const aiApiKeyDraft = state('')
 const aiProbeStatus = state('')
 const aiDetectedModels = state<string[]>([])
 const aiNote = state('')
+const mcpEnabled = state(false)
+const mcpEndpoint = state('http://127.0.0.1:47911/api/desktop/mcp')
 
 // UI & Behavior prefs
 const density = state<ListDensity>(getMailUiPref<ListDensity>('density', 'comfortable'))
@@ -262,10 +268,31 @@ async function reloadRules(): Promise<void> {
 
 async function reloadAi(): Promise<void> {
   try {
-    const res = await fetchAiConfig()
+    const [res, mcp] = await Promise.all([fetchAiConfig(), fetchMcpStatus()])
     aiConfig.set(res.config)
+    mcpEnabled.set(mcp.enabled)
+    mcpEndpoint.set(mcp.endpoint)
   }
   catch {}
+}
+
+async function flipMcpServer(): Promise<void> {
+  try {
+    const res = await toggleMcpServer(!mcpEnabled())
+    mcpEnabled.set(res.enabled)
+    aiNote.set(res.enabled ? `Local Mail MCP Server enabled at ${res.endpoint}` : 'Local Mail MCP Server disabled.')
+  }
+  catch {}
+}
+
+async function runExportBackup(): Promise<void> {
+  try {
+    const res = await exportBackupToFile()
+    saveNote.set(`Exported portable setup backup to Downloads/${res.filename}`)
+  }
+  catch (err) {
+    saveNote.set(err instanceof Error ? err.message : 'Backup export failed.')
+  }
 }
 
 async function runProbeLocalAi(): Promise<void> {
@@ -324,6 +351,7 @@ async function reloadDiagnostics(): Promise<void> {
 function beginEditAccount(acc: DesktopMailAccount): void {
   editingSigAccountId.set(acc.id)
   sigDraft.set(acc.signature || '')
+  aliasesDraft.set((acc.aliases || []).join(', '))
   workspaceDraft.set(acc.workspace || 'work')
   quietStartDraft.set(acc.quietHoursStart || '')
   quietEndDraft.set(acc.quietHoursEnd || '')
@@ -331,15 +359,17 @@ function beginEditAccount(acc: DesktopMailAccount): void {
 
 async function commitAccountPrefs(accountId: string): Promise<void> {
   try {
+    const aliases = aliasesDraft().split(/[,;\s]+/).map(s => s.trim()).filter(s => s.includes('@'))
     const res = await saveAccountPrefs(accountId, {
       signature: sigDraft(),
+      aliases,
       workspace: workspaceDraft(),
       quietHoursStart: quietStartDraft().trim(),
       quietHoursEnd: quietEndDraft().trim(),
     })
     accounts.set(res.accounts)
     editingSigAccountId.set('')
-    accountNote.set('Saved signature, workspace, and quiet hours.')
+    accountNote.set('Saved signature, aliases, workspace, and quiet hours.')
     notifyOtherWindows({ type: 'mail:accounts' })
   }
   catch (err) {
@@ -669,7 +699,7 @@ onMount(() => {
               <div data-native="View" class="flex-row gap-[8px] items-center min-w-0">
                 <div data-native="View" class="shrink-0 h-[9px] w-[9px] rounded-full" :style="{ backgroundColor: acc.color }"></div>
                 <span data-native="Text" class="font-semibold text-[13px]" :style="theme().text" :text="acc.label + ' · ' + acc.email"></span>
-                <span data-native="Text" class="text-[10.5px] px-[6px] py-[1px] rounded-full" :style="theme().button" :text="acc.workspace"></span>
+                <span data-native="Text" class="px-[6px] py-[1px] text-[10.5px] rounded-full" :style="theme().button" :text="acc.workspace"></span>
               </div>
               <span data-native="Text" class="text-[11px]" :style="acc.syncOk ? theme().good : theme().alert" :text="acc.sendOnly ? 'Send-only' : (acc.syncOk ? (acc.inboxUnread + ' unread') : 'Auth check needed')"></span>
             </div>
@@ -693,9 +723,9 @@ onMount(() => {
             </div>
 
             <!-- Inline Signature, Workspace & Quiet Hours Editor -->
-            <div :if="editingSigAccountId() === acc.id" data-native="View" class="flex-col gap-[8px] pt-[8px] mt-[4px] border-t" :style="theme().line">
+            <div :if="editingSigAccountId() === acc.id" data-native="View" class="flex-col gap-[8px] mt-[4px] pt-[8px] border-t" :style="theme().line">
               <div data-native="View" class="flex-row gap-[6px] items-center">
-                <span data-native="Text" class="text-[11px] font-medium" :style="theme().secondary" text="Workspace:"></span>
+                <span data-native="Text" class="font-medium text-[11px]" :style="theme().secondary" text="Workspace:"></span>
                 <div data-native="Pressable" class="px-[8px] py-[3px] rounded-full" :style="workspaceDraft() === 'work' ? theme().primary : theme().button" @click="workspaceDraft.set('work')">
                   <span data-native="Text" class="text-[11px]" :style="workspaceDraft() === 'work' ? theme().onPrimary : theme().text" text="Work"></span>
                 </div>
@@ -708,17 +738,18 @@ onMount(() => {
               </div>
               <div data-native="View" class="flex-row gap-[8px] items-center">
                 <span data-native="Text" class="text-[11px]" :style="theme().secondary" text="Quiet hours (HH:MM):"></span>
-                <TextInput :bordered="false" class="w-[78px] px-[8px] h-[26px] text-[11.5px] rounded-[7px]" :style="theme().field" placeholder="18:00" :value="quietStartDraft()" @input="quietStartDraft.set(readEventText($event))" />
+                <TextInput :bordered="false" class="px-[8px] h-[26px] w-[78px] text-[11.5px] rounded-[7px]" :style="theme().field" placeholder="18:00" :value="quietStartDraft()" @input="quietStartDraft.set(readEventText($event))" />
                 <span data-native="Text" class="text-[11px]" :style="theme().secondary" text="to"></span>
-                <TextInput :bordered="false" class="w-[78px] px-[8px] h-[26px] text-[11.5px] rounded-[7px]" :style="theme().field" placeholder="08:00" :value="quietEndDraft()" @input="quietEndDraft.set(readEventText($event))" />
+                <TextInput :bordered="false" class="px-[8px] h-[26px] w-[78px] text-[11.5px] rounded-[7px]" :style="theme().field" placeholder="08:00" :value="quietEndDraft()" @input="quietEndDraft.set(readEventText($event))" />
               </div>
+              <TextInput :bordered="false" class="px-[10px] h-[27px] text-[11.5px] rounded-[7px]" :style="theme().field" placeholder="Send-As Aliases (comma-separated, e.g. hello@domain.com, support@domain.com)" :value="aliasesDraft()" @input="aliasesDraft.set(readEventText($event))" />
               <TextInput :bordered="false" :multiline="true" class="px-[10px] py-[6px] h-[72px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Email signature (appended automatically to new emails &amp; replies)..." :value="sigDraft()" @input="sigDraft.set(readEventText($event))" />
-              <div data-native="View" class="flex-row justify-end gap-[6px]">
+              <div data-native="View" class="flex-row gap-[6px] justify-end">
                 <div data-native="Pressable" class="px-[10px] py-[5px] rounded-[7px]" :style="theme().button" @click="editingSigAccountId.set('')">
                   <span data-native="Text" class="text-[11px]" :style="theme().text" text="Cancel"></span>
                 </div>
                 <div data-native="Pressable" class="px-[10px] py-[5px] rounded-[7px]" :style="theme().primary" @click="commitAccountPrefs(acc.id)">
-                  <span data-native="Text" class="text-[11px] font-medium" :style="theme().onPrimary" text="Save Account"></span>
+                  <span data-native="Text" class="font-medium text-[11px]" :style="theme().onPrimary" text="Save Account"></span>
                 </div>
               </div>
             </div>
@@ -748,12 +779,12 @@ onMount(() => {
         <span :if="splitsNote()" data-native="Text" class="text-[12px]" :style="theme().good" :text="splitsNote()"></span>
 
         <div data-native="View" class="flex-row items-center justify-between p-[14px] rounded-[12px]" :style="theme().card">
-          <div data-native="View" class="flex-col gap-[2px] flex-1 pr-[12px]">
+          <div data-native="View" class="flex-1 flex-col gap-[2px] pr-[12px]">
             <span data-native="Text" class="font-semibold text-[13px]" :style="theme().text" text="Gatekeeper (Screen First-Time Senders)"></span>
             <span data-native="Text" class="text-[11.5px]" :style="theme().secondary" text="Known contacts pass straight through. Brand-new unknown senders wait in a top banner for 1-click Accept or Block."></span>
           </div>
           <div data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="gatekeeperEnabled() ? theme().primary : theme().button" @click="flipGatekeeper()">
-            <span data-native="Text" class="text-[12px] font-medium" :style="gatekeeperEnabled() ? theme().onPrimary : theme().text" :text="gatekeeperEnabled() ? 'Enabled' : 'Off'"></span>
+            <span data-native="Text" class="font-medium text-[12px]" :style="gatekeeperEnabled() ? theme().onPrimary : theme().text" :text="gatekeeperEnabled() ? 'Enabled' : 'Off'"></span>
           </div>
         </div>
 
@@ -805,7 +836,7 @@ onMount(() => {
           <span data-native="Text" class="font-semibold text-[13px]" :style="theme().text" text="New Snippet"></span>
           <div data-native="View" class="flex-row gap-[8px]">
             <TextInput :bordered="false" class="flex-1 px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Name (e.g. Investor Intro)" :value="snipName()" @input="snipName.set(readEventText($event))" />
-            <TextInput :bordered="false" class="w-[120px] px-[10px] h-[28px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Shortcut (e.g. intro)" :value="snipShortcut()" @input="snipShortcut.set(readEventText($event))" />
+            <TextInput :bordered="false" class="px-[10px] h-[28px] w-[120px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Shortcut (e.g. intro)" :value="snipShortcut()" @input="snipShortcut.set(readEventText($event))" />
           </div>
           <TextInput :bordered="false" :multiline="true" class="px-[10px] py-[8px] h-[90px] text-[12px] rounded-[8px]" :style="theme().field" placeholder="Hi {first_name}, ..." :value="snipBody()" @input="snipBody.set(readEventText($event))" />
           <div data-native="View" class="flex-row justify-end">
@@ -902,12 +933,25 @@ onMount(() => {
             <div data-native="Pressable" class="px-[10px] py-[5px] rounded-[7px]" :style="aiConfig().ghostComplete ? theme().selected : theme().button" @click="aiConfig.set({ ...aiConfig(), ghostComplete: !aiConfig().ghostComplete })">
               <span data-native="Text" class="text-[11px]" :style="theme().text" text="Tab Ghost-Text"></span>
             </div>
+            <div data-native="Pressable" class="px-[10px] py-[5px] rounded-[7px]" :style="aiConfig().autoDrafts ? theme().selected : theme().button" @click="aiConfig.set({ ...aiConfig(), autoDrafts: !aiConfig().autoDrafts })">
+              <span data-native="Text" class="text-[11px]" :style="theme().text" text="Proactive Auto-Drafts"></span>
+            </div>
           </div>
 
           <div data-native="View" class="flex-row justify-end">
             <div data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="theme().primary" @click="saveAiSettings()">
               <span data-native="Text" class="font-medium text-[12px]" :style="theme().onPrimary" text="Save AI Settings"></span>
             </div>
+          </div>
+        </div>
+
+        <div data-native="View" class="flex-row items-center justify-between p-[14px] rounded-[12px]" :style="theme().card">
+          <div data-native="View" class="flex-1 flex-col gap-[2px] pr-[12px]">
+            <span data-native="Text" class="font-semibold text-[13px]" :style="theme().text" text="Local Mail MCP Server (@stacksjs/ai)"></span>
+            <span data-native="Text" class="text-[11px]" :style="theme().secondary" :text="'Lets local AI agents search, read threads, and create review-only drafts (never auto-sends) at ' + mcpEndpoint()"></span>
+          </div>
+          <div data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="mcpEnabled() ? theme().primary : theme().button" @click="flipMcpServer()">
+            <span data-native="Text" class="font-medium text-[12px]" :style="mcpEnabled() ? theme().onPrimary : theme().text" :text="mcpEnabled() ? 'Enabled' : 'Off'"></span>
           </div>
         </div>
       </div>
@@ -924,7 +968,7 @@ onMount(() => {
             </div>
           </div>
 
-          <span data-native="Text" class="font-medium text-[12px] pt-[4px]" :style="theme().secondary" text="Undo Send Countdown"></span>
+          <span data-native="Text" class="pt-[4px] font-medium text-[12px]" :style="theme().secondary" text="Undo Send Countdown"></span>
           <div data-native="View" class="flex-row flex-wrap gap-[8px]">
             <div :for="sec in UNDO_SECONDS_OPTIONS" :key="sec" data-native="Pressable" class="px-[11px] py-[5px] rounded-[8px]" :style="undoSendSec() === sec ? theme().primary : theme().button" @click="chooseUndoSeconds(sec)">
               <span data-native="Text" class="text-[12px]" :style="undoSendSec() === sec ? theme().onPrimary : theme().text" :text="sec + 's'"></span>
@@ -941,9 +985,14 @@ onMount(() => {
 
         <div data-native="View" class="flex-col gap-[8px] p-[14px] rounded-[12px]" :style="theme().card">
           <div data-native="View" class="flex-row items-center justify-between">
-            <span data-native="Text" class="font-semibold text-[13px]" :style="theme().text" text="Engine Diagnostics &amp; Speed Monitor"></span>
-            <div data-native="Pressable" class="px-[9px] py-[4px] rounded-[7px]" :style="theme().button" @click="reloadDiagnostics()">
-              <span data-native="Text" class="text-[11px]" :style="theme().text" text="Refresh"></span>
+            <span data-native="Text" class="font-semibold text-[13px]" :style="theme().text" text="Engine Diagnostics &amp; Portable Backup"></span>
+            <div data-native="View" class="flex-row gap-[6px]">
+              <div data-native="Pressable" class="px-[9px] py-[4px] rounded-[7px]" :style="theme().button" @click="runExportBackup()">
+                <span data-native="Text" class="text-[11px]" :style="theme().link" text="Export Setup (.json)"></span>
+              </div>
+              <div data-native="Pressable" class="px-[9px] py-[4px] rounded-[7px]" :style="theme().button" @click="reloadDiagnostics()">
+                <span data-native="Text" class="text-[11px]" :style="theme().text" text="Refresh"></span>
+              </div>
             </div>
           </div>
           <span data-native="Text" class="font-mono text-[11px]" :style="theme().secondary" :text="diagSummary() || 'Loading diagnostics...'"></span>
@@ -981,7 +1030,7 @@ onMount(() => {
             </div>
           </div>
 
-          <span data-native="Text" class="font-medium text-[12px] pt-[4px]" :style="theme().secondary" text="Interface style"></span>
+          <span data-native="Text" class="pt-[4px] font-medium text-[12px]" :style="theme().secondary" text="Interface style"></span>
           <div data-native="View" class="flex-row flex-wrap gap-[8px]">
             <div :for="opt in STYLE_OPTIONS" :key="opt.value" data-native="Pressable" class="px-[12px] py-[6px] rounded-[8px]" :style="prefs().style === opt.value ? theme().primary : theme().button" @click="updateInterface({ style: opt.value })">
               <span data-native="Text" class="text-[12px]" :style="prefs().style === opt.value ? theme().onPrimary : theme().text" :text="opt.label"></span>

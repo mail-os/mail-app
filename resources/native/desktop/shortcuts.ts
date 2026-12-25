@@ -23,6 +23,8 @@ export type ShortcutActionId =
   | 'toggle-read'
   | 'mute'
   | 'toggle-vip'
+  | 'move-folder'
+  | 'print-thread'
   | 'reply'
   | 'reply-all'
   | 'forward'
@@ -76,6 +78,8 @@ export const SHORTCUT_CHEAT_SHEET: readonly ShortcutCheatGroup[] = [
       { keys: '!', label: 'Report Junk / Spam' },
       { keys: 'M', label: 'Mute thread' },
       { keys: 'P', label: 'Toggle VIP Priority sender' },
+      { keys: 'V', label: 'Move conversation to folder' },
+      { keys: '⌘ P', label: 'Print / Save conversation as PDF' },
       { keys: 'Z', label: 'Global Undo last action' },
     ],
   },
@@ -146,6 +150,8 @@ export function createShortcutRouter() {
         return 'instant-intro'
       if (lower === 't' && shift)
         return 'insert-times'
+      if (lower === 'p' && !options.composeOpen)
+        return 'print-thread'
       if (lower === 'enter' && shift && options.composeOpen)
         return 'send-and-archive'
       if (lower === 'enter' && options.composeOpen)
@@ -216,6 +222,8 @@ export function createShortcutRouter() {
       return 'mute'
     if (lower === 'p')
       return 'toggle-vip'
+    if (lower === 'v')
+      return 'move-folder'
     if (lower === 'r')
       return 'reply'
     if (lower === 'a')
