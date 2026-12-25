@@ -366,6 +366,7 @@ function toFtsMatchQuery(terms: string[]): string {
 export class MailCacheStore {
   private db: Database
   private ftsAvailable = false
+  private isClosed = false
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:')
@@ -1633,9 +1634,21 @@ export class MailCacheStore {
     }))
   }
 
-  saveSnippet(input: Omit<SnippetTemplate, 'id' | 'updatedAt'> & { id?: string }): SnippetTemplate {
+  saveSnippet(input: {
+    id?: string
+    name: string
+    shortcut?: string
+    subject?: string
+    body: string
+    toDefault?: string
+    ccDefault?: string
+  }): SnippetTemplate {
     const id = input.id?.trim() || randomUUID()
     const updatedAt = new Date().toISOString()
+    const shortcut = input.shortcut ?? ''
+    const subject = input.subject ?? ''
+    const toDefault = input.toDefault ?? ''
+    const ccDefault = input.ccDefault ?? ''
     this.db.prepare(`
       INSERT INTO snippets (id, name, shortcut, subject, body, to_default, cc_default, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -1643,8 +1656,8 @@ export class MailCacheStore {
         name = excluded.name, shortcut = excluded.shortcut, subject = excluded.subject,
         body = excluded.body, to_default = excluded.to_default, cc_default = excluded.cc_default,
         updated_at = excluded.updated_at
-    `).run(id, input.name, input.shortcut, input.subject, input.body, input.toDefault, input.ccDefault, updatedAt)
-    return { ...input, id, updatedAt }
+    `).run(id, input.name, shortcut, subject, input.body, toDefault, ccDefault, updatedAt)
+    return { id, name: input.name, shortcut, subject, body: input.body, toDefault, ccDefault, updatedAt }
   }
 
   deleteSnippet(id: string): boolean {
@@ -1913,7 +1926,9 @@ export class MailCacheStore {
   }
 
   // Offline Pending IMAP Operations Queue
-  enqueuePendingOp(accountId: string, opType: PendingImapOp['opType'], payload: unknown): PendingImapOp {
+  enqueuePendingOp(accountId: string, opType: PendingImapOp['opType'], payload: unknown): PendingImapOp | null {
+    if (this.isClosed)
+      return null
     const id = randomUUID()
     const createdAt = new Date().toISOString()
     const payloadJson = JSON.stringify(payload)
@@ -2219,6 +2234,129 @@ export class MailCacheStore {
     this.db.prepare(`UPDATE scheduled_sends SET status = 'failed', retry_count = retry_count + 1, last_error = ? WHERE id = ?`).run(error, id)
   }
 
+  resetScheduledForRetry(id: string): ScheduledEmail | null {
+    const item = this.listScheduled().find(s => s.id === id)
+    if (!item)
+      return null
+    this.db.prepare(`UPDATE scheduled_sends SET status = 'queued', retry_count = 0, last_error = NULL, send_at_ms = ? WHERE id = ?`).run(Date.now(), id)
+    return { ...item, status: 'queued', retryCount: 0, lastError: null, sendAtMs: Date.now() }
+  }
+
+  /** Sweep all messages from a sender email into archive or trash locally and return affected refs. */
+  sweepSenderMessages(senderEmail: string, targetRole: 'archive' | 'trash'): Array<{ accountId: string, folder: string, uid: number, targetFolder: string }> {
+    const clean = senderEmail.trim().toLowerCase()
+    if (!clean)
+      return []
+    const rows = this.db.prepare(`SELECT account_id, folder, uid FROM messages WHERE LOWER(from_email) = ? AND role != ?`).all(clean, targetRole) as Array<{ account_id: string, folder: string, uid: number }>
+    const moved: Array<{ accountId: string, folder: string, uid: number, targetFolder: string }> = []
+    for (const r of rows) {
+      const targetFolder = this.resolveFolderName(r.account_id, targetRole) || (targetRole === 'archive' ? 'Archive' : 'Trash')
+      this.moveCachedMessage(r.account_id, r.folder, Number(r.uid), targetFolder, targetRole)
+      this.updateFlags(r.account_id, targetFolder, Number(r.uid), { isRead: true })
+      moved.push({ accountId: r.account_id, folder: r.folder, uid: Number(r.uid), targetFolder })
+    }
+    return moved
+  }
+
+  /** Export non-secret workspace configuration (Splits, Snippets, Rules, Gatekeeper, Saved Searches). */
+  exportPortableBackup(): Record<string, unknown> {
+    const senderRules = [...this.getSenderRuleMap().values()]
+    return {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      gatekeeperEnabled: this.isGatekeeperEnabled(),
+      customSplits: this.listSplits().filter(s => s.kind === 'custom'),
+      snippets: this.listSnippets(),
+      rules: this.listMailRules(),
+      senderRules,
+      savedSearches: this.listSavedSearches(),
+      aiConfig: { ...this.getAiConfig(), hasApiKey: false },
+    }
+  }
+
+  /** Import a portable JSON backup without overwriting any credentials or secrets. */
+  importPortableBackup(raw: Record<string, unknown>): { importedSplits: number, importedSnippets: number, importedRules: number, importedSenders: number } {
+    let importedSplits = 0
+    let importedSnippets = 0
+    let importedRules = 0
+    let importedSenders = 0
+
+    if (typeof raw.gatekeeperEnabled === 'boolean')
+      this.setGatekeeperEnabled(raw.gatekeeperEnabled)
+
+    if (Array.isArray(raw.customSplits)) {
+      for (const s of raw.customSplits as Array<Record<string, any>>) {
+        if (s?.name) {
+          this.saveCustomSplit({
+            id: s.id ? String(s.id) : '',
+            name: String(s.name),
+            icon: s.icon ? String(s.icon) : 'sparkles',
+            categories: Array.isArray(s.categories) ? s.categories : undefined,
+            senders: Array.isArray(s.senders) ? s.senders.map(String) : undefined,
+            domains: Array.isArray(s.domains) ? s.domains.map(String) : undefined,
+            keywords: Array.isArray(s.keywords) ? s.keywords.map(String) : undefined,
+            onlyVip: Boolean(s.onlyVip),
+            autoArchive: Boolean(s.autoArchive),
+          })
+          importedSplits++
+        }
+      }
+    }
+    if (Array.isArray(raw.snippets)) {
+      for (const sn of raw.snippets as Array<Record<string, any>>) {
+        if (sn?.name && sn?.body) {
+          this.saveSnippet({
+            id: sn.id ? String(sn.id) : undefined,
+            name: String(sn.name),
+            shortcut: String(sn.shortcut || ''),
+            subject: String(sn.subject || ''),
+            body: String(sn.body),
+            toDefault: String(sn.toDefault || ''),
+            ccDefault: String(sn.ccDefault || ''),
+          })
+          importedSnippets++
+        }
+      }
+    }
+    if (Array.isArray(raw.rules)) {
+      for (const rl of raw.rules as Array<Record<string, any>>) {
+        if (rl?.name) {
+          this.saveMailRule({
+            id: rl.id ? String(rl.id) : undefined,
+            name: String(rl.name),
+            enabled: rl.enabled !== false,
+            matchFrom: rl.matchFrom ? String(rl.matchFrom) : undefined,
+            matchDomain: rl.matchDomain ? String(rl.matchDomain) : undefined,
+            matchSubject: rl.matchSubject ? String(rl.matchSubject) : undefined,
+            actionCategory: rl.actionCategory,
+            actionSplitId: rl.actionSplitId,
+            actionArchive: Boolean(rl.actionArchive),
+            actionPin: Boolean(rl.actionPin),
+            actionMarkRead: Boolean(rl.actionMarkRead),
+            actionMute: Boolean(rl.actionMute),
+          })
+          importedRules++
+        }
+      }
+    }
+    if (Array.isArray(raw.senderRules)) {
+      for (const sr of raw.senderRules as Array<Record<string, any>>) {
+        if (sr?.senderKey) {
+          this.upsertSenderRule({
+            senderKey: String(sr.senderKey),
+            gatekeeper: sr.gatekeeper === 'blocked' || sr.gatekeeper === 'pending' ? sr.gatekeeper : 'approved',
+            categoryOverride: sr.categoryOverride ?? null,
+            isVip: Boolean(sr.isVip),
+            autoArchive: Boolean(sr.autoArchive),
+            customSplitId: sr.customSplitId ?? null,
+          })
+          importedSenders++
+        }
+      }
+    }
+    return { importedSplits, importedSnippets, importedRules, importedSenders }
+  }
+
   /** Kept for backward compatibility with existing callers/tests. */
   takeDueScheduled(now = Date.now()): ScheduledEmail[] {
     const due = this.claimDueScheduled(now)
@@ -2411,6 +2549,7 @@ export class MailCacheStore {
   }
 
   close(): void {
+    this.isClosed = true
     this.db.close()
   }
 }

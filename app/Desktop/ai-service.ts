@@ -1,4 +1,4 @@
-import { complete, createAIClient } from '@stacksjs/ai'
+import { complete, createAIClient, createMCPServer, mcpTextResult } from '@stacksjs/ai'
 import { readSecret, saveSecret } from './keychain'
 
 export type DesktopAiProvider = 'ollama' | 'openai' | 'anthropic' | 'bedrock' | 'openai-compatible'
@@ -393,4 +393,170 @@ export async function askAiOverEmails(
       citations,
     }
   }
+}
+
+export async function translateEmailWithAi(
+  cfg: DesktopAiConfig,
+  apiKey: string,
+  text: string,
+  targetLanguage = 'English',
+): Promise<string> {
+  return runPrompt(
+    cfg,
+    apiKey,
+    `Translate the following email accurately and naturally into ${targetLanguage}. Preserve paragraph structure and tone. Return ONLY the translated text with no preamble.`,
+    text.slice(0, 5000),
+    800,
+  )
+}
+
+export interface CatchUpDigestResult {
+  headline: string
+  urgent: Array<{ subject: string, fromName: string, note: string, accountId: string, folder: string, uid: number }>
+  fyi: string[]
+  unreadCount: number
+}
+
+export async function generateCatchUpDigest(
+  cfg: DesktopAiConfig,
+  apiKey: string,
+  unread: Array<{ accountId: string, folder: string, uid: number, fromName: string, subject: string, snippet: string, category: string, isVip: boolean }>,
+): Promise<CatchUpDigestResult> {
+  if (unread.length === 0) {
+    return { headline: 'You are completely caught up - zero unread emails.', urgent: [], fyi: [], unreadCount: 0 }
+  }
+  const top = unread.slice(0, 20)
+  try {
+    const listText = top.map((m, i) => `[${i}] (${m.category}${m.isVip ? ', VIP' : ''}) ${m.fromName}: ${m.subject} - ${m.snippet.slice(0, 100)}`).join('\n')
+    const raw = await runPrompt(
+      cfg,
+      apiKey,
+      'Create a crisp executive Catch-Up Digest of unread emails. Return ONLY valid JSON: {"headline": "one short sentence", "urgentIndexes": [0, 2], "urgentNotes": {"0": "why urgent"}, "fyi": ["up to 4 short summary lines"]}.',
+      listText,
+      400,
+    )
+    const parsed = safeParseJson<{ headline?: string, urgentIndexes?: number[], urgentNotes?: Record<string, string>, fyi?: string[] }>(raw)
+    if (parsed?.headline) {
+      const urgent = (parsed.urgentIndexes ?? [])
+        .map(idx => ({ idx, msg: top[idx] }))
+        .filter(item => Boolean(item.msg))
+        .slice(0, 5)
+        .map(({ idx, msg }) => ({
+          subject: msg!.subject,
+          fromName: msg!.fromName,
+          note: parsed.urgentNotes?.[String(idx)] || msg!.snippet.slice(0, 90),
+          accountId: msg!.accountId,
+          folder: msg!.folder,
+          uid: msg!.uid,
+        }))
+      return {
+        headline: parsed.headline,
+        urgent,
+        fyi: (parsed.fyi ?? []).map(String).slice(0, 5),
+        unreadCount: unread.length,
+      }
+    }
+  }
+  catch {}
+
+  const priority = top.filter(m => m.isVip || m.category === 'people' || m.category === 'calendar').slice(0, 4)
+  const others = top.filter(m => !priority.includes(m)).slice(0, 4)
+  return {
+    headline: `${unread.length} unread emails (${priority.length} direct/priority, ${unread.length - priority.length} updates).`,
+    urgent: priority.map(m => ({
+      subject: m.subject,
+      fromName: m.fromName,
+      note: m.snippet.slice(0, 100),
+      accountId: m.accountId,
+      folder: m.folder,
+      uid: m.uid,
+    })),
+    fyi: others.map(m => `${m.fromName}: ${m.subject}`),
+    unreadCount: unread.length,
+  }
+}
+
+/** Local safe read/draft Mail MCP Server powered by `@stacksjs/ai` `createMCPServer`. */
+export function createLocalMailMcpServer(deps: {
+  searchEmails: (q: string, limit: number) => Array<{ accountId: string, folder: string, uid: number, fromName: string, fromEmail: string, subject: string, snippet: string, date: string }>
+  getThread: (accountId: string, folder: string, uid: number) => Array<{ fromName: string, date: string, bodyText: string | null, snippet: string }>
+  createDraft: (input: { accountId: string, to: string, subject: string, body: string }) => { id: string }
+  getBriefing: () => Record<string, unknown>
+}) {
+  return createMCPServer({
+    name: 'mail-desktop-local',
+    version: '0.2.0',
+    authenticate: async () => ({ id: 'local-desktop-user' }),
+    tools: [
+      {
+        name: 'search_emails',
+        description: 'Search local cached emails using FTS5 and operators (from:, is:unread, has:pdf, etc.).',
+        inputSchema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            query: { type: 'string', description: 'Search query or operators' },
+            limit: { type: 'number', minimum: 1, maximum: 25 },
+          },
+          required: ['query'],
+        },
+        annotations: { readOnlyHint: true, openWorldHint: false },
+        execute: async (args) => {
+          const items = deps.searchEmails(String(args.query || ''), Number(args.limit || 10))
+          return mcpTextResult({ count: items.length, items })
+        },
+      },
+      {
+        name: 'get_thread',
+        description: 'Read all messages in a conversation thread by accountId, folder, and uid.',
+        inputSchema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            accountId: { type: 'string' },
+            folder: { type: 'string' },
+            uid: { type: 'number' },
+          },
+          required: ['accountId', 'folder', 'uid'],
+        },
+        annotations: { readOnlyHint: true, openWorldHint: false },
+        execute: async (args) => {
+          const thread = deps.getThread(String(args.accountId), String(args.folder), Number(args.uid))
+          return mcpTextResult({ messages: thread })
+        },
+      },
+      {
+        name: 'create_draft',
+        description: 'Create a local email draft for the user to review before sending (never sends automatically).',
+        inputSchema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            accountId: { type: 'string' },
+            to: { type: 'string' },
+            subject: { type: 'string' },
+            body: { type: 'string' },
+          },
+          required: ['to', 'subject', 'body'],
+        },
+        annotations: { readOnlyHint: false, openWorldHint: false },
+        execute: async (args) => {
+          const draft = deps.createDraft({
+            accountId: String(args.accountId || ''),
+            to: String(args.to),
+            subject: String(args.subject),
+            body: String(args.body),
+          })
+          return mcpTextResult({ ok: true, draftId: draft.id })
+        },
+      },
+      {
+        name: 'mail_home_briefing',
+        description: 'Get today priority unread emails, follow-up reminders, and upcoming calendar invites.',
+        inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+        annotations: { readOnlyHint: true, openWorldHint: false },
+        execute: async () => mcpTextResult(deps.getBriefing()),
+      },
+    ],
+  })
 }

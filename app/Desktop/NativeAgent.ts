@@ -16,18 +16,28 @@ import {
   askAiOverEmails,
   buildLocalVoiceStyle,
   completeEmailGhostText,
+  createLocalMailMcpServer,
   discoverLocalAi,
   generateAutoDraft,
+  generateCatchUpDigest,
   generateInstantReplies,
   loadAiApiKey,
   rewriteEmailText,
   saveAiApiKey,
   summarizeThreadWithAi,
+  translateEmailWithAi,
 } from './ai-service'
 import type { RsvpPartstat } from './calendar-ics'
 import { buildCalendarRsvpIcs, computeAvailableSlots, findInviteConflicts, parseNaturalDate } from './calendar-ics'
 import type { GatekeeperDecision, MessageCategory } from './classifier'
-import { checkForgottenAttachment, inspectAttachmentSafety, scanOutgoingTextForSecrets } from './html-blocks'
+import {
+  checkForgottenAttachment,
+  checkRecipientGuardrails,
+  detectPhishingSignals,
+  estimateReadingTimeMin,
+  inspectAttachmentSafety,
+  scanOutgoingTextForSecrets,
+} from './html-blocks'
 import type { FolderRole } from './imap-client'
 import { withImapClient } from './imap-client'
 import { ImapRealtimePool } from './imap-pool'
@@ -254,6 +264,38 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
   const notifyEnabled = options.enableNotifications ?? (options.autoSyncOnBoot === true)
   let backgroundTimer: ReturnType<typeof setInterval> | null = null
   let schedulerTimer: ReturnType<typeof setInterval> | null = null
+  let activeSpeechProc: ReturnType<typeof Bun.spawn> | null = null
+
+  const mcpServer = createLocalMailMcpServer({
+    searchEmails: (q, limit) => store.listMessages({ role: 'all', search: q, limit }).map(m => ({
+      accountId: m.accountId,
+      folder: m.folder,
+      uid: m.uid,
+      fromName: m.fromName,
+      fromEmail: m.fromEmail,
+      subject: m.subject,
+      snippet: m.snippet,
+      date: m.date,
+    })),
+    getThread: (accountId, folder, uid) => {
+      const msg = store.getMessage(accountId, folder, uid)
+      if (!msg)
+        return []
+      const list = store.getThreadMessages(accountId, msg.threadKey)
+      return (list.length > 0 ? list : [msg]).map(m => ({ fromName: m.fromName, date: m.date, bodyText: m.bodyText, snippet: m.snippet }))
+    },
+    createDraft: input => store.saveDraft({
+      accountId: input.accountId || getAccounts()[0]?.id || '',
+      toText: input.to,
+      subject: input.subject,
+      body: input.body,
+    }),
+    getBriefing: () => ({
+      unreadImportant: store.listMessages({ role: 'inbox', splitId: 'important', unreadOnly: true, limit: 8 }).map(m => ({ from: m.fromName, subject: m.subject, snippet: m.snippet })),
+      followUps: store.listFollowUps(),
+      events: store.listCalendarInvites(2),
+    }),
+  })
 
   function emitDesktopEvent(event: string, data: unknown): void {
     sseHub.publish('desktop', event, data)
@@ -775,15 +817,153 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       })
     }
 
-    // Compose Guardrails (Secret Leak Scanner + Forgotten Attachment Check)
+    // Compose Guardrails (Secret Leak Scanner + Forgotten Attachment + External Domain / Large Reply-All)
     if (pathname === '/api/desktop/compose/guardrails' && request.method === 'POST') {
       const body = await readJsonBody(request)
       const text = String(body.text || '')
       const subject = String(body.subject || '')
       const attachmentCount = Number(body.attachmentCount || 0)
+      const senderAccount = findAccount(String(body.accountId || ''))
       const secrets = scanOutgoingTextForSecrets(`${subject}\n${text}`)
       const forgottenAttachment = checkForgottenAttachment(text, attachmentCount)
-      return reply({ ok: true, secrets, forgottenAttachment })
+      const recipients = checkRecipientGuardrails({
+        senderEmail: senderAccount?.email || '',
+        to: parseRecipientField(body.to),
+        cc: parseRecipientField(body.cc),
+        bcc: parseRecipientField(body.bcc),
+      })
+      return reply({ ok: true, secrets, forgottenAttachment, ...recipients })
+    }
+
+    // Local Safe Mail MCP Server (`@stacksjs/ai` createMCPServer)
+    if (pathname === '/api/desktop/mcp') {
+      if (!store.getSetting<boolean>('mcp_enabled', false))
+        return reply({ ok: false, error: 'Local Mail MCP Server is disabled. Enable it in Settings -> AI & Privacy.' }, 403)
+      return mcpServer.handle(request)
+    }
+
+    if (pathname === '/api/desktop/mcp/toggle' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const enabled = Boolean(body.enabled)
+      store.setSetting('mcp_enabled', enabled)
+      return reply({ ok: true, enabled, endpoint: 'http://127.0.0.1:47911/api/desktop/mcp' })
+    }
+
+    if (pathname === '/api/desktop/mcp/status' && request.method === 'GET') {
+      return reply({ ok: true, enabled: store.getSetting<boolean>('mcp_enabled', false), endpoint: 'http://127.0.0.1:47911/api/desktop/mcp' })
+    }
+
+    // Portable Setup Backup Export & Import (zero secrets)
+    if (pathname === '/api/desktop/backup/export' && request.method === 'GET') {
+      return reply({ ok: true, backup: store.exportPortableBackup() })
+    }
+
+    if (pathname === '/api/desktop/backup/export-file' && request.method === 'POST') {
+      const backup = store.exportPortableBackup()
+      mkdirSync(downloadsDir, { recursive: true })
+      const outPath = uniqueDownloadPath(downloadsDir, `mail-setup-backup-${new Date().toISOString().slice(0, 10)}.json`)
+      writeFileSync(outPath, `${JSON.stringify(backup, null, 2)}\n`, 'utf8')
+      if (process.platform === 'darwin')
+        Bun.spawn(['/usr/bin/open', '-R', outPath], { stdout: 'ignore', stderr: 'ignore' })
+      return reply({ ok: true, filename: basename(outPath), path: outPath })
+    }
+
+    if (pathname === '/api/desktop/backup/import' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const payload = (body.backup && typeof body.backup === 'object' ? body.backup : body) as Record<string, unknown>
+      const summary = store.importPortableBackup(payload)
+      return reply({ ok: true, ...summary })
+    }
+
+    // Native macOS Offline Read Aloud (listen to long emails or briefing hands-free!)
+    if (pathname === '/api/desktop/audio/speak' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const text = String(body.text || '').replace(/\s+/g, ' ').trim().slice(0, 4000)
+      if (!text)
+        return reply({ ok: false, error: 'Nothing to read aloud.' }, 400)
+      if (activeSpeechProc) {
+        try {
+          activeSpeechProc.kill()
+        }
+        catch {}
+        activeSpeechProc = null
+      }
+      if (process.platform === 'darwin') {
+        activeSpeechProc = Bun.spawn(['/usr/bin/say', '-r', '195', text], { stdout: 'ignore', stderr: 'ignore' })
+        return reply({ ok: true, speaking: true })
+      }
+      return reply({ ok: false, error: 'Read Aloud requires macOS.' }, 501)
+    }
+
+    if (pathname === '/api/desktop/audio/stop' && request.method === 'POST') {
+      if (activeSpeechProc) {
+        try {
+          activeSpeechProc.kill()
+        }
+        catch {}
+        activeSpeechProc = null
+      }
+      return reply({ ok: true, speaking: false })
+    }
+
+    // Deep link resolver (`mailto:` and `mailos://thread/...`)
+    if (pathname === '/api/desktop/deep-link' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const raw = String(body.url || '').trim()
+      if (/^mailto:/i.test(raw)) {
+        const rest = raw.slice(7)
+        const [toPart, queryPart] = rest.split('?', 2)
+        const qs = new URLSearchParams(queryPart || '')
+        return reply({
+          ok: true,
+          kind: 'compose',
+          to: decodeURIComponent(toPart || ''),
+          cc: qs.get('cc') || '',
+          bcc: qs.get('bcc') || '',
+          subject: qs.get('subject') || '',
+          body: qs.get('body') || '',
+        })
+      }
+      if (/^mailos:\/\/thread\//i.test(raw)) {
+        const parts = raw.slice('mailos://thread/'.length).split('/')
+        const accountId = decodeURIComponent(parts[0] || '')
+        const folder = decodeURIComponent(parts[1] || 'INBOX')
+        const idOrUid = decodeURIComponent(parts.slice(2).join('/'))
+        const byUid = /^\d+$/.test(idOrUid) ? store.getMessage(accountId, folder, Number(idOrUid)) : null
+        const found = byUid ?? store.findMessageByMessageId(idOrUid)
+        if (!found)
+          return reply({ ok: false, error: 'Referenced email not found in local cache.' }, 404)
+        return reply({ ok: true, kind: 'message', message: found })
+      }
+      return reply({ ok: false, error: 'Unsupported deep link scheme.' }, 400)
+    }
+
+    // Clean Sweep All Past Messages from a Sender
+    if (pathname === '/api/desktop/messages/sweep-sender' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const senderEmail = String(body.senderEmail || '').trim().toLowerCase()
+      const targetRole = body.targetRole === 'trash' ? 'trash' : 'archive'
+      if (!senderEmail)
+        return reply({ ok: false, error: 'senderEmail is required.' }, 400)
+      const moved = store.sweepSenderMessages(senderEmail, targetRole)
+      if (body.alsoBlock)
+        store.upsertSenderRule({ senderKey: senderEmail, gatekeeper: 'blocked', autoArchive: true })
+      const byAccFolder = new Map<string, { accountId: string, folder: string, targetFolder: string, uids: number[] }>()
+      for (const m of moved) {
+        const k = `${m.accountId}::${m.folder}::${m.targetFolder}`
+        const g = byAccFolder.get(k) ?? { accountId: m.accountId, folder: m.folder, targetFolder: m.targetFolder, uids: [] }
+        g.uids.push(m.uid)
+        byAccFolder.set(k, g)
+      }
+      for (const g of byAccFolder.values()) {
+        const acc = findAccount(g.accountId)
+        if (acc && !acc.sendOnly && acc.password) {
+          void withImapClient(acc, client => client.moveMessageBatch(g.folder, g.uids, g.targetFolder)).catch(() => {
+            store.enqueuePendingOp(g.accountId, 'batch_move', { fromFolder: g.folder, uids: g.uids, targetFolder: g.targetFolder })
+          })
+        }
+      }
+      return reply({ ok: true, swept: moved.length, accounts: buildAccountSummaries(), splitCounts: store.splitUnreadCounts() })
     }
 
     // Calendar Agenda, Free Slots & RFC 5546 RSVP
@@ -1077,6 +1257,47 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       return reply({ ok: true, ...result })
     }
 
+    // AI Translate Email
+    if (pathname === '/api/desktop/ai/translate' && request.method === 'POST') {
+      const body = await readJsonBody(request)
+      const text = String(body.text || '').trim()
+      const targetLanguage = String(body.targetLanguage || 'English').trim()
+      if (!text)
+        return reply({ ok: false, error: 'Text is required for translation.' }, 400)
+      const cfg = store.getAiConfig()
+      const apiKey = loadAiApiKey(store.getSetting<string>('ai_api_key_sealed', ''))
+      try {
+        const translated = await translateEmailWithAi(cfg, apiKey, text, targetLanguage)
+        return reply({ ok: true, translated, targetLanguage })
+      }
+      catch (err) {
+        return reply({ ok: false, error: err instanceof Error ? err.message : 'Translation unavailable.' }, 502)
+      }
+    }
+
+    // AI Catch-Up Digest across unread messages
+    if (pathname === '/api/desktop/ai/catch-up' && request.method === 'GET') {
+      const accountId = url.searchParams.get('account') || 'all'
+      const unread = store.listMessages({ accountId, role: 'inbox', unreadOnly: true, limit: 30 })
+      const cfg = store.getAiConfig()
+      const apiKey = loadAiApiKey(store.getSetting<string>('ai_api_key_sealed', ''))
+      const digest = await generateCatchUpDigest(
+        cfg,
+        apiKey,
+        unread.map(m => ({
+          accountId: m.accountId,
+          folder: m.folder,
+          uid: m.uid,
+          fromName: m.fromName,
+          subject: m.subject,
+          snippet: m.snippet,
+          category: m.category,
+          isVip: m.isVip,
+        })),
+      )
+      return reply({ ok: true, digest })
+    }
+
     // Mail Home Briefing & Commitments
     if (pathname === '/api/desktop/ai/briefing' && request.method === 'GET') {
       const importantUnread = store.listMessages({ role: 'inbox', splitId: 'important', unreadOnly: true, limit: 10 })
@@ -1262,6 +1483,34 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       return reply({ ok: true, item, scheduledCount: store.scheduledCount(), draftCount: store.draftCount() })
     }
 
+    if (pathname.startsWith('/api/desktop/scheduled/') && pathname.endsWith('/retry') && request.method === 'POST') {
+      const id = decodeURIComponent(pathname.slice('/api/desktop/scheduled/'.length, -'/retry'.length))
+      const reset = store.resetScheduledForRetry(id)
+      if (!reset)
+        return reply({ ok: false, error: 'Scheduled item not found.' }, 404)
+      void processScheduledAndSnoozed().catch(() => {})
+      return reply({ ok: true, item: reset, items: store.listScheduled() })
+    }
+
+    if (pathname.startsWith('/api/desktop/scheduled/') && pathname.endsWith('/to-draft') && request.method === 'POST') {
+      const id = decodeURIComponent(pathname.slice('/api/desktop/scheduled/'.length, -'/to-draft'.length))
+      const item = store.listScheduled().find(s => s.id === id)
+      if (!item)
+        return reply({ ok: false, error: 'Scheduled item not found.' }, 404)
+      const draft = store.saveDraft({
+        accountId: item.accountId,
+        toText: item.toText,
+        ccText: item.ccText,
+        bccText: item.bccText,
+        subject: item.subject,
+        body: item.body,
+        inReplyTo: item.inReplyTo,
+        references: item.references,
+      })
+      store.deleteScheduled(id)
+      return reply({ ok: true, draft, draftCount: store.draftCount(), scheduledCount: store.scheduledCount() })
+    }
+
     if (pathname.startsWith('/api/desktop/scheduled/') && request.method === 'DELETE') {
       const id = decodeURIComponent(pathname.slice('/api/desktop/scheduled/'.length))
       const deleted = store.deleteScheduled(id)
@@ -1409,6 +1658,38 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       catch (err) {
         return reply({ ok: false, error: err instanceof Error ? err.message : 'Unsubscribe POST failed.' }, 502)
       }
+    }
+
+    // Print-friendly Conversation Thread Export (opens clean printable document)
+    const printMatch = pathname.match(/^\/api\/desktop\/messages\/([^/]+)\/(\d+)\/print$/)
+    if (printMatch && request.method === 'POST') {
+      const accountId = decodeURIComponent(printMatch[1]!)
+      const uid = Number.parseInt(printMatch[2]!, 10)
+      const body = await readJsonBody(request)
+      const folder = String(body.folder || 'INBOX')
+      const msg = store.getMessage(accountId, folder, uid)
+      if (!msg)
+        return reply({ ok: false, error: 'Message not found.' }, 404)
+      const thread = store.getThreadMessages(accountId, msg.threadKey)
+      const list = thread.length > 0 ? thread : [msg]
+      const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      const cards = list.map(m => `
+        <article style="border:1px solid #e5e7eb;border-radius:10px;padding:16px;margin-bottom:14px;">
+          <div style="display:flex;justify-content:space-between;margin-bottom:8px;font-size:13px;">
+            <strong>${esc(m.fromName)} &lt;${esc(m.fromEmail)}&gt;</strong>
+            <span style="color:#6b7280;">${esc(new Date(m.dateMs).toLocaleString())}</span>
+          </div>
+          <pre style="white-space:pre-wrap;font-family:-apple-system,BlinkMacSystemFont,sans-serif;font-size:14px;line-height:1.55;margin:0;">${esc(m.bodyText || m.snippet)}</pre>
+        </article>
+      `).join('')
+      const doc = `<!doctype html><html><head><meta charset="utf-8"><title>${esc(msg.customTitle || msg.subject)}</title></head><body style="max-width:780px;margin:32px auto;font-family:-apple-system,BlinkMacSystemFont,sans-serif;color:#111827;"><h1 style="font-size:20px;margin-bottom:16px;">${esc(msg.customTitle || msg.subject)}</h1>${cards}<script>window.onload=()=>window.print()</script></body></html>`
+      const printDir = join(tmpdir(), 'mail-print')
+      mkdirSync(printDir, { recursive: true })
+      const outPath = join(printDir, `${sanitizeDownloadFilename(msg.subject)}.html`)
+      writeFileSync(outPath, doc, 'utf8')
+      if (process.platform === 'darwin')
+        Bun.spawn(['/usr/bin/open', outPath], { stdout: 'ignore', stderr: 'ignore' })
+      return reply({ ok: true, path: outPath })
     }
 
     // Open Raw HTML safely in default browser
@@ -1561,6 +1842,13 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       const conflicts = cached.calendarInvite
         ? findInviteConflicts(cached.calendarInvite, store.listCalendarInvites(30))
         : []
+      const phishing = detectPhishingSignals({
+        fromName: cached.fromName,
+        fromEmail: cached.fromEmail,
+        rawHeaders: cached.rawHeaders,
+        authStatus: cached.authStatus,
+      })
+      const readingTimeMin = estimateReadingTimeMin(cached.bodyText || cached.snippet)
 
       return reply({
         ok: true,
@@ -1573,6 +1861,8 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         thread,
         ai: aiCache,
         calendarConflicts: conflicts,
+        phishing,
+        readingTimeMin,
       })
     }
 
@@ -1787,7 +2077,9 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
       try {
         const attachments = loadOutgoingAttachments(body.attachmentPaths)
         const html = body.plainOnly ? undefined : markdownToEmailHtml(text)
+        const fromAlias = typeof body.fromAlias === 'string' && body.fromAlias.includes('@') ? body.fromAlias.trim() : undefined
         const sent = await sendSmtpMessage(account, {
+          fromAlias,
           to,
           cc,
           bcc,
@@ -1879,6 +2171,12 @@ export function createMailDesktopAgent(options: MailDesktopAgentOptions = {}) {
         clearInterval(backgroundTimer)
       if (schedulerTimer)
         clearInterval(schedulerTimer)
+      if (activeSpeechProc) {
+        try {
+          activeSpeechProc.kill()
+        }
+        catch {}
+      }
       realtimePool.stop()
       store.close()
     },
