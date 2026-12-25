@@ -1,0 +1,41 @@
+<script server>
+const footerProductPath = String($props.productPath ?? '/')
+const footerHostedLinks = ($props.hostedLinks ?? {}) as Record<string, string | undefined>
+</script>
+
+<footer class="mail-footer">
+  <div class="flex flex-wrap gap-4 items-center justify-between mail-width">
+    <div class="flex flex-wrap gap-3 items-center">
+      <a
+        class="inline-flex gap-2 items-center mail-logo"
+        href="{{ footerProductPath }}"
+        data-stx-link
+      >
+        <span
+          aria-hidden="true"
+          class="mail-logo-mark"
+        >
+          <i class="h-4 w-4 i-hugeicons-mail-01"></i>
+        </span>
+        <span>Mail<span aria-hidden="true" class="mail-logo-dot">.</span></span>
+      </a>
+      <span class="mail-footer-meta">Email and calendar for your domain</span>
+    </div>
+    <nav
+      class="flex flex-wrap gap-5 items-center"
+      aria-label="Footer navigation"
+    >
+      <a href="https://github.com/mail-os/mail">Source code</a>
+      <a href="https://github.com/mail-os/mail/issues/26">Roadmap</a>
+      <a
+        href="/appearance"
+        data-stx-link
+      >Themes</a>
+      <a
+        href="/help"
+        data-stx-link
+      >Help</a>
+      @include('hosted-policy-links', { hostedLinks: footerHostedLinks, policyLinkClass: '' })
+    </nav>
+  </div>
+</footer>

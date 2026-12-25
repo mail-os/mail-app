@@ -1,6 +1,7 @@
+import type { LintConfig } from '@stacksjs/types'
 import type { PickierOptions } from 'pickier'
 
-const config: PickierOptions = {
+const config: PickierOptions & LintConfig = {
   format: {
     extensions: ['ts', 'js', 'stx', 'json', 'yaml', 'md'],
     indent: 2,
@@ -9,8 +10,7 @@ const config: PickierOptions = {
   },
 
   rules: {
-    // TypeScript rules
-    noDebugger: 'off',
+    noDebugger: 'error',
     noConsole: 'off',
   },
 
@@ -27,7 +27,7 @@ const config: PickierOptions = {
     'quotes': 'off',
     // TypeScript rules
     'ts/no-top-level-await': 'off',
-    // Console is intentional in this codebase
+    // Console is intentional in CLI and operational scripts
     'no-console': 'off',
     // Markdown rules — docs are authored prose, not code
     'markdown/heading-increment': 'off',
@@ -54,8 +54,7 @@ const config: PickierOptions = {
     'markdown/ul-indent': 'off',
     'markdown/ol-prefix': 'off',
     'markdown/list-indent': 'off',
-    // publint rules — workspace packages build dist/ on demand, so these
-    // checks generate noise on a fresh checkout. Re-enable when shipping.
+    // publint rules — workspace packages build dist/ on demand
     'publint/file-does-not-exist': 'off',
     'publint/exports-types-should-be-first': 'off',
     'publint/use-type': 'off',
@@ -64,13 +63,12 @@ const config: PickierOptions = {
     'publint/file-invalid-format': 'off',
     'publint/bin-file-not-executable': 'off',
     'publint/module-should-be-esm': 'off',
-    // We use string concat readably in some places — preserve dev intent.
+    // Preserve readable string concatenation where appropriate
     'general/prefer-template': 'off',
     'pickier/prefer-template': 'off',
-    // The buddy plugin shell deliberately uses `eval "$cmd"` to pass arbitrary
-    // user-typed sub-commands through to bun. Block it project-wide rather
-    // than scattering per-file disables.
     'shell/no-eval': 'off',
+    // Model-driven migrations — define schemas in ./app/models and generate via buddy
+    'pickier/no-handrolled-migrations': ['error', { allowDataMigrations: true }],
   },
 
   ignores: [
@@ -82,6 +80,7 @@ const config: PickierOptions = {
     '**/storage/framework/cache/**',
     '**/storage/framework/auto-imports/**',
     '**/storage/framework/frontend-dist/**',
+    '**/storage/framework/desktop/**',
     '**/storage/framework/mobile/**',
     '**/storage/framework/server/storage/**',
     '**/.bunpress/**',
@@ -89,6 +88,26 @@ const config: PickierOptions = {
     // Generated scaffolds copied into pantry — out of project control
     '**/pantry/**',
   ],
+
+  stx: {
+    // The shared web layout supplies the document shell for its pages.
+    doctypeExempt: ['resources/views/layouts/default.stx'],
+    baselines: {
+      'comment-landmine': 0,
+      'dist-component-error': 0,
+      'dist-layout-published': 0,
+      'dist-path-leak': 0,
+      'doctype-no-nolayout': 0,
+      'script-tag-balance': 0,
+      'strict-lint': 0,
+      'unmanaged-timer': 0,
+      'style-block': 0,
+      'dom-guard': 0,
+      'inline-style-attr': 0,
+      'plain-internal-anchor': 0,
+      'stx-config-keys': 0,
+    },
+  },
 }
 
 export default config

@@ -1,3 +1,4 @@
+import { saveTheme } from '../app/Actions/SaveThemeAction'
 import { checkCustomDomain, domainSetupStatus, releaseCustomDomain, startCustomDomain } from '../app/Billing/domain-handlers'
 import { hostedDomainTeam } from '../app/Billing/domain-team-handlers'
 import { domainRetirement } from '../app/Billing/domain-retirement-handlers'
@@ -31,6 +32,7 @@ import { response, route } from '@stacksjs/router'
 
 // Your custom routes go here. This one answers `GET /api/hello`:
 route.get('/hello', () => response.text('hello world'))
+route.post('/theme', saveTheme).parseBody(false).skipCsrf().rateLimit(30, 'minute')
 route.get('/operations/health', hostedOperationsHealth).rateLimit(20, 'minute')
 route.post('/operations/billing/payment', inspectBillingPayment).middleware('auth').middleware('verified').rateLimit(15, 'minute')
 route.post('/operations/billing/refund', refundBillingPayment).middleware('auth').middleware('verified').rateLimit(10, 'minute')

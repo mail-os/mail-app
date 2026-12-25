@@ -7,8 +7,9 @@ const canonicalPath = '/mailbox-invitations'
 const noindex = true
 </script>
 
-<section class="inner-page mail-width">
-  <h1>Mailbox invitations</h1>
+<WorkspaceShell active="invitations">
+  <section class="mail-workspace-section">
+    <h1>Mailbox invitations</h1>
   <script client>
   import { withCsrfHeader } from '@stacksjs/browser/composables/csrf'
 
@@ -118,5 +119,6 @@ const noindex = true
     </div>
     <button class="mail-button" type="submit" :disabled="busy">Accept and create mailbox</button>
   </form>
-</section>
+  </section>
+</WorkspaceShell>
 @endsection

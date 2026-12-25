@@ -1,46 +1,52 @@
 <!DOCTYPE html>
 <html lang="en">
   <head>
-    <meta name="color-scheme" content="light dark">
     @include('head')
-    <link rel="stylesheet" href="/assets/mail/site.css">
+    <link
+      rel="stylesheet"
+      href="/assets/mail/site.css"
+    >
+    {!! themeStyle !!}
   </head>
   <body class="min-h-screen antialiased">
     <script server>
     import { hostedHelpLinks } from '../../../app/Support/config'
+    import { themeHead, themeStyleTag } from '../../../app/Support/web-theme'
+
+    interface InheritedContext {
+      canonicalPath?: string
+      includeThemeSwatches?: boolean
+    }
 
     const productPath = process.env.MAIL_PRODUCT_PATH === '/product' ? '/product' : '/'
     const inboxOrigin = process.env.MAIL_WEBMAIL_ORIGIN?.replace(/\/+$/, '')
     const inboxSignIn = inboxOrigin && /^https?:\/\/[^/?#@]+$/.test(inboxOrigin) ? inboxOrigin + '/login' : ''
     const hostedLinks = hostedHelpLinks()
+    const currentPath = typeof canonicalPath !== 'undefined' && canonicalPath ? canonicalPath : productPath
+    const currentCookies = typeof cookies !== 'undefined' ? cookies : undefined
+    const wantSwatches = typeof includeThemeSwatches !== 'undefined' && includeThemeSwatches
+    useHead(themeHead(currentCookies))
+    const themeStyle = themeStyleTag(currentCookies, { includeSwatches: wantSwatches })
     </script>
-    <a href="#main" class="mail-skip">Skip to content</a>
-    <header class="mail-header">
-      <div class="flex flex-wrap gap-4 items-center justify-between mail-width">
-        <a class="mail-logo" href="{{ productPath }}" data-stx-link>Mail<span aria-hidden="true">.</span></a>
-        <nav class="flex flex-wrap gap-5 items-center" aria-label="Main navigation">
-          <a href="/plans" data-stx-link>Hosting</a>
-          <a href="/self-host" data-stx-link>Self-host</a>
-          @if(inboxSignIn)
-            <a href="{{ inboxSignIn }}" data-no-router>Sign in</a>
-          @endif
-        </nav>
-      </div>
-    </header>
-    <main id="main" tabindex="-1">
+    <a
+      href="#main"
+      class="mail-skip"
+    >Skip to content</a>
+    <MailHeader
+      :productPath="productPath"
+      :inboxSignIn="inboxSignIn"
+      :currentPath="currentPath"
+    />
+    <main
+      id="main"
+      tabindex="-1"
+    >
       @yield('content')
     </main>
-    <footer class="mail-footer">
-      <div class="flex flex-wrap gap-4 items-center justify-between mail-width">
-        <a class="mail-logo" href="{{ productPath }}" data-stx-link>Mail<span aria-hidden="true">.</span></a>
-        <nav class="flex flex-wrap gap-5" aria-label="Footer navigation">
-          <a href="https://github.com/mail-os/mail">Source code</a>
-          <a href="https://github.com/mail-os/mail/issues/26">Roadmap</a>
-          <a href="/help" data-stx-link>Help</a>
-          @include('hosted-policy-links', { policyLinkClass: '' })
-        </nav>
-      </div>
-    </footer>
+    <MailFooter
+      :productPath="productPath"
+      :hostedLinks="hostedLinks"
+    />
     @stack('scripts')
   </body>
 </html>

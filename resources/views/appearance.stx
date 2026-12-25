@@ -1,0 +1,20 @@
+@extends('default')
+@section('content')
+  <script server>
+const pageTitle = 'Appearance and themes'
+const pageDescription = 'Choose light, dark, or automatic appearance and pick from 41 Rex palettes shared between Mail web and desktop.'
+const canonicalPath = '/appearance'
+const includeThemeSwatches = true
+</script>
+
+<WorkspaceShell active="appearance">
+  <section class="mail-workspace-section">
+    <header class="mail-page-header">
+      <p class="mail-eyebrow">Rex 41-theme catalog</p>
+      <h1>Appearance</h1>
+      <p class="page-intro">Pick your light and dark palettes. The same 41 Rex themes power both the Mail web interface and the native macOS Craft app.</p>
+    </header>
+    <ThemeGallery />
+  </section>
+</WorkspaceShell>
+@endsection

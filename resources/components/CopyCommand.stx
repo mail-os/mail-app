@@ -1,0 +1,57 @@
+<script server>
+const snippetLabel = String($props.label ?? 'Command')
+const snippetText = String($props.command ?? '')
+defineClientPayload({ snippetText })
+</script>
+
+<script client>
+const copied = state(false)
+const resetCopy = useTimeoutFn(() => copied.set(false), 2000)
+
+async function copySnippet(): Promise<void> {
+  if (!snippetText)
+    return
+  try {
+    await navigator.clipboard.writeText(snippetText)
+    copied.set(true)
+    resetCopy.start()
+  }
+  catch {
+    copied.set(false)
+  }
+}
+</script>
+
+<div class="mail-code-block">
+  <div class="mail-code-toolbar">
+    <span class="mail-code-label">{{ snippetLabel }}</span>
+    <button
+      type="button"
+      class="mail-copy-btn"
+      @click="copySnippet()"
+    >
+      <span
+        :if="copied"
+        aria-hidden="true"
+        class="h-3.5 w-3.5 i-hugeicons-checkmark-circle-02"
+      ></span>
+      <span
+        :if="!copied"
+        aria-hidden="true"
+        class="h-3.5 w-3.5 i-hugeicons-copy-01"
+      ></span>
+      <span :text="copied ? 'Copied' : 'Copy'">Copy</span>
+    </button>
+  </div>
+  <pre
+    tabindex="0"
+    role="region"
+    aria-label="{{ snippetLabel }}"
+  ><code>{{ snippetText }}</code></pre>
+  <span
+    class="sr-only"
+    role="status"
+    aria-live="polite"
+    :text="copied ? 'Commands copied to clipboard.' : ''"
+  ></span>
+</div>

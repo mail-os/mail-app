@@ -1,0 +1,81 @@
+<script server>
+const navProductPath = String($props.productPath ?? '/')
+const navInboxSignIn = String($props.inboxSignIn ?? '')
+const navCurrentPath = String($props.currentPath ?? '')
+</script>
+
+<script client>
+const themeStore = useStore('theme')
+const isDark = derived(() => themeStore.theme() === 'dark')
+const toggleLabel = derived(() => isDark() ? 'Switch to light theme' : 'Switch to dark theme')
+
+function toggleTheme(): void {
+  themeStore.toggle()
+}
+</script>
+
+<header class="mail-header">
+  <div class="flex flex-wrap gap-4 items-center justify-between mail-width">
+    <a
+      class="inline-flex gap-2 items-center mail-logo"
+      href="{{ navProductPath }}"
+      data-stx-link
+    >
+      <span
+        aria-hidden="true"
+        class="mail-logo-mark"
+      >
+        <i class="h-4 w-4 i-hugeicons-mail-01"></i>
+      </span>
+      <span>Mail<span aria-hidden="true" class="mail-logo-dot">.</span></span>
+    </a>
+    <nav
+      class="flex flex-wrap gap-2 items-center sm:gap-4"
+      aria-label="Main navigation"
+    >
+      <a
+        href="/plans"
+        class="{{ navCurrentPath === '/plans' ? 'mail-nav-link is-active' : 'mail-nav-link' }}"
+        aria-current="{{ navCurrentPath === '/plans' ? 'page' : 'false' }}"
+        data-stx-link
+      >Hosting</a>
+      <a
+        href="/self-host"
+        class="{{ navCurrentPath === '/self-host' ? 'mail-nav-link is-active' : 'mail-nav-link' }}"
+        aria-current="{{ navCurrentPath === '/self-host' ? 'page' : 'false' }}"
+        data-stx-link
+      >Self-host</a>
+      <a
+        href="/appearance"
+        class="{{ navCurrentPath === '/appearance' ? 'mail-nav-link is-active' : 'mail-nav-link' }}"
+        aria-current="{{ navCurrentPath === '/appearance' ? 'page' : 'false' }}"
+        data-stx-link
+      >Themes</a>
+      @if(navInboxSignIn)
+        <a
+          href="{{ navInboxSignIn }}"
+          class="mail-nav-link"
+          data-no-router
+        >Sign in</a>
+      @endif
+      <button
+        type="button"
+        class="mail-icon-button"
+        :aria-label="toggleLabel"
+        :title="toggleLabel"
+        @click="toggleTheme()"
+      >
+        <span
+          :if="isDark"
+          aria-hidden="true"
+          class="h-4 w-4 i-hugeicons-sun-03"
+        ></span>
+        <span
+          :if="!isDark"
+          aria-hidden="true"
+          class="h-4 w-4 i-hugeicons-moon-02"
+        ></span>
+      </button>
+    </nav>
+  </div>
+</header>

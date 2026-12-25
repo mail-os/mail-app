@@ -12,9 +12,14 @@ const enabled = Boolean(billing && hostedDomainSetupConfig(billing))
 const mailboxSetupEnabled = Boolean(hostedPaidMailboxConfig())
 </script>
 
-<section class="inner-page mail-width">
-  <a class="mail-text-link" href="/billing" data-stx-link>Mailbox billing</a>
-  <h1>Custom domain setup</h1>
+<WorkspaceShell active="domains">
+  <section class="mail-workspace-section">
+    <a
+      class="mail-text-link"
+      href="/billing"
+      data-stx-link
+    >Mailbox billing</a>
+    <h1>Custom domain setup</h1>
   @if(!enabled)
     <p class="page-intro">Custom domain setup is currently unavailable.</p>
   @else
@@ -403,5 +408,6 @@ const mailboxSetupEnabled = Boolean(hostedPaidMailboxConfig())
       </section>
     </section>
   @endif
-</section>
+  </section>
+</WorkspaceShell>
 @endsection

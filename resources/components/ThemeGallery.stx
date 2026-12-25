@@ -1,0 +1,175 @@
+<script server>
+import { resolveThemeIds, themeCards } from '../../app/Support/web-theme'
+
+const currentCookies = typeof cookies !== 'undefined' ? cookies : undefined
+const themeIds = resolveThemeIds(currentCookies)
+const lightCards = themeCards('light', themeIds.light)
+const darkCards = themeCards('dark', themeIds.dark)
+const lightThemeName = lightCards.find(c => c.isOn)?.name ?? 'Ivory Gallery'
+const darkThemeName = darkCards.find(c => c.isOn)?.name ?? 'Cobalt Foundry'
+</script>
+
+<script client>
+const themeStore = useStore('theme')
+const currentPreference = derived(() => themeStore.preference())
+
+function chooseMode(mode: 'auto' | 'light' | 'dark'): void {
+  themeStore.setMode(mode)
+}
+</script>
+
+<section
+  class="mail-theme-studio"
+  aria-labelledby="appearance-heading"
+>
+  <div class="mail-theme-mode-bar">
+    <div>
+      <h2
+        id="appearance-heading"
+        class="mail-card-title"
+      >Color mode</h2>
+      <p class="mail-card-desc">Match your system appearance or lock Mail to light or dark mode across every page.</p>
+    </div>
+    <div
+      class="mail-segmented"
+      role="group"
+      aria-label="Color mode preference"
+    >
+      <button
+        type="button"
+        class="mail-segmented-btn"
+        :class="currentPreference() === 'auto' ? 'is-active' : ''"
+        :aria-pressed="currentPreference() === 'auto' ? 'true' : 'false'"
+        @click="chooseMode('auto')"
+      >Auto</button>
+      <button
+        type="button"
+        class="mail-segmented-btn"
+        :class="currentPreference() === 'light' ? 'is-active' : ''"
+        :aria-pressed="currentPreference() === 'light' ? 'true' : 'false'"
+        @click="chooseMode('light')"
+      >Light</button>
+      <button
+        type="button"
+        class="mail-segmented-btn"
+        :class="currentPreference() === 'dark' ? 'is-active' : ''"
+        :aria-pressed="currentPreference() === 'dark' ? 'true' : 'false'"
+        @click="chooseMode('dark')"
+      >Dark</button>
+    </div>
+  </div>
+
+  <div class="mail-theme-section">
+    <div class="mail-theme-section-head">
+      <div>
+        <h3>Light themes</h3>
+        <p class="mail-card-desc">14 Rex daylight palettes. Active: <strong>{{ lightThemeName }}</strong></p>
+      </div>
+    </div>
+    <form
+      method="post"
+      action="/api/theme"
+      class="mail-theme-grid"
+      aria-label="Light theme palette picker"
+    >
+      <input
+        type="hidden"
+        name="scheme"
+        value="light"
+      >
+      <input
+        type="hidden"
+        name="returnTo"
+        value="/appearance"
+      >
+      @foreach(lightCards as card)
+        <button
+          type="submit"
+          name="theme"
+          value="{{ card.id }}"
+          class="{{ card.cls }}"
+          data-theme-swatch="{{ card.id }}"
+          aria-pressed="{{ card.pressed }}"
+        >
+          <span
+            aria-hidden="true"
+            class="mail-swatch-preview"
+          >
+            <span class="mail-swatch-bar">
+              <span class="mail-swatch-dot mail-swatch-dot-a"></span>
+              <span class="mail-swatch-dot mail-swatch-dot-b"></span>
+              <span class="mail-swatch-dot mail-swatch-dot-c"></span>
+            </span>
+            <span class="mail-swatch-lines">
+              <span class="mail-swatch-line mail-swatch-line-accent"></span>
+              <span class="mail-swatch-line"></span>
+            </span>
+          </span>
+          <span class="mail-swatch-meta">
+            <span class="mail-swatch-name">{{ card.name }}</span>
+            @if(card.isDefault)
+              <span class="mail-swatch-tag">Default</span>
+            @endif
+          </span>
+        </button>
+      @endforeach
+    </form>
+  </div>
+
+  <div class="mail-theme-section">
+    <div class="mail-theme-section-head">
+      <div>
+        <h3>Dark themes</h3>
+        <p class="mail-card-desc">27 Rex low-light palettes. Active: <strong>{{ darkThemeName }}</strong></p>
+      </div>
+    </div>
+    <form
+      method="post"
+      action="/api/theme"
+      class="mail-theme-grid"
+      aria-label="Dark theme palette picker"
+    >
+      <input
+        type="hidden"
+        name="scheme"
+        value="dark"
+      >
+      <input
+        type="hidden"
+        name="returnTo"
+        value="/appearance"
+      >
+      @foreach(darkCards as card)
+        <button
+          type="submit"
+          name="theme"
+          value="{{ card.id }}"
+          class="{{ card.cls }}"
+          data-theme-swatch="{{ card.id }}"
+          aria-pressed="{{ card.pressed }}"
+        >
+          <span
+            aria-hidden="true"
+            class="mail-swatch-preview"
+          >
+            <span class="mail-swatch-bar">
+              <span class="mail-swatch-dot mail-swatch-dot-a"></span>
+              <span class="mail-swatch-dot mail-swatch-dot-b"></span>
+              <span class="mail-swatch-dot mail-swatch-dot-c"></span>
+            </span>
+            <span class="mail-swatch-lines">
+              <span class="mail-swatch-line mail-swatch-line-accent"></span>
+              <span class="mail-swatch-line"></span>
+            </span>
+          </span>
+          <span class="mail-swatch-meta">
+            <span class="mail-swatch-name">{{ card.name }}</span>
+            @if(card.isDefault)
+              <span class="mail-swatch-tag">Default</span>
+            @endif
+          </span>
+        </button>
+      @endforeach
+    </form>
+  </div>
+</section>

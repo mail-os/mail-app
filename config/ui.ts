@@ -1,67 +1,59 @@
-import type { UiConfig } from '@stacksjs/types'
+import type { StxOptions as UiOptions } from '@stacksjs/stx'
 import { hostedBillingConfig } from '../app/Billing/config'
 import { hostedSupportProject } from '../app/Support/config'
 import app from './app'
 
 /**
- * STX Configuration for Stacks
- * Note: Dashboard mode overrides these settings via serve() options
+ * STX Configuration for Mail
+ *
+ * Mirrors BugHQ's explicit STX architecture: pinned template topology, strict
+ * DOM-free client validation, pre-paint `app.colorMode` bootstrap synced with
+ * `useColorMode()`, and opt-in SPA routing via `data-stx-link` / `<StxLink>`.
  */
-
 export default {
-  // Pin template topology to the application resources directory. This keeps
-  // component, layout and partial resolution stable for CLI, dev and build
-  // processes instead of asking each process to infer the same root.
-  root: 'resources',
+  deferScripts: true,
 
-  // Where stx keeps everything it generates: the compiled-template cache, the
-  // ts-css CSS cache, client-script bundles, the route manifest and route
-  // types. Stacks keeps every runtime-owned directory under storage/ rather
-  // than a `.stx` in the project root - see `stxPath()` in @stacksjs/path,
-  // which also exports this as STX_DIR for processes that never read a config.
+  inlineGeneratedCssBytes: 64 * 1024,
+
+  root: 'resources',
+  pagesDir: 'views',
+
   stateDir: 'storage/framework/stx',
 
-  // Components, layouts and partials directories.
-  //
-  // These are resolved RELATIVE TO the explicit `resources` stx root.
-  // Spelling them `resources/components` here made stx join the
-  // root on a second time and look in `resources/resources/components`, so
-  // `<Card />` in a template resolved to nothing and stx warned on every boot.
   componentsDir: 'components',
+  layoutsDir: 'views/layouts',
+  partialsDir: 'partials',
+  storesDir: 'stores',
 
-  // Expose @stacksjs/components' ui library (<Sidebar>, <Button>, ...)
-  // to tag resolution everywhere — the dashboard's macOS-style sidebar
-  // resolves through this. See the plugin file for the lookup order.
   plugins: ['@stacksjs/defaults/stx-components-plugin.ts'],
 
-  // `resources/views/layouts`, beside the pages that extend them, which is
-  // where the scaffold puts `default.stx`. One directory is scanned, not two: a
-  // layout kept in `resources/layouts` is found only by an app that has no
-  // `resources/views/layouts` at all, and "Layout not found" lists the
-  // directories that were searched.
-  layoutsDir: 'views/layouts',
+  strict: {
+    enabled: true,
+    failOnViolation: ['local', 'dev', 'development'].includes(process.env.APP_ENV ?? ''),
+    allowPatterns: [],
+  },
 
-  partialsDir: 'partials',
+  router: {
+    container: 'main',
+    interceptAllLinks: false,
+  },
 
-  // Whether this app serves the framework's default views: the auth pages
-  // (/login, /register, /forgot-password, /password/reset/:token,
-  // /auth/magic/:token), a demo storefront (/cart, /checkout/*, /orders/:id),
-  // the error pages and the mail previews. Left unset, each page is served
-  // only while the route bundle it posts to is mounted (STACKS_DEFAULT_ROUTES):
-  // the auth pages with `auth`, the storefront with `dashboard`. `true` serves
-  // all of them whatever is mounted; `false` serves only `resources/views`; an
-  // array names the subtrees to keep, e.g. `['errors', 'emails']`. Applies to
-  // `buddy dev` and `buddy serve` alike, and to the sitemap.
   defaultViews: hostedBillingConfig() || hostedSupportProject() ? undefined : false,
 
-  // What stx falls back to for a page that writes no title or description of
-  // its own. Without these it is stx's own placeholders: "stx App" as the
-  // title of a page it wraps in a document, and "stx Project" / "A website
-  // built with stx templating engine" in every social-preview tag.
   defaultTitle: app.name,
+
   app: {
-    head: { title: app.name },
+    colorMode: {
+      storageKey: 'mail_theme',
+      attribute: 'data-theme',
+      darkClass: null,
+      initialMode: 'auto',
+    },
+    head: {
+      title: app.name,
+    },
   },
+
   seo: {
     enabled: true,
     socialPreview: true,
@@ -70,4 +62,4 @@ export default {
       description: app.description || app.name,
     },
   },
-} satisfies UiConfig
+} satisfies UiOptions

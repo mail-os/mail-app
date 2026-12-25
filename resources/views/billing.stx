@@ -12,8 +12,9 @@ const billingEnabled = Boolean(billingConfig)
 const domainSetupEnabled = Boolean(billingConfig && hostedDomainSetupConfig(billingConfig))
 </script>
 
-<section class="inner-page mail-width">
-  <h1>Mailbox billing</h1>
+<WorkspaceShell active="billing">
+  <section class="mail-workspace-section">
+    <h1>Mailbox billing</h1>
   @if(!billingEnabled)
     <p class="page-intro">Hosted billing is currently unavailable.</p>
     <a class="mail-text-link" href="/plans" data-stx-link>See hosting options</a>
@@ -265,7 +266,7 @@ const domainSetupEnabled = Boolean(billingConfig && hostedDomainSetupConfig(bill
         <div class="min-w-0">
           <label for="webmail-mailbox-picker">Open a mailbox</label>
           <select id="webmail-mailbox-picker" class="w-full" :value="webmailMailbox" @change="webmailMailbox.set($event.target.value)" :disabled="webmailOpening">
-            <option :for="address in webmailMailboxes" :value="address" :text="address"></option>
+            <option :for="address in webmailMailboxes" :key="address" :value="address" :text="address"></option>
           </select>
         </div>
         <input type="hidden" name="proof" :value="webmailProof">
@@ -277,7 +278,7 @@ const domainSetupEnabled = Boolean(billingConfig && hostedDomainSetupConfig(bill
         <div :if="mailboxDomains.length > 1">
           <label for="paid-mailbox-domain-picker">Mailbox domain</label>
           <select id="paid-mailbox-domain-picker" class="w-full" :value="selectedMailboxDomain" @change="selectedMailboxDomain.set($event.target.value)" :disabled="mailboxBusy">
-            <option :for="domain in mailboxDomains" :value="domain" :text="domain"></option>
+            <option :for="domain in mailboxDomains" :key="domain" :value="domain" :text="domain"></option>
           </select>
         </div>
         <div>
@@ -293,5 +294,6 @@ const domainSetupEnabled = Boolean(billingConfig && hostedDomainSetupConfig(bill
       </form>
     </section>
   @endif
-</section>
+  </section>
+</WorkspaceShell>
 @endsection
